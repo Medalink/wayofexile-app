@@ -3,8 +3,9 @@
 .SYNOPSIS
 Builds, signs and publishes the Way of Exile Windows installer to Medalink/wayofexile-app.
 .DESCRIPTION
-  release.ps1 -Lane beta [-AppSha <40-hex>] [-Version x.y.z] [-DryRun]
-  release.ps1 -Lane release [-From v0.0.1-beta] [-DryRun]
+  release.ps1 -Lane beta [-AppSha <40-hex>] [-Version x.y.z] [-NotesFile <path>] [-DryRun]
+  release.ps1 -Lane release [-From v0.0.1-beta] [-NotesFile <path>] [-DryRun]
+  release.ps1 -Lane beta -Automatic -AppSha <40-hex>
 Machine settings come from parameters, env vars (WAYOFEXILE_RELEASE_ROOT, WAYOFEXILE_SIGN_COMMAND,
 WAYOFEXILE_TARGET_DIR, WAYOFEXILE_UPDATER_KEY), or gitignored release.local.json. See docs/RELEASING.md.
 #>
@@ -15,6 +16,7 @@ param(
     [string]$Version,
     [string]$AppSha,
     [switch]$Automatic,
+    [string]$NotesFile,
     [string]$SettingsFile,
     [switch]$DryRun,
     [string]$Root,
@@ -29,8 +31,14 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
-if ($Automatic -and ($Lane -ne 'beta' -or -not $AppSha -or $Version -or $From -or $DryRun)) {
-    throw 'Use -Automatic only with -Lane beta -AppSha <40-hex> and automatic versioning.'
+if ($Automatic -and ($Lane -ne 'beta' -or -not $AppSha -or $Version -or $From -or $DryRun -or $NotesFile)) {
+    throw 'Use -Automatic only with -Lane beta -AppSha <40-hex>. Omit -Version, -From, -DryRun and -NotesFile.'
+}
+$customNotes = $null
+if ($NotesFile) {
+    if (-not (Test-Path -LiteralPath $NotesFile -PathType Leaf)) { throw "Cannot find notes file '$NotesFile'." }
+    $customNotes = Get-Content -Raw -LiteralPath $NotesFile
+    if ([string]::IsNullOrWhiteSpace($customNotes)) { throw "Notes file '$NotesFile' is empty." }
 }
 
 $FirstVersion = '0.0.1'
@@ -133,11 +141,18 @@ function Get-NewestBeta([object[]]$Releases) {
 }
 
 function Get-ReleaseSha([string]$Tag) {
-    $body = (Get-Gh @('release', 'view', $Tag, '-R', $AppRepo, '--json', 'body', '--jq', '.body')) -join "`n"
-    if ($body -notmatch '(?m)^App commit: ([0-9a-f]{40})\s*$') { return $null }
-    return $Matches[1]
+    try {
+        $ref = ((Get-Gh @('api', "repos/$AppRepo/git/ref/tags/$Tag")) -join "`n") | ConvertFrom-Json
+        $sha = if ($ref.object.type -eq 'commit') { $ref.object.sha }
+        else { (Get-Gh @('api', "repos/$AppRepo/commits/$Tag", '--jq', '.sha')) -join '' }
+    }
+    catch {
+        if ($_.Exception.Message -match 'HTTP 404') { return $null }
+        throw
+    }
+    if ($sha -cmatch '^[0-9a-f]{40}$') { return $sha }
+    return $null
 }
-
 
 function Sync-Repo([string]$Repo, [string]$Name) {
     $dir = Join-Path $Root "repos\$Name"
@@ -183,14 +198,39 @@ function Set-SourceVersion([string]$Src, [string]$Stamp) {
     [IO.File]::WriteAllText($lock, $text, [Text.UTF8Encoding]::new($false))
 }
 
-function Get-CommitTitles([string]$RepoDir, [string]$Base, [string]$Tip) {
+function Get-ReleaseChanges([string]$RepoDir, [string]$Base, [string]$Tip) {
+    $log = @('-C', $RepoDir, '-c', 'i18n.logOutputEncoding=utf-8', 'log', '--no-merges', '--format=%x1e%s%x1f%b')
+    $paths = @('--', 'app/', 'crates/wayofexile-core/', 'crates/wayofexile/',
+        ':(exclude)app/src/disk_ui.rs', ':(exclude)crates/wayofexile/src/ipc.rs')
     $range = if ($Base) { "$Base..$Tip" } else { $Tip }
-    try { $lines = Invoke-Tool 'git' @('-C', $RepoDir, 'log', '--no-merges', '--max-count=60', '--format=- %s (%h)', $range) }
-    catch { $lines = Invoke-Tool 'git' @('-C', $RepoDir, 'log', '--no-merges', '--max-count=30', '--format=- %s (%h)', $Tip) }
-    if ($lines.Count -eq 0) { return @('- no commits') }
-    return $lines
-}
+    $prevEncoding = [Console]::OutputEncoding
+    try {
+        [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+        try { $lines = Invoke-Tool 'git' ($log + @('--max-count=60', $range) + $paths) }
+        catch { $lines = Invoke-Tool 'git' ($log + @('--max-count=30', $Tip) + $paths) }
+    }
+    finally { [Console]::OutputEncoding = $prevEncoding }
 
+    $heading = '^(?:Asked|What changes|Unchanged on purpose|Expect|Verification)$|^(?:Reverts|Co-Authored-By|Signed-off-by):'
+    $internal = 'e2e/|cargo |fleet slot|release\.ps1|git diff|`(?:crates|app)/'
+    $commitHash = '\([0-9a-f]{7,40}\)|\b[0-9a-f]{40}\b'
+    foreach ($record in ($lines -join "`n") -split [char]0x1e) {
+        if (-not $record) { continue }
+        $title, $body = $record -split [char]0x1f, 2
+        $title = (($title -replace $commitHash, '') -replace '\s+', ' ').Trim()
+        if (-not $title) { continue }
+        $paragraph = foreach ($line in $body.Trim() -split '\r?\n') {
+            $line = $line.Trim()
+            if (-not $line -or $line -match $heading) { break }
+            $line
+        }
+        $summary = (($paragraph -join ' ' -replace $commitHash, '') -replace '\s+', ' ').Trim()
+        if ($summary.Length -gt 320 -or $summary -match '^([-*>] |#)' -or $summary -match $internal) {
+            $summary = ''
+        }
+        [pscustomobject]@{ Title = $title; Summary = $summary }
+    }
+}
 
 function Read-SignCommand {
     if (-not $SignCommand) { throw 'Signing is not set up: pass -SignCommand, set WAYOFEXILE_SIGN_COMMAND, or put "signCommand" in release.local.json.' }
@@ -291,7 +331,7 @@ function Get-VerifiedManifest($Plan) {
     $back = Join-Path $Root "$($Plan.Version)/downloaded"
     New-Item -ItemType Directory -Force $back | Out-Null
     $null = Get-Gh @('release', 'download', $Plan.Tag, '-R', $AppRepo, '-D', $back, '--clobber', '-p', $Plan.InstallerName, '-p', 'SHA256SUMS.txt', '-p', 'latest.json')
-    $tagSha = (Get-Gh @('api', "repos/$AppRepo/git/ref/tags/$($Plan.Tag)", '--jq', '.object.sha'))[0].Trim()
+    $tagSha = Get-ReleaseSha $Plan.Tag
     if ($tagSha -ne $Plan.AppSha) { throw "Tag $($Plan.Tag) points at $tagSha, not the built commit $($Plan.AppSha)." }
     $installer = Join-Path $back $Plan.InstallerName
     $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $installer).Hash
@@ -325,25 +365,65 @@ function Assert-Feed([string]$Url, [string]$Version) {
 }
 
 
-function New-Notes($Plan, [string]$Titles) {
-    $since = if ($Plan.Previous) { "since $($Plan.Previous)" } else { 'in the latest commits' }
-    $lines = @()
-    if ($Plan.Lane -eq 'beta') {
-        $lines += "Beta of $($Plan.Next). Try it, then promote it with ``pwsh scripts/release.ps1 -Lane release -From $($Plan.Tag)``."
-    }
+function New-Notes($Plan, [object[]]$Changes, [string]$CustomNotes) {
+    $markdown = if ($CustomNotes) { $CustomNotes.Trim() -replace '\r\n', "`n" }
+    elseif ($Changes.Count -eq 0) { '- Maintenance and build updates.' }
     else {
-        $lines += "Built from the same commit as $($Plan.PromotedFrom)."
+        $items = foreach ($change in $Changes) {
+            $title = $change.Title
+            if ($Changes.Count -le 5 -and $change.Summary) {
+                if ($title -notmatch '[.!?]$') { $title += '.' }
+                "- **$title** $($change.Summary)"
+            }
+            else { "- $title" }
+        }
+        $items -join "`n"
     }
-    $lines += ''
-    $lines += "Install: run ``$($Plan.InstallerName)`` (per user, no administrator needed)."
-    $lines += ''
-    $lines += "App commit: $($Plan.AppSha)"
-    $lines += ''
-    $lines += "Changes $since"
-    $lines += $Titles
-    return ($lines -join "`n") + "`n"
-}
 
+    $github = @(
+        if ($Plan.Lane -eq 'beta') {
+            "Preview build for Way of Exile $($Plan.Next)."
+            ''
+        }
+        if ($markdown -notmatch '^#{1,6}\s') {
+            '## What changed'
+            ''
+        }
+        $markdown
+        ''
+        '## Install or update'
+        ''
+        "- **New install.** Download and run ``$($Plan.InstallerName)``. It installs for your Windows account on Windows 10 or 11 and needs no administrator rights."
+        if ($Plan.Lane -eq 'beta') {
+            '- **Already installed.** Open **Settings** and choose the **Beta** track under **Updates** to get beta builds inside the app.'
+        }
+        else {
+            '- **Already installed.** Way of Exile checks for updates on its own. Open **Settings** and select **Check for updates** under **Updates** to update right away.'
+        }
+    )
+
+    $boilerplate = '^(Install:|Commit:|App commit:|Beta of |Built from the same commit|Promoted from |Preview build for Way of Exile )'
+    $skipInstall = $false
+    $plain = foreach ($line in $markdown -split '\r?\n') {
+        $line = $line.Trim() -replace '\*\*|`', '' -replace '\[([^\]]+)\]\([^)]+\)', '$1'
+        if ($line -match '^#{1,6}\s+') {
+            $line = $line -replace '^#{1,6}\s+', ''
+            $skipInstall = $false
+        }
+        if ($line -eq 'Install or update') { $skipInstall = $true }
+        if ($skipInstall -or $line -match $boilerplate) { continue }
+        $line
+    }
+    $updaterText = (($plain -join "`n").Trim() -replace '\n{3,}', "`n`n")
+    if ([string]::IsNullOrWhiteSpace($updaterText)) {
+        if ($CustomNotes) { throw "Release notes in '$NotesFile' leave no updater text after stripping boilerplate." }
+        $updaterText = '- Maintenance and build updates.'
+    }
+    [pscustomobject]@{
+        GitHub = ($github -join "`n") + "`n"
+        Updater = $updaterText
+    }
+}
 
 if (($TestConfig -or $TestUrlBase) -and -not $DryRun) { throw '-TestConfig and -TestUrlBase are for -DryRun only: a published release must be the real app.' }
 if ($TestConfig -and -not (Test-Path -LiteralPath $TestConfig)) { throw "-TestConfig $TestConfig does not exist." }
@@ -356,7 +436,7 @@ if ($env:TEMP -like 'C:*' -or $env:TMP -like 'C:*') { throw "TEMP is on C: ($env
 
 Write-Step 'Reading releases'
 $releases = [object[]](Get-Releases)
-$plan = [ordered]@{ Lane = $Lane; Previous = $null; PromotedFrom = $null }
+$plan = [ordered]@{ Lane = $Lane }
 $latestStable = Get-LatestStable $releases
 $published = $releases | Where-Object { -not $_.isDraft -and ($_.tagName -match $BetaPattern -or $_.tagName -match $StablePattern) } |
     Sort-Object { Get-VersionOrder $_.tagName.TrimStart('v') } -Descending | Select-Object -First 1
@@ -366,7 +446,7 @@ if ($Lane -eq 'beta') {
     if ($Automatic -and $published) {
         $tag = $published.tagName
         $sha = Get-ReleaseSha $tag
-        if (-not $sha) { throw "Missing app commit in $tag release notes." }
+        if (-not $sha) { throw "Tag $tag does not resolve to a commit on $AppRepo." }
         $status = (Get-Gh @('api', "repos/$AppRepo/compare/$AppSha...$sha", '--jq', '.status'))[0].Trim()
         if ($status -in @('identical', 'ahead')) {
             $existing = $tag.TrimStart('v')
@@ -388,11 +468,8 @@ else {
     if ($from -notmatch $BetaPattern) { throw "-From must be a beta tag like v0.0.1-beta, not '$from'" }
     $plan.Next = $Matches[1]
     $plan.Version = $Matches[1]
-    $plan.PromotedFrom = $from
     $sha = Get-ReleaseSha $from
-    if (-not $sha) { throw "The notes of $from do not list the app commit (line 'App commit:'), so it cannot be promoted." }
-    $tagSha = (Get-Gh @('api', "repos/$AppRepo/git/ref/tags/$from", '--jq', '.object.sha'))[0].Trim()
-    if ($tagSha -ne $sha) { throw "Tag $from points at $tagSha but its notes say the app commit is $sha." }
+    if (-not $sha) { throw "Tag $from does not resolve to a commit on $AppRepo, so it cannot be promoted." }
     $plan.AppSha = $sha
     if (@($releases | Where-Object { $_.tagName -eq "v$($plan.Version)" }).Count) { throw "Release v$($plan.Version) already exists. Delete it on GitHub first if it must be redone." }
 }
@@ -421,12 +498,13 @@ try {
     $null = New-UpdaterSignature $probe $pubkey
     Remove-Item -LiteralPath $probe, "$probe.sig" -Force
 
-    $baseTag = if ($Lane -eq 'release') { if ($latestStable) { $latestStable.tagName } else { $null } }
-    elseif ($published) { $published.tagName }
-    else { $null }
-    $baseSha = if ($baseTag) { Get-ReleaseSha $baseTag } else { $null }
-    $plan.Previous = if ($baseSha) { $baseTag } else { $null }
-    $titles = (Get-CommitTitles $repoDir $baseSha $plan.AppSha) -join "`n"
+    $changes = @()
+    if (-not $customNotes) {
+        $baseTag = if ($Lane -eq 'release') { if ($latestStable) { $latestStable.tagName } }
+        elseif ($published) { $published.tagName }
+        $baseSha = if ($baseTag) { Get-ReleaseSha $baseTag }
+        $changes = @(Get-ReleaseChanges $repoDir $baseSha $plan.AppSha)
+    }
 
     Write-Step "Building the app $($plan.Version) (NSIS, signed)"
     $versionConfig = Join-Path $work 'version.json'
@@ -470,12 +548,12 @@ try {
     Set-Content -LiteralPath $sums -Value "$((Get-FileHash -Algorithm SHA256 -LiteralPath $installer).Hash.ToLower())  $($plan.InstallerName)" -Encoding utf8NoBOM
 
     $notes = Join-Path $out 'notes.md'
-    $notesText = New-Notes ([pscustomobject]$plan) $titles
-    Set-Content -LiteralPath $notes -Value $notesText -Encoding utf8NoBOM -NoNewline
+    $notesBundle = New-Notes ([pscustomobject]$plan) $changes $customNotes
+    Set-Content -LiteralPath $notes -Value $notesBundle.GitHub -Encoding utf8NoBOM -NoNewline
 
     $manifestPath = Join-Path $out 'latest.json'
     $baseUrl = if ($TestUrlBase) { $TestUrlBase.TrimEnd('/') } else { "https://github.com/$AppRepo/releases/download/$($plan.Tag)" }
-    Set-Content -LiteralPath $manifestPath -Value (New-Manifest ([pscustomobject]$plan) $notesText $installerSig $baseUrl) -Encoding utf8NoBOM -NoNewline
+    Set-Content -LiteralPath $manifestPath -Value (New-Manifest ([pscustomobject]$plan) $notesBundle.Updater $installerSig $baseUrl) -Encoding utf8NoBOM -NoNewline
 
     if ($DryRun) {
         Write-Step "Dry run done; nothing published. Files are in $out"

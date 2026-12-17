@@ -38,11 +38,29 @@ pwsh scripts/release.ps1 -Lane beta
 pwsh scripts/release.ps1 -Lane release -From v0.0.1-beta
 ```
 
-Without `-From` it takes the newest beta.
+If you omit `-From`, the script selects the latest published beta. Its version must exceed the latest stable version.
+It resolves the beta tag to a commit on GitHub, rebuilds that commit with the stable version, and signs the new
+installer. It publishes `v<x>` as the latest release. If that release already exists, the script stops.
 
-It rebuilds the same commit the beta was built from (read from the beta's notes, and checked against its tag) at
-version `<x>` and publishes `v<x>` as the latest release. The binary is rebuilt, not copied, so it carries `<x>` and a
-fresh signature. It stops if `v<x>` already exists.
+## Release notes
+
+GitHub shows what changed and how to install or update Way of Exile. The app reads the changes as plain text
+from the `notes` field in `latest.json`. You can edit the GitHub description without affecting tag resolution.
+Those edits leave `latest.json` unchanged.
+
+By default, a beta lists changes since the last published build. A stable release lists changes since the last
+stable release. The script selects up to 60 non-merge commits that touch the app, core, or CLI. For up to five
+changes, it includes short summaries from the first paragraph of each commit message when available.
+
+For a manual beta or stable release, pass `-NotesFile <path>` to replace the generated changes with a nonempty
+Markdown file. Describe what players can do or what you fixed. The script adds a **What changed** heading unless
+the file starts with a heading. It adds install and update instructions for you. `-Automatic` rejects `-NotesFile`.
+
+Use `-DryRun` to review `notes.md` and `latest.json` in `<Root>\<version>` before you publish.
+
+```powershell
+pwsh scripts/release.ps1 -Lane release -From v0.0.1-beta -NotesFile changes.md -DryRun
+```
 
 ## Versions
 
@@ -106,9 +124,6 @@ The installer is signed with Azure Artifact Signing.
 | `WayOfExile_<version>_x64-setup.exe` | The signed NSIS installer (per user). MSI is not built: it rejects text prerelease ids such as `-beta`. |
 | `SHA256SUMS.txt` | SHA-256 of the installer. |
 | `latest.json` | The update manifest: `version`, `notes`, `pub_date`, and `platforms.windows-x86_64` with the installer's updater `signature` and `url`. The app reads it. |
-
-The release notes list the commit (`App commit:`; the release lane reads it back, so do not edit it) and the commit
-titles since the previous release.
 
 A release is created as a draft, filled with its assets, checked, and only then published, so a failed upload leaves
 a draft and no half release.
