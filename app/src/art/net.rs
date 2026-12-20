@@ -85,7 +85,7 @@ pub struct Reply {
 }
 
 fn build_client() -> Option<Client> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::tls::install_ring_provider_without_post_quantum();
     Client::builder()
         .user_agent(format!(
             "WayOfExile/{} (+https://wayofexile.com)",

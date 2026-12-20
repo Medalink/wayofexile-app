@@ -88,7 +88,7 @@ fn backoff_ms(streak: usize) -> i64 {
 }
 
 fn build_client(no_proxy: bool) -> Option<Client> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::tls::install_ring_provider_without_post_quantum();
     let mut builder = Client::builder()
         .user_agent(format!(
             "WayOfExile/{} (+https://wayofexile.com)",

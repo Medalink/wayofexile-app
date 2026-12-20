@@ -12,6 +12,7 @@ mod overlay;
 mod platform;
 mod runtime;
 mod state;
+mod tls;
 mod updater;
 mod upload;
 mod watch;
