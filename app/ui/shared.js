@@ -288,12 +288,17 @@ function penaltyText(run) {
 function xpContent(snap) {
   const run = snap?.run ?? {};
   const level = finite(run.level) ? run.level : null;
+  const lostSess = finite(run.xpLostSession) ? run.xpLostSession : 0;
+  const lostSessPct = finite(run.xpLostPctSession) ? run.xpLostPctSession : 0;
+  const lostNode = lostSess > 0 || lostSessPct > 0
+    ? h("span", { class: "pw-xp-penalty pw-xp-lost" }, ` · -${lostSess > 0 ? compact(lostSess) : `${lostSessPct}%`} lost`)
+    : null;
   if (level == null) {
     return [
       h("p", { class: "pw-label" }, "Level not synced"),
       h("p", { class: "pw-title" }, "-"),
       h("div", { class: "pw-bar", style: { "--p": 0 } }, h("i")),
-      h("p", { class: "pw-meta" }, "Set your level in Journey, level up, or run /whois"),
+      h("p", { class: "pw-meta" }, "Set your level in Journey, level up, or run /whois", lostNode),
     ];
   }
   const needed = finite(run.xpNeededInLevel) ? run.xpNeededInLevel : 0;
@@ -306,7 +311,7 @@ function xpContent(snap) {
       h("span", { class: "pw-xp-level" }, String(level)),
       h("div", { class: "pw-xp-track" },
         h("div", { class: "pw-xp-bar", style: { "--p": ratio } }, h("i")),
-        h("p", { class: "pw-xp-meta" }, h("b", null, rate.replace(" XP/h", "/h")), ` · ${duration(run.ttlSecs)}`, penalty ? h("span", { class: "pw-xp-penalty" }, ` · ${penalty}`) : null))),
+        h("p", { class: "pw-xp-meta" }, h("b", null, rate.replace(" XP/h", "/h")), ` · ${duration(run.ttlSecs)}`, penalty ? h("span", { class: "pw-xp-penalty" }, ` · ${penalty}`) : null, lostNode))),
   ];
 }
 

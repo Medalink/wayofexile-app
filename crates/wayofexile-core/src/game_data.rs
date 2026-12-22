@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 
 const EMBEDDED_JSON: &str = include_str!("../data/poe2_data.json");
 const MAX_CHARACTER_LEVEL: u8 = 100;
+pub const ENDGAME_DEATH_XP_PENALTY_PCT: u8 = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -224,6 +225,53 @@ impl GameData {
         self.areas
             .get(id)
             .is_some_and(|area| area.is_town || area.is_hideout)
+    }
+
+    pub fn death_xp_penalty_pct(&self, area_id: Option<&str>, area_level: Option<u8>) -> u8 {
+        let Some(id) = area_id else {
+            return 0;
+        };
+        if matches!(
+            id,
+            "CharacterSelect"
+                | "NULL"
+                | "G_login"
+                | "TN_WorldMap"
+                | "Hideout"
+                | "PersonalHideout"
+                | "PlayerAtlasHideout"
+                | "PlayerAtlasHideoutInert"
+                | "Conquerors_Endgame_Recruit"
+                | "G6_7"
+        ) || id.ends_with("_WorldMap")
+            || id.to_ascii_lowercase().ends_with("_town")
+            || id.starts_with("Hideout")
+            || self
+                .area(id)
+                .is_some_and(|area| area.is_town || area.is_hideout)
+            || area_level.is_some_and(|lvl| lvl <= 1)
+        {
+            return 0;
+        }
+        if self
+            .area(id)
+            .is_some_and(|area| area.is_map || area.act == 10)
+            || area_level.is_some_and(|lvl| lvl >= self.atlas_from)
+        {
+            return ENDGAME_DEATH_XP_PENALTY_PCT;
+        }
+        0
+    }
+
+    pub fn death_xp_loss(&self, level: u8, penalty_pct: u8) -> u64 {
+        if penalty_pct == 0 || level == 0 || level >= MAX_CHARACTER_LEVEL {
+            return 0;
+        }
+        (self
+            .xp_to_next(level)
+            .saturating_mul(u64::from(penalty_pct))
+            + 50)
+            / 100
     }
 
     pub fn area_part(&self, id: &str) -> Option<&Part> {

@@ -282,6 +282,10 @@ pub struct LevelTime {
     pub level: u8,
     pub secs: u64,
     pub deaths: u32,
+    #[serde(default)]
+    pub xp_lost: u64,
+    #[serde(default)]
+    pub xp_lost_pct: u32,
     pub done: bool,
 }
 
@@ -344,6 +348,10 @@ pub struct MapRun {
     pub started_ts: String,
     pub secs: u64,
     pub deaths: u32,
+    #[serde(default)]
+    pub xp_lost: u64,
+    #[serde(default)]
+    pub xp_lost_pct: u32,
     pub portals: u32,
     pub active: bool,
 }
@@ -380,6 +388,20 @@ pub struct RunState {
     pub area_secs: u64,
     pub load_secs: f64,
     pub deaths: Option<u32>,
+    #[serde(default)]
+    pub xp_lost_total: u64,
+    #[serde(default)]
+    pub xp_lost_pct_total: u32,
+    #[serde(default)]
+    pub xp_lost_session: u64,
+    #[serde(default)]
+    pub xp_lost_pct_session: u32,
+    #[serde(default)]
+    pub xp_lost_level: u64,
+    #[serde(default)]
+    pub xp_lost_pct_level: u32,
+    #[serde(default)]
+    pub death_xp_penalty_pct: u8,
     pub level_times: Vec<LevelTime>,
     pub build_loaded_name: Option<String>,
     pub filter_loaded_id: Option<String>,

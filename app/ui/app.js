@@ -576,9 +576,29 @@ function updateRuler() {
     setText(time, text);
     setText(note, noteText);
     note.hidden = !noteText;
+    const unknownLevelLoss = level != null && l === level && !entry;
+    const levelLost = unknownLevelLoss && finite(run.xpLostLevel) ? run.xpLostLevel : 0;
+    const levelLostPct = unknownLevelLoss && finite(run.xpLostPctLevel) ? run.xpLostPctLevel : 0;
     const died = entry?.deaths ?? 0;
-    setText(deaths, died ? `${died} ${died === 1 ? "death" : "deaths"}` : "");
-    deaths.hidden = !died;
+    const lost = finite(entry?.xpLost) ? entry.xpLost : 0;
+    const lostPct = finite(entry?.xpLostPct) ? entry.xpLostPct : 0;
+    let deathText = "";
+    let deathTitle = "";
+    if (died > 0) {
+      deathText = `${died} ${died === 1 ? "death" : "deaths"}`;
+      if (lost > 0) deathText += ` · -${compact(lost)}`;
+      else if (lostPct > 0) deathText += ` · -${lostPct}%`;
+      if (lost > 0 || lostPct > 0) {
+        deathTitle = lost > 0 ? `Est. ${num(lost)} XP lost (-${lostPct}%) · nominal 10% endgame penalty` : `Est. -${lostPct}% XP lost (level unknown) · nominal 10% endgame penalty`;
+      }
+    } else if (levelLost > 0 || levelLostPct > 0) {
+      deathText = levelLost > 0 ? `-${compact(levelLost)} XP` : `-${levelLostPct}% XP`;
+      deathTitle = levelLost > 0 ? `Est. ${num(levelLost)} XP lost (-${levelLostPct}%) · nominal 10% endgame penalty` : `Est. -${levelLostPct}% XP lost (level unknown) · nominal 10% endgame penalty`;
+    }
+    setText(deaths, deathText);
+    if (deathTitle) deaths.title = deathTitle;
+    else deaths.removeAttribute("title");
+    deaths.hidden = !deathText;
   }
 }
 
@@ -646,6 +666,29 @@ function awayNode(level, now) {
   return h("span", { class: "jx-away" }, gap > 0 ? [num(gap), h("small", null, gap === 1 ? "level" : "levels")] : [`Lv ${level}`]);
 }
 
+function formatXpLostSummary(run) {
+  const lost = finite(run.xpLostTotal) ? run.xpLostTotal : 0;
+  const pct = finite(run.xpLostPctTotal) ? run.xpLostPctTotal : 0;
+  const sess = finite(run.xpLostSession) ? run.xpLostSession : 0;
+  const sessPct = finite(run.xpLostPctSession) ? run.xpLostPctSession : 0;
+  if (lost <= 0 && pct <= 0) return { label: "0", badge: "", title: "", danger: false };
+  const badge = lost > 0 ? `-${compact(lost)} XP` : `-${pct}% XP`;
+  const parts = [lost > 0 ? `Est. ${num(lost)} XP lost (-${pct}%) · nominal 10% endgame penalty` : `Est. -${pct}% XP lost (level unknown) · nominal 10% endgame penalty`];
+  if (sess > 0 && sess !== lost) {
+    parts.push(`${num(sess)} XP this session (-${sessPct}%)`);
+  } else if (sessPct > 0 && sessPct !== pct) {
+    parts.push(`-${sessPct}% this session`);
+  }
+  if (lost > 0 && finite(run.xpPerHour) && run.xpPerHour > 0) {
+    parts.push(`~${duration((lost * 3600) / run.xpPerHour)} farming`);
+  }
+  let label = lost > 0 ? `-${compact(lost)} (-${pct}%)` : `-${pct}%`;
+  if (sess > 0 && sess !== lost) {
+    label += ` · -${compact(sess)} sess`;
+  }
+  return { label, badge, title: parts.join(" · "), danger: true };
+}
+
 function renderStage() {
   const run = snap.run;
   const level = finite(run.level) ? run.level : null;
@@ -683,6 +726,16 @@ function renderStage() {
   }
   setText($("jx-sess"), run.hasRealEvents ? duration(run.sessionSecs) : "-");
   setText($("jx-deaths"), finite(run.deaths) ? String(run.deaths) : "-");
+  const xpLostBadge = $("jx-xp-lost");
+  const xpLostInfo = formatXpLostSummary(run);
+  if (xpLostInfo.danger) {
+    setText(xpLostBadge, xpLostInfo.badge);
+    xpLostBadge.title = xpLostInfo.title;
+    xpLostBadge.hidden = false;
+  } else {
+    xpLostBadge.hidden = true;
+    xpLostBadge.removeAttribute("title");
+  }
 
   const used = lists.steps.filter((step) => step.kind === "skill" && lists.ticked.has(step.id) && (level == null || step.level <= level));
   $("jx-skills-row").hidden = used.length === 0;
@@ -887,7 +940,7 @@ function renderMapRuns(run, atlasOn) {
   list.hidden = runs.length === 0;
   none.hidden = runs.length > 0;
 
-  const sig = JSON.stringify(runs.map((r) => [r.areaId, r.tier, r.startedTs, r.active ? -1 : r.secs, r.deaths, r.portals, r.active]));
+  const sig = JSON.stringify(runs.map((r) => [r.areaId, r.tier, r.startedTs, r.active ? -1 : r.secs, r.deaths, r.xpLost, r.xpLostPct, r.portals, r.active]));
   renderIf("mapruns", sig, () => {
     list.replaceChildren(...runs.map((entry) => {
       const hm = entry.startedTs ? entry.startedTs.slice(0, 5) : "";
@@ -897,6 +950,12 @@ function renderMapRuns(run, atlasOn) {
       const badges = [h("span", { class: "jx-maprun-dur" }, duration(entry.secs))];
       if (entry.deaths > 0) {
         badges.push(h("span", { class: "sd-badge", dataset: { tone: "danger" } }, `${entry.deaths} ${entry.deaths === 1 ? "death" : "deaths"}`));
+      }
+      const lost = finite(entry.xpLost) ? entry.xpLost : 0;
+      const lostPct = finite(entry.xpLostPct) ? entry.xpLostPct : 0;
+      if (lost > 0 || lostPct > 0) {
+        const lostTitle = lost > 0 ? `Est. ${num(lost)} XP lost (-${lostPct}%) · nominal 10% endgame penalty` : `Est. -${lostPct}% XP lost (level unknown) · nominal 10% endgame penalty`;
+        badges.push(h("span", { class: "sd-badge jx-maprun-xplost", dataset: { tone: "danger" }, title: lostTitle }, lost > 0 ? `-${compact(lost)} XP` : `-${lostPct}% XP`));
       }
       return h(
         "li",
@@ -1100,6 +1159,22 @@ function renderChrome() {
   setText($("sb-pace-range"), finite(run.safeRangeMin) && finite(run.safeRangeMax) ? `${run.safeRangeMin} to ${run.safeRangeMax}` : "-");
   setText($("sb-pace-sess"), run.hasRealEvents ? duration(run.sessionSecs) : "-");
   setText($("sb-pace-deaths"), finite(run.deaths) ? String(run.deaths) : "-");
+  const paceXpLost = $("sb-pace-xplost");
+  if (!run.hasRealEvents) {
+    setText(paceXpLost, "-");
+    paceXpLost.removeAttribute("data-tone");
+    paceXpLost.removeAttribute("title");
+  } else {
+    const info = formatXpLostSummary(run);
+    setText(paceXpLost, info.label);
+    if (info.danger) {
+      setData(paceXpLost, "tone", "danger");
+      paceXpLost.title = info.title;
+    } else {
+      paceXpLost.removeAttribute("data-tone");
+      paceXpLost.removeAttribute("title");
+    }
+  }
   renderSparkline(run.levelTimes);
 
   if (game) {

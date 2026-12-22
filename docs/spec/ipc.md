@@ -90,7 +90,14 @@ Each actor owns its own file (no mixed writes):
     "areaSecs": 185,
     "loadSecs": 34.2,
     "deaths": "number | null",
-    "levelTimes": [{ "level": 1, "secs": 420, "deaths": 0, "done": true }],
+    "xpLostTotal": 0,
+    "xpLostPctTotal": 0,
+    "xpLostSession": 0,
+    "xpLostPctSession": 0,
+    "xpLostLevel": 0,
+    "xpLostPctLevel": 0,
+    "deathXpPenaltyPct": 0,
+    "levelTimes": [{ "level": 1, "secs": 420, "deaths": 0, "xpLost": 0, "xpLostPct": 0, "done": true }],
     "buildLoadedName": "string | null",
     "filterLoadedId": "string | null",
     "filterLoadedOk": true,
@@ -105,7 +112,7 @@ Each actor owns its own file (no mixed writes):
       { "name": "string", "class": "string | null", "level": "number | null", "deaths": 0, "inArea": true, "lastSeenTs": "19:06:02" }
     ],
     "mapRuns": [
-      { "areaId": "MapRustbowl", "areaName": "Rustbowl", "areaLevel": 75, "tier": 11, "startedTs": "19:10:00", "secs": 184, "deaths": 0, "portals": 2, "active": true }
+      { "areaId": "MapRustbowl", "areaName": "Rustbowl", "areaLevel": 75, "tier": 11, "startedTs": "19:10:00", "secs": 184, "deaths": 0, "xpLost": 0, "xpLostPct": 0, "portals": 2, "active": true }
     ],
     "mapsCompleted": 3,
     "mapAvgSecs": "number | null",
@@ -224,6 +231,8 @@ Each actor owns its own file (no mixed writes):
 ```
 
 A `suggested` vendor regex has two quoted groups, and the game shows only items that match both: what to buy (`"(Glass Shank|ss: (Helmets|Rings))"`: weapon and off-hand base names from the build plus `ss: (<item class>)` for armour and jewellery slots), then which mods to look for (`"ss: (Amulets|Rings)|movement speed|maximum life"`; repeating the jewellery classes keeps every ring, amulet and belt visible). A build without known item classes gets only the mods group.
+
+`xpLost*`, `levelTimes[].xpLost*`, and `mapRuns[].xpLost*` represent the nominal 10% endgame death penalty per death (0% in campaign, safe areas, and at level 100). `Client.txt` does not log exact XP bar progress or Omen of Amelioration triggers, so in-game loss floors at 0% and excludes unlogged reductions. `projectedXpInLevel` floors at 0 on each death. Website upload payloads use dedicated `UploadMapRun` and `UploadLevelTime` structs that omit `xpLost` and `xpLostPct`.
 
 ## Tauri Commands
 

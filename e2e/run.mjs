@@ -157,6 +157,9 @@ async function cliLane(ctx) {
     expectEqual("buildLoadedName", snap.run.buildLoadedName, "Demo.build");
     expectTrue("xp per hour and time to level are calculated", snap.run.xpPerHour > 0 && snap.run.ttlSecs > 0);
     expectEqual("level times recorded", snap.run.levelTimes.filter((t) => t.done).length, 10);
+    expectEqual("campaign death loses 0 XP", snap.run.xpLostTotal, 0);
+    expectEqual("campaign death loses 0% XP", snap.run.xpLostPctTotal, 0);
+    expectEqual("campaign area has 0% death XP penalty", snap.run.deathXpPenaltyPct, 0);
   });
 
   await check("cli: the log's time zone is read as the local time zone", async () => {
@@ -347,6 +350,243 @@ async function cliScenarioLane(ctx) {
     expectEqual("matching /whois keeps xpPerHour null", synced.run.xpPerHour, null);
     expectEqual("matching /whois does not fake levelTimes", synced.run.levelTimes, []);
     expectEqual("/deaths syncs confirmed deaths", synced.run.deaths, 3);
+  });
+
+  await check("cli: death XP loss tracks campaign 0%, endgame 10%, session split, projected XP floor, level 100, and unknown-level backfill", async () => {
+    const campFx = writeFixture(path.join(ctx.root, "cli-death-xp-camp"), (now) => {
+      const log = logWriter();
+      const t = now - 2 * 3600 * 1000;
+      log.raw(t, "***** LOG FILE OPENING *****");
+      areaLines(log, t + 1000, "G1_6", 6);
+      log.at(t + 4000, ": CampExile (Witch) is now level 6");
+      log.at(t + 5000, ": CampExile has been slain.");
+      return log.text();
+    });
+    expectEqual("camp scan exit code", (await runCli(cli, ["scan", "--game", campFx.game, "--docs", campFx.docs, "--pob", campFx.pob, "--out", campFx.out])).code, 0);
+    const campSnap = JSON.parse((await runCli(cli, ["status", "--out", campFx.out])).out);
+    expectEqual("campaign death xpLostTotal", campSnap.run.xpLostTotal, 0);
+    expectEqual("campaign death xpLostPctTotal", campSnap.run.xpLostPctTotal, 0);
+    expectEqual("campaign death xpLostSession", campSnap.run.xpLostSession, 0);
+    expectEqual("campaign death xpLostPctSession", campSnap.run.xpLostPctSession, 0);
+    expectEqual("campaign deathXpPenaltyPct", campSnap.run.deathXpPenaltyPct, 0);
+
+    const endBase = Date.now() - 3 * 3600 * 1000;
+    const endFx = writeFixture(path.join(ctx.root, "cli-death-xp-endgame"), () => {
+      const log = logWriter();
+      log.raw(endBase, "***** LOG FILE OPENING *****");
+      areaLines(log, endBase + 1000, "MapRustbowl", 75);
+      log.at(endBase + 4000, ": MapExile (Ranger) is now level 79");
+      log.at(endBase + 3604_000, ": MapExile (Ranger) is now level 80");
+      log.at(endBase + 4504_000, "Renly: Steady pace.");
+      return log.text();
+    });
+    expectEqual("endgame scan exit code", (await runCli(cli, ["scan", "--game", endFx.game, "--docs", endFx.docs, "--pob", endFx.pob, "--out", endFx.out])).code, 0);
+    const readEnd = async () => {
+      const run = await runCli(cli, ["status", "--out", endFx.out]);
+      expectEqual("endgame status exit code", run.code, 0);
+      return JSON.parse(run.out);
+    };
+    const beforeDeath = await readEnd();
+    expectEqual("level 80 map deathXpPenaltyPct", beforeDeath.run.deathXpPenaltyPct, 10);
+    expectEqual("projected XP before death", beforeDeath.run.projectedXpInLevel, 17_129_116);
+
+    const death1 = logWriter();
+    death1.at(endBase + 4504_000, ": MapExile has been slain.");
+    fs.appendFileSync(endFx.clientTxt, death1.text());
+    const afterDeath1 = await readEnd();
+    expectEqual("death 1 xpLostTotal", afterDeath1.run.xpLostTotal, 7_413_219);
+    expectEqual("death 1 xpLostPctTotal", afterDeath1.run.xpLostPctTotal, 10);
+    expectEqual("death 1 xpLostSession", afterDeath1.run.xpLostSession, 7_413_219);
+    expectEqual("death 1 xpLostPctSession", afterDeath1.run.xpLostPctSession, 10);
+    expectEqual("death 1 mapRuns[0].xpLost", afterDeath1.run.mapRuns[0].xpLost, 7_413_219);
+    expectEqual("death 1 mapRuns[0].xpLostPct", afterDeath1.run.mapRuns[0].xpLostPct, 10);
+    const lv80Entry = afterDeath1.run.levelTimes.find((entry) => entry.level === 80);
+    expectEqual("death 1 levelTimes[80].xpLost", lv80Entry?.xpLost, 7_413_219);
+    expectEqual("death 1 levelTimes[80].xpLostPct", lv80Entry?.xpLostPct, 10);
+    expectEqual("projected XP drops by death loss", afterDeath1.run.projectedXpInLevel, 9_715_897);
+    expectTrue("ttlSecs increases after death", afterDeath1.run.ttlSecs > beforeDeath.run.ttlSecs);
+
+    const death2 = logWriter();
+    death2.raw(endBase + 4505_000, "***** LOG FILE OPENING *****");
+    areaLines(death2, endBase + 4505_000, "MapRustbowl", 75);
+    death2.at(endBase + 4508_000, ": MapExile has been slain.");
+    fs.appendFileSync(endFx.clientTxt, death2.text());
+    const afterDeath2 = await readEnd();
+    expectEqual("death 2 xpLostTotal", afterDeath2.run.xpLostTotal, 14_826_438);
+    expectEqual("death 2 xpLostPctTotal", afterDeath2.run.xpLostPctTotal, 20);
+    expectEqual("death 2 xpLostSession", afterDeath2.run.xpLostSession, 7_413_219);
+    expectEqual("death 2 xpLostPctSession", afterDeath2.run.xpLostPctSession, 10);
+    expectTrue("projected XP drops again on death 2", afterDeath2.run.projectedXpInLevel > 0 && afterDeath2.run.projectedXpInLevel < afterDeath1.run.projectedXpInLevel);
+
+    const death3 = logWriter();
+    death3.at(endBase + 4509_000, ": MapExile has been slain.");
+    fs.appendFileSync(endFx.clientTxt, death3.text());
+    const afterDeath3 = await readEnd();
+    expectEqual("projected XP floors at 0", afterDeath3.run.projectedXpInLevel, 0);
+
+    const death100 = logWriter();
+    death100.at(endBase + 4510_000, ": MapExile (Ranger) is now level 100");
+    death100.at(endBase + 4511_000, ": MapExile has been slain.");
+    fs.appendFileSync(endFx.clientTxt, death100.text());
+    const after100 = await readEnd();
+    expectEqual("level 100 deathXpPenaltyPct is 0", after100.run.deathXpPenaltyPct, 0);
+    expectEqual("level 100 death does not add xpLostTotal", after100.run.xpLostTotal, 22_239_657);
+    expectEqual("level 100 death does not add xpLostPctTotal", after100.run.xpLostPctTotal, 30);
+    expectEqual("level 100 death does not add xpLostSession", after100.run.xpLostSession, 14_826_438);
+    expectEqual("level 100 death does not add xpLostPctSession", after100.run.xpLostPctSession, 20);
+
+    const unkBase = Date.now() - 2 * 3600 * 1000;
+    const unkFx = writeFixture(path.join(ctx.root, "cli-death-xp-unknown"), () => {
+      const log = logWriter();
+      log.raw(unkBase, "***** LOG FILE OPENING *****");
+      areaLines(log, unkBase + 1000, "MapRustbowl", 75);
+      log.at(unkBase + 4000, ": UnknownExile has been slain.");
+      return log.text();
+    });
+    expectEqual("unknown scan exit code", (await runCli(cli, ["scan", "--game", unkFx.game, "--docs", unkFx.docs, "--pob", unkFx.pob, "--out", unkFx.out])).code, 0);
+    const readUnk = async () => {
+      const run = await runCli(cli, ["status", "--out", unkFx.out]);
+      expectEqual("unknown status exit code", run.code, 0);
+      return JSON.parse(run.out);
+    };
+    const unkSnap = await readUnk();
+    expectEqual("unknown level death xpLostPctTotal", unkSnap.run.xpLostPctTotal, 10);
+    expectEqual("unknown level death xpLostTotal", unkSnap.run.xpLostTotal, 0);
+    expectEqual("unknown level deathXpPenaltyPct", unkSnap.run.deathXpPenaltyPct, 10);
+
+    const unkProgressPath = path.join(unkFx.out, "progress.json");
+    const unkProgress = readJson(unkProgressPath);
+    unkProgress.manualLevelOverride = 80;
+    unkProgress.manualLevelSetMs = unkBase + 5000;
+    fs.writeFileSync(unkProgressPath, JSON.stringify(unkProgress, null, 2));
+    const manualSnap = await readUnk();
+    expectEqual("manual level resolves unknown death xpLostTotal", manualSnap.run.xpLostTotal, 7_413_219);
+    expectEqual("manual level keeps xpLostPctTotal", manualSnap.run.xpLostPctTotal, 10);
+    expectEqual("manual level populates xpLostLevel", manualSnap.run.xpLostLevel, 7_413_219);
+    expectEqual("manual level populates xpLostPctLevel", manualSnap.run.xpLostPctLevel, 10);
+
+    unkProgress.manualLevelOverride = null;
+    unkProgress.manualLevelSetMs = null;
+    fs.writeFileSync(unkProgressPath, JSON.stringify(unkProgress, null, 2));
+    const whoisLine = logWriter();
+    whoisLine.at(unkBase + 6000, ": UnknownExile is a level 80 Ranger in the Standard league and is currently playing in Rustbowl.");
+    fs.appendFileSync(unkFx.clientTxt, whoisLine.text());
+    const backfilled = await readUnk();
+    expectEqual("/whois backfills xpLostTotal", backfilled.run.xpLostTotal, 7_413_219);
+    expectEqual("/whois backfills mapRuns[0].xpLost", backfilled.run.mapRuns[0].xpLost, 7_413_219);
+    expectEqual("/whois keeps xpLostPctTotal", backfilled.run.xpLostPctTotal, 10);
+    expectEqual("/whois keeps levelTimes empty", backfilled.run.levelTimes, []);
+    expectEqual("/whois populates xpLostLevel", backfilled.run.xpLostLevel, 7_413_219);
+    expectEqual("/whois populates xpLostPctLevel", backfilled.run.xpLostPctLevel, 10);
+
+    const pinWhoisFx = writeFixture(path.join(ctx.root, "cli-death-xp-pin-whois"), () => {
+      const log = logWriter();
+      log.raw(unkBase, "***** LOG FILE OPENING *****");
+      areaLines(log, unkBase + 1000, "MapRustbowl", 75);
+      log.at(unkBase + 2000, ": PinWhoisExile has been slain.");
+      log.at(unkBase + 3000, ": ForeignExile (Witch) is now level 85");
+      log.at(unkBase + 4000, ": PinWhoisExile is a level 80 Ranger in the Standard league and is currently playing in Rustbowl.");
+      return log.text();
+    });
+    expectEqual("pin-whois scan exit code", (await runCli(cli, ["scan", "--game", pinWhoisFx.game, "--docs", pinWhoisFx.docs, "--pob", pinWhoisFx.pob, "--out", pinWhoisFx.out])).code, 0);
+    const pinWhoisProg = readJson(path.join(pinWhoisFx.out, "progress.json"));
+    pinWhoisProg.pinnedCharacter = "PinWhoisExile";
+    fs.writeFileSync(path.join(pinWhoisFx.out, "progress.json"), JSON.stringify(pinWhoisProg, null, 2));
+    const pinWhoisSnap = JSON.parse((await runCli(cli, ["status", "--out", pinWhoisFx.out])).out);
+    expectEqual("pinned pre-id death survives foreign level-up (/whois) xpLostTotal", pinWhoisSnap.run.xpLostTotal, 7_413_219);
+    expectEqual("pinned pre-id death survives foreign level-up (/whois) xpLostPctTotal", pinWhoisSnap.run.xpLostPctTotal, 10);
+    expectEqual("pinned pre-id death survives foreign level-up (/whois) xpLostLevel", pinWhoisSnap.run.xpLostLevel, 7_413_219);
+    expectEqual("pinned pre-id death survives foreign level-up (/whois) xpLostPctLevel", pinWhoisSnap.run.xpLostPctLevel, 10);
+    expectEqual("pinned pre-id death survives foreign level-up (/whois) keeps levelTimes empty", pinWhoisSnap.run.levelTimes, []);
+    expectEqual("pinned pre-id death clears mapRuns on reset", pinWhoisSnap.run.mapRuns, []);
+
+    const pinLvlFx = writeFixture(path.join(ctx.root, "cli-death-xp-pin-lvl"), () => {
+      const log = logWriter();
+      log.raw(unkBase, "***** LOG FILE OPENING *****");
+      areaLines(log, unkBase + 1000, "MapRustbowl", 75);
+      log.at(unkBase + 2000, ": PinLvlExile has been slain.");
+      log.at(unkBase + 3000, ": ForeignExile (Witch) is now level 85");
+      log.at(unkBase + 4000, ": PinLvlExile (Ranger) is now level 81");
+      return log.text();
+    });
+    expectEqual("pin-lvl scan exit code", (await runCli(cli, ["scan", "--game", pinLvlFx.game, "--docs", pinLvlFx.docs, "--pob", pinLvlFx.pob, "--out", pinLvlFx.out])).code, 0);
+    const pinLvlProg = readJson(path.join(pinLvlFx.out, "progress.json"));
+    pinLvlProg.pinnedCharacter = "PinLvlExile";
+    fs.writeFileSync(path.join(pinLvlFx.out, "progress.json"), JSON.stringify(pinLvlProg, null, 2));
+    const pinLvlSnap = JSON.parse((await runCli(cli, ["status", "--out", pinLvlFx.out])).out);
+    expectEqual("pinned pre-id death survives foreign level-up (level_up) xpLostTotal", pinLvlSnap.run.xpLostTotal, 7_413_219);
+    expectEqual("pinned pre-id death survives foreign level-up (level_up) xpLostPctTotal", pinLvlSnap.run.xpLostPctTotal, 10);
+    expectEqual("pinned pre-id death survives foreign level-up (level_up) clears new epoch xpLostLevel", pinLvlSnap.run.xpLostLevel, 0);
+    expectEqual("pinned pre-id death survives foreign level-up (level_up) clears mapRuns on reset", pinLvlSnap.run.mapRuns, []);
+
+    const partyPreWhoisFx = writeFixture(path.join(ctx.root, "cli-death-xp-party-whois"), () => {
+      const log = logWriter();
+      log.raw(unkBase, "***** LOG FILE OPENING *****");
+      areaLines(log, unkBase + 1000, "MapRustbowl", 75);
+      log.at(unkBase + 3000, ": PartyMember has been slain.");
+      log.at(unkBase + 4000, ": OwnWhoisExile is a level 80 Ranger in the Standard league and is currently playing in Rustbowl.");
+      return log.text();
+    });
+    expectEqual("party-whois scan exit code", (await runCli(cli, ["scan", "--game", partyPreWhoisFx.game, "--docs", partyPreWhoisFx.docs, "--pob", partyPreWhoisFx.pob, "--out", partyPreWhoisFx.out])).code, 0);
+    const partyWhoisSnap = JSON.parse((await runCli(cli, ["status", "--out", partyPreWhoisFx.out])).out);
+    expectEqual("pre-id party death dropped after /whois xpLostTotal", partyWhoisSnap.run.xpLostTotal, 0);
+    expectEqual("pre-id party death dropped after /whois xpLostPctTotal", partyWhoisSnap.run.xpLostPctTotal, 0);
+    expectEqual("pre-id party death dropped after /whois map deaths", partyWhoisSnap.run.mapRuns[0].deaths, 0);
+
+    const partyPreLvlFx = writeFixture(path.join(ctx.root, "cli-death-xp-party-lvl"), () => {
+      const log = logWriter();
+      log.raw(unkBase, "***** LOG FILE OPENING *****");
+      areaLines(log, unkBase + 1000, "MapRustbowl", 75);
+      log.at(unkBase + 3000, ": PartyMember has been slain.");
+      log.at(unkBase + 4000, ": OwnLvlExile (Ranger) is now level 80");
+      return log.text();
+    });
+    expectEqual("party-lvl scan exit code", (await runCli(cli, ["scan", "--game", partyPreLvlFx.game, "--docs", partyPreLvlFx.docs, "--pob", partyPreLvlFx.pob, "--out", partyPreLvlFx.out])).code, 0);
+    const partyLvlSnap = JSON.parse((await runCli(cli, ["status", "--out", partyPreLvlFx.out])).out);
+    expectEqual("pre-id party death dropped after level_up xpLostTotal", partyLvlSnap.run.xpLostTotal, 0);
+    expectEqual("pre-id party death dropped after level_up xpLostPctTotal", partyLvlSnap.run.xpLostPctTotal, 0);
+    expectEqual("pre-id party death dropped after level_up map deaths", partyLvlSnap.run.mapRuns[0].deaths, 0);
+
+    const overBase = Date.now() - 5 * 3600 * 1000;
+    const overFx = writeFixture(path.join(ctx.root, "cli-death-xp-overfill"), () => {
+      const log = logWriter();
+      log.raw(overBase, "***** LOG FILE OPENING *****");
+      areaLines(log, overBase + 1000, "MapRustbowl", 75);
+      log.at(overBase + 4000, ": OverExile (Ranger) is now level 79");
+      log.at(overBase + 3604_000, ": OverExile (Ranger) is now level 80");
+      log.at(overBase + 10_804_000, "Renly: Plenty of time.");
+      return log.text();
+    });
+    expectEqual("overfill scan exit code", (await runCli(cli, ["scan", "--game", overFx.game, "--docs", overFx.docs, "--pob", overFx.pob, "--out", overFx.out])).code, 0);
+    const readOver = async () => {
+      const run = await runCli(cli, ["status", "--out", overFx.out]);
+      expectEqual("overfill status exit code", run.code, 0);
+      return JSON.parse(run.out);
+    };
+    const overBefore = await readOver();
+    expectEqual("overfilled projection clamps to xpNeededInLevel", overBefore.run.projectedXpInLevel, overBefore.run.xpNeededInLevel);
+    const overDeath = logWriter();
+    overDeath.at(overBase + 10_804_000, ": OverExile has been slain.");
+    fs.appendFileSync(overFx.clientTxt, overDeath.text());
+    const overAfter = await readOver();
+    expectEqual("overfilled projection drops to 90% after one death", overAfter.run.projectedXpInLevel, overBefore.run.xpNeededInLevel - 7_413_219);
+
+    const jumpBase = Date.now() - 3 * 3600 * 1000;
+    const jumpFx = writeFixture(path.join(ctx.root, "cli-death-xp-whois-jump"), () => {
+      const log = logWriter();
+      log.raw(jumpBase, "***** LOG FILE OPENING *****");
+      areaLines(log, jumpBase + 1000, "MapRustbowl", 75);
+      log.at(jumpBase + 4000, ": JumpExile (Ranger) is now level 79");
+      log.at(jumpBase + 3604_000, ": JumpExile (Ranger) is now level 80");
+      log.at(jumpBase + 3610_000, ": JumpExile has been slain.");
+      log.at(jumpBase + 3620_000, ": JumpExile is a level 82 Ranger in the Standard league and is currently playing in Rustbowl.");
+      log.at(jumpBase + 3630_000, ": JumpExile (Ranger) is now level 83");
+      return log.text();
+    });
+    expectEqual("whois-jump scan exit code", (await runCli(cli, ["scan", "--game", jumpFx.game, "--docs", jumpFx.docs, "--pob", jumpFx.pob, "--out", jumpFx.out])).code, 0);
+    const jumpSnap = JSON.parse((await runCli(cli, ["status", "--out", jumpFx.out])).out);
+    expectEqual("whois-jump keeps level 80 death loss", jumpSnap.run.xpLostTotal, 7_413_219);
+    expectEqual("whois-jump advances epoch so level 82/83 have 0 deaths", jumpSnap.run.levelTimes.filter((e) => e.level >= 82).every((e) => e.deaths === 0 && e.xpLost === 0), true);
   });
 
   await check("cli: a base-class character who moved past the Trial of the Sekhemas is reminded until a trial or an ascended class line", async () => {
@@ -1277,6 +1517,7 @@ async function appLane(ctx, lane) {
         expectEqual("no overlay widget sits in the middle of the screen in edit mode, with every widget shown", await overlay.evaluate(WIDGETS_IN_SCREEN_CENTRE), []);
         expectTrue("overlay widgets are drawn", (await overlay.evaluate(count("#hud .pw-widget:not([hidden])"))) >= 2);
         expectEqual("the overlay XP widget shows the level", await overlay.evaluate(`document.querySelector('#hud [data-widget="xp"] .pw-xp-level').textContent`), "12");
+        expectEqual("the overlay XP widget hides .pw-xp-lost when session XP lost is 0", await overlay.evaluate(`document.querySelector('#hud [data-widget="xp"] .pw-xp-lost')`), null);
         await app.evaluate(click("#ov-edit"));
         await waitFile(() => overlayFile().editMode === false, "overlay.json records edit mode off");
         await overlay.until(`document.body.dataset.edit === "false" && document.body.hidden`, "the unfocused overlay hides again after leaving edit mode");
@@ -1447,6 +1688,9 @@ async function appLane(ctx, lane) {
       await app.until(`!document.getElementById("sy-sync").disabled && ${text("#sy-log-count")}.match(/^[1-9]\\d* upload/)`, "Sync now finishes and records log entry", 8000);
       const lastUpload = uploadSrv.payloads[uploadSrv.payloads.length - 1];
       expectTrue("payload includes enabled groups", Boolean(lastUpload.parsed.sessions && lastUpload.parsed.areas && lastUpload.parsed.levels && lastUpload.parsed.deaths && lastUpload.parsed.rewards));
+      expectTrue("uploaded levelTimes is non-empty", lastUpload.parsed.levels.levelTimes.length > 0);
+      expectTrue("uploaded mapRuns omit xpLost and xpLostPct", lastUpload.parsed.areas.mapRuns.every((run) => !("xpLost" in run) && !("xpLostPct" in run)));
+      expectTrue("uploaded levelTimes omit xpLost and xpLostPct", lastUpload.parsed.levels.levelTimes.every((entry) => !("xpLost" in entry) && !("xpLostPct" in entry)));
       expectEqual("payload omits disabled builds group", lastUpload.parsed.build, undefined);
       expectAbsent("upload payload", lastUpload.raw, [...CHAT_MARKERS, SERVER_IP, fx.game, fx.docs, fx.pob, "tok-secret-demo-99"]);
       const ipcUpload = await app.evaluate(`window.__TAURI__.core.invoke("upload_status")`);
@@ -1637,9 +1881,76 @@ async function appLane(ctx, lane) {
       expectTrue("active map row is T14 Backwash", (await app.evaluate(text("#jx-maps-list li:first-child"))).includes("T14") && (await app.evaluate(text("#jx-maps-list li:first-child"))).includes("Backwash"));
       const rustRow = await app.evaluate(text("#jx-maps-list li:nth-child(2)"));
       expectTrue(`completed Rustbowl shows T11, 2 portals, 1 death, 1m 30s (saw ${rustRow})`, rustRow.includes("T11") && rustRow.includes("Rustbowl") && rustRow.includes("2 portals") && rustRow.includes("1 death") && rustRow.includes("1m 30s"));
+      expectTrue(`completed Rustbowl shows -7.65K XP (saw ${rustRow})`, rustRow.includes("-7.65K XP"));
+      expectEqual("Journey hero XP lost badge is visible", await app.evaluate(`document.getElementById("jx-xp-lost").hidden`), false);
+      expectEqual("Journey hero XP lost badge shows -7.65K XP", await app.evaluate(text("#jx-xp-lost")), "-7.65K XP");
+      expectTrue("Journey hero XP lost badge tooltip marks estimate", (await app.evaluate(`document.getElementById("jx-xp-lost").title`)).includes("Est."));
+      expectEqual("bottom Pace popover shows -7.65K (-10%)", await app.evaluate(text("#sb-pace-xplost")), "-7.65K (-10%)");
       expectEqual("Atlas section opens on map entry", await app.evaluate(`document.getElementById("jx-atlas").hidden`), false);
       await app.evaluate(`document.getElementById("jx-maps").scrollIntoView({ block: "center" })`);
       await shot("journey-maps");
+      await app.evaluate(`(() => { const btn = document.getElementById("jx-timeline-btn"); if (btn && btn.getAttribute("aria-pressed") !== "true") btn.click(); return true; })()`);
+      await app.until(`document.getElementById("jx-tape").clientWidth > 0`, "Timeline opens for death XP cell check");
+      const timeCell = await app.evaluate(`(() => {
+        const cell = document.querySelector('#jx-tape [data-lane="time"] .jx-when[data-kind="now"]');
+        if (!cell) return null;
+        return {
+          level: getComputedStyle(cell).getPropertyValue("--l").trim(),
+          note: cell.querySelector(".jx-time-note").textContent.trim(),
+          text: cell.querySelector(".jx-time-deaths").textContent.trim(),
+          title: cell.querySelector(".jx-time-deaths").title,
+          scrollWidth: cell.scrollWidth,
+          clientWidth: cell.clientWidth,
+          scrollHeight: cell.scrollHeight,
+          clientHeight: cell.clientHeight,
+        };
+      })()`);
+      expectTrue(`timeline Time cell for level 15 shows death XP loss (saw ${JSON.stringify(timeCell)})`, timeCell && timeCell.level === "15" && timeCell.text.includes("-7.65K"));
+      expectTrue(`timeline Time cell tooltip marks estimate (saw ${JSON.stringify(timeCell)})`, timeCell && timeCell.title.includes("Est."));
+      expectTrue(`timeline Time cell does not overflow horizontally (saw ${JSON.stringify(timeCell)})`, timeCell && timeCell.scrollWidth <= timeCell.clientWidth + 1);
+      expectTrue(`timeline Time cell does not overflow vertically (saw ${JSON.stringify(timeCell)})`, timeCell && timeCell.scrollHeight <= timeCell.clientHeight + 1);
+      await app.evaluate(`document.querySelector('#jx-tape [data-lane="time"] .jx-when[data-kind="now"]')?.scrollIntoView({ block: "end", inline: "center" })`);
+      await shot("journey-timeline-xplost");
+      await view("overlay");
+      await setOverlayVisible(true);
+      const mapOverlay = await readyOverlay(app, 15);
+      try {
+        await mapOverlay.until(`document.querySelector('#hud [data-widget="xp"] .pw-xp-lost') !== null`, "overlay XP widget shows .pw-xp-lost after map death", 8000);
+        expectEqual("overlay XP widget shows -7.65K lost", await mapOverlay.evaluate(text('#hud [data-widget="xp"] .pw-xp-lost')), "· -7.65K lost");
+        expectEqual("map death overlay problems", mapOverlay.problems, []);
+      } finally {
+        mapOverlay.detach();
+      }
+      await setOverlayVisible(false);
+      await view("settings");
+      await app.evaluate(click('[data-subnav="settings"] [data-sub="sync"]'));
+      await app.until(`document.getElementById("settings").dataset.sub === "sync"`, "Wayofexile.com sync tab opens for mapRuns privacy check");
+      await app.evaluate(`(() => { const el = document.getElementById("sy-server"); el.value = ${js(uploadSrv.base)}; el.dispatchEvent(new Event("input", { bubbles: true })); el.dispatchEvent(new Event("change", { bubbles: true })); return true; })()`);
+      await app.evaluate(click("#sy-enabled"));
+      await app.until(`document.getElementById("sy-enabled").checked && !document.getElementById("sy-check").disabled`, "enabling sync unlocks controls for mapRuns privacy check");
+      const meBeforeMap = uploadSrv.requests.filter((r) => r === "GET /api/v1/installs/me").length;
+      await app.evaluate(click("#sy-check"));
+      await waitFile(() => uploadSrv.requests.filter((r) => r === "GET /api/v1/installs/me").length > meBeforeMap, "Test connection called GET /api/v1/installs/me for mapRuns privacy check");
+      await app.until(`${text("#sy-badge")} === "Connected" && !document.getElementById("sy-sync").disabled`, "Test connection registers install for mapRuns privacy check", 8000);
+      const beforeMapSync = uploadSrv.payloads.length;
+      await app.evaluate(click("#sy-sync"));
+      try {
+        await waitFile(() => uploadSrv.payloads.length > beforeMapSync, "Sync now sent mapRuns payload", 8000);
+      } catch (err) {
+        const syErr = await app.evaluate(text("#sy-error")).catch(() => "");
+        const syBadge = await app.evaluate(text("#sy-badge")).catch(() => "");
+        throw new Error(`${err.message}\n    badge=${JSON.stringify(syBadge)} error=${JSON.stringify(syErr)} requests=${JSON.stringify(uploadSrv.requests)} payloads=${uploadSrv.payloads.length}`);
+      }
+      await app.until(`!document.getElementById("sy-sync").disabled`, "Sync now finishes for mapRuns privacy check", 8000);
+      const mapUpload = uploadSrv.payloads[uploadSrv.payloads.length - 1];
+      expectTrue("uploaded mapRuns is non-empty", mapUpload.parsed.areas.mapRuns.length > 0);
+      expectTrue("uploaded mapRuns includes Rustbowl death", mapUpload.parsed.areas.mapRuns.some((run) => run.areaId === "MapRustbowl" && run.deaths === 1));
+      expectTrue("uploaded mapRuns omit xpLost and xpLostPct", mapUpload.parsed.areas.mapRuns.every((run) => !("xpLost" in run) && !("xpLostPct" in run)));
+      expectTrue("uploaded levelTimes is non-empty", mapUpload.parsed.levels.levelTimes.length > 0);
+      expectTrue("uploaded levelTimes omit xpLost and xpLostPct", mapUpload.parsed.levels.levelTimes.every((entry) => !("xpLost" in entry) && !("xpLostPct" in entry)));
+      await app.evaluate(click("#sy-enabled"));
+      await app.until(`!document.getElementById("sy-enabled").checked && ${text("#sy-badge")} === "Off"`, "turning sync off after mapRuns privacy check", 8000);
+      await view("journey");
       await noBanner("maps");
       noProblems("maps");
     });

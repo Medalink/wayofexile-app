@@ -141,13 +141,25 @@ pub fn describe(kind: &LogEventKind) -> (&'static str, String) {
     }
 }
 
+struct DeathRecord {
+    name: String,
+    level: Option<u8>,
+    penalty_pct: u8,
+    session_id: u32,
+    level_epoch: u32,
+    level_active_ms: i64,
+    map_seq: Option<u32>,
+}
+
 struct LevelRecord {
     level: u8,
     active_ms: i64,
     deaths: u32,
+    level_epoch: u32,
 }
 
 struct ActiveMap {
+    seq: u32,
     area_id: String,
     area_name: String,
     area_level: u8,
@@ -263,11 +275,15 @@ struct Machine<'a> {
     deaths_confirmed: bool,
     marker_deaths: Option<u32>,
     level_deaths: u32,
+    session_id: u32,
+    level_epoch: u32,
+    next_map_seq: u32,
+    death_records: Vec<DeathRecord>,
     records: Vec<LevelRecord>,
     rewards: Vec<String>,
     auto_bonuses: HashSet<String>,
     active_map: Option<ActiveMap>,
-    completed_maps: VecDeque<MapRun>,
+    completed_maps: VecDeque<(u32, MapRun)>,
     completed_map_count: u32,
     completed_map_secs_sum: u64,
     passives: Vec<String>,
@@ -319,6 +335,10 @@ impl<'a> Machine<'a> {
             deaths_confirmed: false,
             marker_deaths: None,
             level_deaths: 0,
+            session_id: 0,
+            level_epoch: 0,
+            next_map_seq: 0,
+            death_records: Vec::new(),
             records: Vec::new(),
             rewards: Vec::new(),
             auto_bonuses: HashSet::new(),
@@ -378,9 +398,15 @@ impl<'a> Machine<'a> {
         self.last_own_levelup_ts = None;
         self.records.clear();
         if self.pinned.is_none() {
+            self.death_records.clear();
+            self.level_epoch = self.level_epoch.saturating_add(1);
             self.deaths = self.marker_deaths.unwrap_or(0);
             self.deaths_confirmed = self.marker_deaths.is_some();
             self.level_deaths = 0;
+        } else {
+            for record in &mut self.death_records {
+                record.map_seq = None;
+            }
         }
         self.rewards.clear();
         self.auto_bonuses.clear();
@@ -521,17 +547,22 @@ impl<'a> Machine<'a> {
         if self.completed_maps.len() == MAX_MAP_RUNS {
             self.completed_maps.pop_front();
         }
-        self.completed_maps.push_back(MapRun {
-            area_id: map.area_id,
-            area_name: map.area_name,
-            area_level: map.area_level,
-            tier: map_tier(map.area_level),
-            started_ts: map.started_ts,
-            secs,
-            deaths: map.deaths,
-            portals: map.portals,
-            active: false,
-        });
+        self.completed_maps.push_back((
+            map.seq,
+            MapRun {
+                area_id: map.area_id,
+                area_name: map.area_name,
+                area_level: map.area_level,
+                tier: map_tier(map.area_level),
+                started_ts: map.started_ts,
+                secs,
+                deaths: map.deaths,
+                xp_lost: 0,
+                xp_lost_pct: 0,
+                portals: map.portals,
+                active: false,
+            },
+        ));
     }
 
     fn current_area_rank(&self) -> u8 {
@@ -653,6 +684,7 @@ impl<'a> Machine<'a> {
         self.settle_session_visits();
         self.party.clear();
         self.finish_active_map();
+        self.session_id = self.session_id.saturating_add(1);
         self.session_active_ms = 0;
         self.marker_active_ms = 0;
         self.marker_deaths = None;
@@ -686,7 +718,10 @@ impl<'a> Machine<'a> {
                     .area(area_id)
                     .map(|area| area.name.clone())
                     .unwrap_or_else(|| area_id.to_owned());
+                let seq = self.next_map_seq;
+                self.next_map_seq = self.next_map_seq.saturating_add(1);
                 self.active_map = Some(ActiveMap {
+                    seq,
                     area_id: area_id.to_owned(),
                     area_name,
                     area_level: level,
@@ -774,6 +809,40 @@ impl<'a> Machine<'a> {
         self.visited.iter().chain(self.session_visits.iter())
     }
 
+    fn retain_own_deaths(&mut self, own_name: &str) {
+        let mut dropped_total = 0_u32;
+        let mut dropped_level = 0_u32;
+        let mut dropped_maps: HashMap<u32, u32> = HashMap::new();
+        self.death_records.retain(|record| {
+            if record.name == own_name {
+                return true;
+            }
+            dropped_total = dropped_total.saturating_add(1);
+            if record.level_epoch == self.level_epoch {
+                dropped_level = dropped_level.saturating_add(1);
+            }
+            if let Some(seq) = record.map_seq {
+                *dropped_maps.entry(seq).or_insert(0) += 1;
+            }
+            false
+        });
+        if dropped_total > 0 {
+            if !self.deaths_confirmed {
+                self.deaths = self.deaths.saturating_sub(dropped_total);
+            }
+            self.level_deaths = self.level_deaths.saturating_sub(dropped_level);
+            for (seq, count) in dropped_maps {
+                if let Some(map) = self.active_map.as_mut().filter(|m| m.seq == seq) {
+                    map.deaths = map.deaths.saturating_sub(count);
+                } else if let Some((_, run)) =
+                    self.completed_maps.iter_mut().find(|(s, _)| *s == seq)
+                {
+                    run.deaths = run.deaths.saturating_sub(count);
+                }
+            }
+        }
+    }
+
     fn level_up(&mut self, ts_ms: i64, name: &str, class: &str, level: u8) -> bool {
         if let Some(pinned) = &self.pinned {
             if name != pinned {
@@ -800,6 +869,8 @@ impl<'a> Machine<'a> {
                 self.character = Some(name.to_owned());
                 if switching {
                     self.reset_character_stats();
+                } else {
+                    self.retain_own_deaths(name);
                 }
             }
         }
@@ -826,7 +897,19 @@ impl<'a> Machine<'a> {
                 level: finished,
                 active_ms,
                 deaths: self.level_deaths,
+                level_epoch: self.level_epoch,
             });
+        }
+        if level > 1 {
+            for record in &mut self.death_records {
+                if record.name == name
+                    && record.level.is_none()
+                    && record.level_epoch == self.level_epoch
+                    && record.session_id == self.session_id
+                {
+                    record.level = Some(level - 1);
+                }
+            }
         }
         if level <= 2 && self.own_levelups == 0 {
             self.deaths_confirmed = true;
@@ -836,6 +919,7 @@ impl<'a> Machine<'a> {
         self.level_start_certain = true;
         self.level_active_ms = 0;
         self.level_deaths = 0;
+        self.level_epoch = self.level_epoch.saturating_add(1);
         self.own_levelups += 1;
         self.last_own_levelup_ts = Some(ts_ms);
         true
@@ -892,11 +976,25 @@ impl<'a> Machine<'a> {
                 self.character = Some(name.to_owned());
                 if switching {
                     self.reset_character_stats();
+                } else {
+                    self.retain_own_deaths(name);
                 }
             }
         }
         let clamped = level.clamp(1, MAX_LEVEL);
-        let same_level = self.level == Some(clamped);
+        let prev_level = self.level;
+        let same_level = prev_level == Some(clamped);
+        if same_level || prev_level.is_none() {
+            for record in &mut self.death_records {
+                if record.name == name
+                    && record.level.is_none()
+                    && record.level_epoch == self.level_epoch
+                    && record.session_id == self.session_id
+                {
+                    record.level = Some(clamped);
+                }
+            }
+        }
         self.identified = true;
         self.detected_in_session = true;
         self.active_is_foreign = false;
@@ -906,6 +1004,10 @@ impl<'a> Machine<'a> {
         self.level = Some(clamped);
         self.level_from_log = true;
         if !same_level {
+            if prev_level.is_some() {
+                self.level_epoch = self.level_epoch.saturating_add(1);
+                self.level_deaths = 0;
+            }
             self.level_start_certain = false;
             self.level_active_ms = 0;
         }
@@ -925,11 +1027,26 @@ impl<'a> Machine<'a> {
             if let Some(count) = self.marker_deaths.as_mut() {
                 *count += 1;
             }
-            if let Some(map) = self.active_map.as_mut()
+            let map_seq = if let Some(map) = self.active_map.as_mut()
                 && map.inside
             {
                 map.deaths = map.deaths.saturating_add(1);
-            }
+                Some(map.seq)
+            } else {
+                None
+            };
+            let penalty_pct = self
+                .game
+                .death_xp_penalty_pct(self.area_id.as_deref(), self.area_level);
+            self.death_records.push(DeathRecord {
+                name: name.to_owned(),
+                level: self.level,
+                penalty_pct,
+                session_id: self.session_id,
+                level_epoch: self.level_epoch,
+                level_active_ms: self.level_active_ms,
+                map_seq,
+            });
         }
         ours
     }
@@ -941,6 +1058,30 @@ impl<'a> Machine<'a> {
         } else {
             0
         }
+    }
+}
+
+fn resolved_death_loss(
+    game: &GameData,
+    record: &DeathRecord,
+    current_epoch: u32,
+    current_session: u32,
+    manual: Option<u8>,
+) -> (u64, u32) {
+    let effective_level = record.level.or_else(|| {
+        (record.level_epoch == current_epoch && record.session_id == current_session)
+            .then_some(manual)
+            .flatten()
+    });
+    if record.penalty_pct == 0 || effective_level == Some(MAX_LEVEL) {
+        (0, 0)
+    } else if let Some(lvl) = effective_level {
+        (
+            game.death_xp_loss(lvl, record.penalty_pct),
+            u32::from(record.penalty_pct),
+        )
+    } else {
+        (0, u32::from(record.penalty_pct))
     }
 }
 
@@ -1002,13 +1143,86 @@ pub fn reduce(
         None
     };
 
+    let own_character = progress
+        .pinned_character
+        .as_deref()
+        .or(machine.character.as_deref());
+    let mut xp_lost_total: u64 = 0;
+    let mut xp_lost_pct_total: u32 = 0;
+    let mut xp_lost_session: u64 = 0;
+    let mut xp_lost_pct_session: u32 = 0;
+    let mut epoch_losses: HashMap<u32, (u64, u32)> = HashMap::new();
+    let mut map_losses: HashMap<u32, (u64, u32)> = HashMap::new();
+    for record in &machine.death_records {
+        if let Some(own) = own_character
+            && record.name != own
+        {
+            continue;
+        }
+        let (lost, pct) = resolved_death_loss(
+            game,
+            record,
+            machine.level_epoch,
+            machine.session_id,
+            manual,
+        );
+        xp_lost_total = xp_lost_total.saturating_add(lost);
+        xp_lost_pct_total = xp_lost_pct_total.saturating_add(pct);
+        if record.session_id == machine.session_id {
+            xp_lost_session = xp_lost_session.saturating_add(lost);
+            xp_lost_pct_session = xp_lost_pct_session.saturating_add(pct);
+        }
+        let epoch_entry = epoch_losses.entry(record.level_epoch).or_insert((0, 0));
+        epoch_entry.0 = epoch_entry.0.saturating_add(lost);
+        epoch_entry.1 = epoch_entry.1.saturating_add(pct);
+        if let Some(seq) = record.map_seq {
+            let map_entry = map_losses.entry(seq).or_insert((0, 0));
+            map_entry.0 = map_entry.0.saturating_add(lost);
+            map_entry.1 = map_entry.1.saturating_add(pct);
+        }
+    }
+    let (xp_lost_level, xp_lost_pct_level) = epoch_losses
+        .get(&machine.level_epoch)
+        .copied()
+        .unwrap_or((0, 0));
+    let death_xp_penalty_pct = if level == Some(MAX_LEVEL) {
+        0
+    } else {
+        game.death_xp_penalty_pct(machine.area_id.as_deref(), machine.area_level)
+    };
+
     let rate = rate_from_records(game, &machine.records);
     let xp_per_hour = (rate > 0).then_some(rate);
     let xp_needed = level.map(|lvl| game.xp_to_next(lvl));
     let projected = match (elapsed_in_level_ms, xp_per_hour, xp_needed) {
         (Some(elapsed), Some(rate), Some(needed)) => {
-            let gained = rate as f64 * elapsed as f64 / 3_600_000.0;
-            Some((gained.round() as u64).min(needed))
+            let needed_f = needed as f64;
+            let mut xp = 0.0_f64;
+            let mut last_ms = 0_i64;
+            let rate_per_ms = rate as f64 / 3_600_000.0;
+            for record in &machine.death_records {
+                if record.level_epoch != machine.level_epoch {
+                    continue;
+                }
+                if let Some(own) = own_character
+                    && record.name != own
+                {
+                    continue;
+                }
+                let at_ms = record.level_active_ms.clamp(last_ms, elapsed);
+                xp = (xp + (at_ms - last_ms) as f64 * rate_per_ms).min(needed_f);
+                last_ms = at_ms;
+                let (lost, _) = resolved_death_loss(
+                    game,
+                    record,
+                    machine.level_epoch,
+                    machine.session_id,
+                    manual,
+                );
+                xp = (xp - lost as f64).max(0.0);
+            }
+            xp = (xp + (elapsed - last_ms) as f64 * rate_per_ms).min(needed_f);
+            Some((xp.round() as u64).min(needed))
         }
         _ => None,
     };
@@ -1038,18 +1252,32 @@ pub fn reduce(
     let mut level_times: Vec<LevelTime> = machine
         .records
         .iter()
-        .map(|record| LevelTime {
-            level: record.level,
-            secs: (record.active_ms / 1000).max(0) as u64,
-            deaths: record.deaths,
-            done: true,
+        .map(|record| {
+            let (xp_lost, xp_lost_pct) = epoch_losses
+                .get(&record.level_epoch)
+                .copied()
+                .unwrap_or((0, 0));
+            LevelTime {
+                level: record.level,
+                secs: (record.active_ms / 1000).max(0) as u64,
+                deaths: record.deaths,
+                xp_lost,
+                xp_lost_pct,
+                done: true,
+            }
         })
         .collect();
     if let (Some(lvl), Some(elapsed)) = (level, elapsed_in_level_ms) {
+        let (xp_lost, xp_lost_pct) = epoch_losses
+            .get(&machine.level_epoch)
+            .copied()
+            .unwrap_or((0, 0));
         level_times.push(LevelTime {
             level: lvl,
             secs: (elapsed / 1000).max(0) as u64,
             deaths: machine.level_deaths,
+            xp_lost,
+            xp_lost_pct,
             done: false,
         });
     }
@@ -1080,6 +1308,7 @@ pub fn reduce(
     let mut map_runs = Vec::with_capacity(machine.completed_maps.len() + 1);
     if let Some(active) = &machine.active_map {
         let extra = if active.inside { tail_ms } else { 0 };
+        let (xp_lost, xp_lost_pct) = map_losses.get(&active.seq).copied().unwrap_or((0, 0));
         map_runs.push(MapRun {
             area_id: active.area_id.clone(),
             area_name: active.area_name.clone(),
@@ -1088,15 +1317,21 @@ pub fn reduce(
             started_ts: active.started_ts.clone(),
             secs: ((active.active_ms + extra) / 1000).max(0) as u64,
             deaths: active.deaths,
+            xp_lost,
+            xp_lost_pct,
             portals: active.portals,
             active: true,
         });
     }
-    for run in machine.completed_maps.iter().rev() {
+    for (seq, run) in machine.completed_maps.iter().rev() {
         if map_runs.len() >= MAX_MAP_RUNS {
             break;
         }
-        map_runs.push(run.clone());
+        let (xp_lost, xp_lost_pct) = map_losses.get(seq).copied().unwrap_or((0, 0));
+        let mut entry = run.clone();
+        entry.xp_lost = xp_lost;
+        entry.xp_lost_pct = xp_lost_pct;
+        map_runs.push(entry);
     }
     let maps_completed = machine.completed_map_count;
     let map_avg_secs =
@@ -1130,6 +1365,13 @@ pub fn reduce(
         area_secs: ((machine.area_active_ms + tail_ms) / 1000).max(0) as u64,
         load_secs: machine.load_secs,
         deaths: machine.deaths_confirmed.then_some(machine.deaths),
+        xp_lost_total,
+        xp_lost_pct_total,
+        xp_lost_session,
+        xp_lost_pct_session,
+        xp_lost_level,
+        xp_lost_pct_level,
+        death_xp_penalty_pct,
         level_times,
         build_loaded_name: machine.build_loaded.clone(),
         filter_loaded_id: machine.filter_id.clone(),

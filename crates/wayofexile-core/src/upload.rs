@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
-use crate::model::{AppSnapshot, BuildFormat, CampaignBonus, LevelTime, MapRun, UploadGroups};
+use crate::model::{AppSnapshot, BuildFormat, CampaignBonus, UploadGroups};
 
 pub const DEFAULT_SERVER: &str = "https://wayofexile.com";
 pub const MAX_LOG_ENTRIES: usize = 20;
@@ -98,17 +98,40 @@ pub struct UploadSessions {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct UploadMapRun {
+    pub area_id: String,
+    pub area_name: String,
+    pub area_level: u8,
+    pub tier: u8,
+    pub started_ts: String,
+    pub secs: u64,
+    pub deaths: u32,
+    pub portals: u32,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct UploadAreas {
     pub visited_areas: Vec<String>,
-    pub map_runs: Vec<MapRun>,
+    pub map_runs: Vec<UploadMapRun>,
     pub maps_completed: u32,
     pub map_avg_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct UploadLevelTime {
+    pub level: u8,
+    pub secs: u64,
+    pub deaths: u32,
+    pub done: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct UploadLevels {
-    pub level_times: Vec<LevelTime>,
+    pub level_times: Vec<UploadLevelTime>,
     pub xp_per_hour: Option<u64>,
 }
 
@@ -299,12 +322,35 @@ pub fn build_payload(snapshot: &AppSnapshot, groups: &UploadGroups) -> UploadPay
         }),
         areas: groups.areas.then(|| UploadAreas {
             visited_areas: run.visited_areas.clone(),
-            map_runs: run.map_runs.clone(),
+            map_runs: run
+                .map_runs
+                .iter()
+                .map(|entry| UploadMapRun {
+                    area_id: entry.area_id.clone(),
+                    area_name: entry.area_name.clone(),
+                    area_level: entry.area_level,
+                    tier: entry.tier,
+                    started_ts: entry.started_ts.clone(),
+                    secs: entry.secs,
+                    deaths: entry.deaths,
+                    portals: entry.portals,
+                    active: entry.active,
+                })
+                .collect(),
             maps_completed: run.maps_completed,
             map_avg_secs: run.map_avg_secs,
         }),
         levels: groups.levels.then(|| UploadLevels {
-            level_times: run.level_times.clone(),
+            level_times: run
+                .level_times
+                .iter()
+                .map(|entry| UploadLevelTime {
+                    level: entry.level,
+                    secs: entry.secs,
+                    deaths: entry.deaths,
+                    done: entry.done,
+                })
+                .collect(),
             xp_per_hour: run.xp_per_hour,
         }),
         deaths: groups.deaths.then_some(UploadDeaths { deaths: run.deaths }),
