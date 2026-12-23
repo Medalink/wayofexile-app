@@ -73,6 +73,10 @@ let pobBusy = false;
 let pobInstallBusy = false;
 let pobError = "";
 let pobOptions = { skillGroup: null, weaponSet: null, bossMode: null };
+let eqWs = 1;
+let eqTooltipPinned = false;
+let eqTooltipAnchor = null;
+let eqHoverTimer = 0;
 
 const journey = $("journey");
 const gemJourney = createGemJourney(artTile, flushCenter);
@@ -80,6 +84,7 @@ const treePage = $("tree");
 const tape = $("jx-tape");
 const detail = $("jx-detail");
 const hovertip = $("jx-hovertip");
+const eqTooltip = $("eq-tooltip");
 const treeCtrl = createTreeController({ call, applySnapshot, toast });
 let hoverTimer = 0;
 
@@ -267,8 +272,28 @@ function showHoverTip(spec, anchor) {
         if (mods.length) {
           kids.push(h("ul", { class: "jx-hovertip-list" }, mods.slice(0, 5).map((line) => h("li", null, line))));
         }
-        kids.push(h("p", { class: "jx-hovertip-foot" }, "Copy in-game (Ctrl+C) to grade"));
+        const eqItem = (snap?.linkedCharacter?.equippedItems ?? []).find((entry) => slotMatchesStep(entry.slot, step, snap?.activeBuild?.format));
+        if (eqItem) {
+          const matchNote = finite(eqItem.gradePct) ? ` (${eqItem.gradePct}% match)` : "";
+          kids.push(h("p", { class: "jx-hovertip-sub" }, `Currently equipped: ${eqItem.name || eqItem.base}${matchNote}`));
+        }
+        const missingHint = pobResistGapHint(pobStatus?.calc);
+        if (missingHint) {
+          kids.push(h("p", { class: "jx-hovertip-foot" }, missingHint));
+        } else {
+          kids.push(h("p", { class: "jx-hovertip-foot" }, "Copy in-game (Ctrl+C) to grade"));
+        }
       } else if (step.kind === "skill") {
+        const dpsEntry = matchSkillDps(step.title, pobStatus?.calc?.skillsDps);
+        if (dpsEntry && finite(dpsEntry.combinedDps) && dpsEntry.combinedDps > 0) {
+          const share = finite(dpsEntry.dpsSharePct) ? ` (${Math.round(dpsEntry.dpsSharePct)}%)` : "";
+          const speed = finite(dpsEntry.speed) ? ` · ${dpsEntry.speed.toFixed(2)}/s` : "";
+          kids.push(h("p", { class: "jx-hovertip-sub" }, `PoB2: ${compact(dpsEntry.combinedDps)} DPS${share}${speed}`));
+        }
+        const eqSkill = matchEquippedSkill(step.title, snap?.linkedCharacter?.equippedSkills);
+        if ((eqSkill?.missingGuideSupports ?? []).length > 0) {
+          kids.push(h("p", { class: "jx-hovertip-foot" }, `Missing supports: ${eqSkill.missingGuideSupports.join(", ")}`));
+        }
         const supports = (step.supports ?? []).map((s) => s.name);
         if (supports.length) {
           kids.push(h("ul", { class: "jx-hovertip-list" }, h("li", null, `Supports: ${supports.join(", ")}`)));
@@ -2111,6 +2136,357 @@ function pobResChip(label, value, overCap, cap) {
     over > 0 ? ` (+${over}%)` : null);
 }
 
+const normKey = (value) => (value ?? "").trim().toLowerCase().replace(/[^a-z0-9]+/g, "");
+const RARITY_FRAME = { Normal: "normal", Magic: "magic", Rare: "rare", Unique: "unique" };
+
+function matchSkillDps(name, skillsDps) {
+  const key = normKey(name);
+  if (!key || !skillsDps?.length) return null;
+  return skillsDps.find((entry) => normKey(entry.name) === key || normKey(entry.label) === key) ?? null;
+}
+
+function matchEquippedSkill(name, equippedSkills, weaponSet = null, usedSet = null, pobIndex = null) {
+  if (!equippedSkills?.length) return null;
+  const key = normKey(name);
+  if (!key) return null;
+  const avail = usedSet ? equippedSkills.filter((entry) => !usedSet.has(entry)) : equippedSkills;
+  if (!avail.length) return null;
+  if (pobIndex != null) {
+    const byIdxAndName = avail.find((entry) => entry.socketGroupIndex === pobIndex && normKey(entry.mainSkill) === key);
+    if (byIdxAndName) return byIdxAndName;
+  }
+  const byNameAndWs = avail.find((entry) => normKey(entry.mainSkill) === key && (weaponSet == null || entry.weaponSet == null || entry.weaponSet === weaponSet));
+  if (byNameAndWs) return byNameAndWs;
+  return avail.find((entry) => normKey(entry.mainSkill) === key) ?? null;
+}
+
+function normalizeSlotLabel(s) {
+  return (s ?? "").toLowerCase().replace(/[^a-z0-9]/g, "");
+}
+
+function itemStepSlotTargets(equippedSlot, buildFormat) {
+  const isPob2 = (buildFormat ?? "").toLowerCase() === "pob2";
+  switch (equippedSlot) {
+    case "Weapon 1": return ["weapon1", "weapon"];
+    case "Weapon 2": return isPob2 ? ["weapon2"] : ["offhand", "offhand1"];
+    case "Weapon 1 (Set 2)": return isPob2 ? ["weapon1swap"] : ["weapon2"];
+    case "Weapon 2 (Set 2)": return isPob2 ? ["weapon2swap"] : ["offhand2"];
+    case "Weapon 1 (Set 3)": return isPob2 ? ["weapon1set3"] : ["weapon3"];
+    case "Weapon 2 (Set 3)": return isPob2 ? ["weapon2set3"] : ["offhand3"];
+    case "Ring 1": return ["ring1", "ring"];
+    case "Ring 2": return ["ring2", "ring"];
+    case "Ring 3": return ["ring3", "ring"];
+    case "Flask 1": return ["flask1", "flask"];
+    case "Flask 2": return ["flask2", "flask"];
+    case "Charm 1": return ["charm1", "charm"];
+    case "Charm 2": return ["charm2", "charm"];
+    case "Charm 3": return ["charm3", "charm"];
+    case "Charm 4": return ["charm4", "charm"];
+    case "Charm 5": return ["charm5", "charm"];
+    case "Charm 6": return ["charm6", "charm"];
+    default: return [];
+  }
+}
+
+function weaponSetOfSlot(slotName) {
+  const s = (slotName ?? "").trim();
+  if (/^Weapon\s*[12]\s*\(?\s*Set\s*3\s*\)?$/i.test(s)) return 3;
+  if (/^Weapon\s*[12]\s*\(?\s*(Swap|Set\s*2)\s*\)?$/i.test(s)) return 2;
+  if (/^Weapon\s*[12]$/i.test(s) || /^Weapon$/i.test(s) || /^Offhand$/i.test(s)) return 1;
+  return null;
+}
+
+function baseSlotKey(slotName) {
+  const s = (slotName ?? "").trim();
+  if (/^Weapon\s*1\b|^Weapon$/i.test(s)) return "weapon1";
+  if (/^Weapon\s*2\b|^Offhand$/i.test(s)) return "weapon2";
+  if (/^Body\s*Armours?$/i.test(s)) return "bodyarmour";
+  if (/^Helmets?$/i.test(s)) return "helmet";
+  if (/^Gloves?$/i.test(s)) return "gloves";
+  if (/^Boots?$/i.test(s)) return "boots";
+  if (/^Belts?$/i.test(s)) return "belt";
+  if (/^Amulets?$/i.test(s)) return "amulet";
+  if (/^Ring\s*1$|^Ring$/i.test(s)) return "ring1";
+  if (/^Ring\s*2$/i.test(s)) return "ring2";
+  if (/^Ring\s*3$/i.test(s)) return "ring3";
+  if (/^Flask\s*1$/i.test(s)) return "flask1";
+  if (/^Flask\s*2$/i.test(s)) return "flask2";
+  if (/^Charm\s*1$/i.test(s)) return "charm1";
+  if (/^Charm\s*2$/i.test(s)) return "charm2";
+  if (/^Charm\s*3$/i.test(s)) return "charm3";
+  if (/^Charm\s*4$/i.test(s)) return "charm4";
+  if (/^Charm\s*5$/i.test(s)) return "charm5";
+  if (/^Charm\s*6$/i.test(s)) return "charm6";
+  return normKey(s);
+}
+
+function slotMatchesStep(slotName, step, buildFormat) {
+  if (!step || step.kind !== "item") return false;
+  const targets = itemStepSlotTargets(slotName, buildFormat);
+  if (targets.length > 0) {
+    return targets.includes(normalizeSlotLabel(step.label));
+  }
+  return baseSlotKey(slotName) === baseSlotKey(step.label);
+}
+
+function guideStepForSlot(slotName, activeBuild, level) {
+  const steps = (activeBuild?.steps ?? []).filter((step) => slotMatchesStep(slotName, step, activeBuild?.format));
+  if (!steps.length) return null;
+  if (finite(level)) {
+    const atOrBelow = steps.filter((step) => step.level <= level).sort((a, b) => b.level - a.level);
+    if (atOrBelow.length) return atOrBelow[0];
+  }
+  return [...steps].sort((a, b) => a.level - b.level)[0];
+}
+
+function pobResistGapHint(calc) {
+  if (!calc) return "";
+  const gaps = [];
+  if (finite(calc.missingFireRes) && calc.missingFireRes > 0) gaps.push(`+${Math.ceil(calc.missingFireRes)}% Fire`);
+  if (finite(calc.missingColdRes) && calc.missingColdRes > 0) gaps.push(`+${Math.ceil(calc.missingColdRes)}% Cold`);
+  if (finite(calc.missingLightningRes) && calc.missingLightningRes > 0) gaps.push(`+${Math.ceil(calc.missingLightningRes)}% Light`);
+  return gaps.length ? `PoB2 priority: ${gaps.join(", ")} Res` : "";
+}
+
+function renderJourneyPobBar() {
+  const bar = $("jx-pob-bar");
+  if (!bar) return;
+  const calc = pobStatus?.calc ?? null;
+  if (!calc) {
+    bar.hidden = true;
+    return;
+  }
+  bar.hidden = false;
+  const primaryDps = finite(calc.fullDps) && calc.fullDps > 0 ? calc.fullDps : calc.combinedDps;
+  const dpsLabel = calc.dpsMetricLabel || (finite(calc.fullDps) && calc.fullDps > 0 ? "Full DPS" : "Combined DPS");
+  const showTotal = (calc.skillsDps?.length ?? 0) > 1 && finite(calc.totalGemDps) && Math.abs(calc.totalGemDps - primaryDps) >= 1;
+  const resChip = (short, val, maxCap) => {
+    const v = finite(val) ? Math.round(val) : 0;
+    const cap = finite(maxCap) && maxCap > 0 ? Math.round(maxCap) : 75;
+    return h("i", { dataset: { tone: v >= cap ? "success" : "danger" } }, `${short} ${v}%`);
+  };
+  const tip = calc.tips?.[0] ?? null;
+  const sig = JSON.stringify([dpsLabel, Math.round(primaryDps), showTotal ? Math.round(calc.totalGemDps) : 0, Boolean(calc.totalGemDpsIncomplete), Math.round(calc.ehp ?? 0), Math.round(calc.fireRes ?? 0), Math.round(calc.coldRes ?? 0), Math.round(calc.lightningRes ?? 0), tip?.title ?? "", tip?.detail ?? ""]);
+  renderIf("jx-pob-bar", sig, () => {
+    const items = [
+      h("span", { class: "jx-pob-bar-metric" }, h("span", null, dpsLabel), h("b", null, compact(primaryDps))),
+      showTotal ? h("span", { class: "jx-pob-bar-metric" }, h("span", null, calc.totalGemDpsIncomplete ? "All gems (partial)" : "All gems"), h("b", null, compact(calc.totalGemDps))) : null,
+      h("span", { class: "jx-pob-bar-metric" }, h("span", null, "EHP"), h("b", null, compact(calc.ehp))),
+      h("span", { class: "jx-pob-bar-res", "aria-label": "Elemental resistances" },
+        resChip("F", calc.fireRes, calc.fireResMax),
+        resChip("C", calc.coldRes, calc.coldResMax),
+        resChip("L", calc.lightningRes, calc.lightningResMax)),
+      tip ? h("span", { class: "jx-pob-bar-tip", title: `${tip.title}: ${tip.detail}` }, `${tip.title} — ${tip.detail}`) : null,
+      h("a", { class: "sd-btn sd-btn-ghost sd-btn-sm jx-pob-bar-link", href: "#gear" }, "Equipment"),
+    ].filter(Boolean);
+    bar.replaceChildren(...items);
+  });
+}
+
+function hideEqTooltip(force = false) {
+  clearTimeout(eqHoverTimer);
+  eqHoverTimer = 0;
+  if (!eqTooltip) return;
+  if (eqTooltipPinned && !force) return;
+  eqTooltipPinned = false;
+  if (eqTooltipAnchor) {
+    eqTooltipAnchor.removeAttribute("data-pinned");
+    eqTooltipAnchor = null;
+  }
+  eqTooltip.removeAttribute("data-pinned");
+  eqTooltip.hidden = true;
+}
+
+function fillEqTooltip(spec) {
+  if (!eqTooltip) return;
+  if (spec.kind === "empty") {
+    const step = spec.guideStep;
+    const mods = step?.mods ?? [];
+    eqTooltip.replaceChildren(
+      h("div", { class: "pw-tip-head", dataset: { frame: "normal" } },
+        h("b", null, spec.slot),
+        h("span", null, "Empty slot")),
+      h("div", { class: "pw-tip-body" },
+        step ? h("p", { class: "pw-tip-req" }, "Guide target: ", h("b", null, step.title), ` (Lv ${step.level})`) : h("p", { class: "pw-tip-req" }, "No item equipped"),
+        mods.length ? h("ul", { class: "pw-tip-mods" }, mods.slice(0, 6).map((line) => h("li", null, line))) : null),
+    );
+    return;
+  }
+
+  const item = spec.item;
+  const frame = RARITY_FRAME[item.rarity] ?? "normal";
+  const showBase = item.name && item.base && item.name !== item.base;
+  const propsLines = [
+    item.itemClass ? h("span", null, item.itemClass) : null,
+    finite(item.quality) && item.quality > 0 ? h("span", null, "Quality: ", h("b", null, `+${item.quality}%`)) : null,
+    item.sockets ? h("span", null, "Sockets: ", h("b", null, item.sockets)) : null,
+    ...(item.properties ?? []).map((line) => h("span", null, line)),
+  ].filter(Boolean);
+
+  const reqLines = [
+    finite(item.itemLevel) && item.itemLevel > 0 ? h("span", null, "Item Level: ", h("b", null, String(item.itemLevel))) : null,
+    ...(item.requirements ?? []).map((line) => h("span", null, line)),
+  ].filter(Boolean);
+
+  const enchant = item.enchantMods ?? [];
+  const implicit = item.implicitMods ?? [];
+  const explicit = (item.explicitMods?.length || enchant.length || implicit.length) ? (item.explicitMods ?? []) : (item.mods ?? []);
+
+  const hasGuide = Boolean(item.verdict || item.guideSlotTarget || (item.matchedMods ?? []).length);
+  const gradeTone = item.verdict === "Upgrade" ? "success" : item.verdict === "Low match" ? "danger" : "pending";
+  const guideBlock = hasGuide
+    ? h("div", { class: "eq-tip-guide" },
+        h("div", { class: "eq-tip-guide-head" },
+          h("b", null, item.guideSlotTarget ? `Guide target · ${item.guideSlotTarget}` : "Active guide match"),
+          item.verdict && finite(item.gradePct)
+            ? h("span", { class: "sd-badge", dataset: { tone: gradeTone } }, `${item.verdict} ${item.gradePct}%`)
+            : null),
+        (item.matchedMods ?? []).length
+          ? h("ul", { class: "pw-tip-mods" }, item.matchedMods.slice(0, 6).map((mod) =>
+              h("li", { dataset: { matched: String(mod.matched) } }, mod.matched ? (mod.actual || mod.target) : `Missing: ${mod.target}`)))
+          : null)
+    : null;
+
+  eqTooltip.replaceChildren(
+    h("div", { class: "pw-tip-head", dataset: { frame } },
+      h("b", null, item.name || item.base || item.slot),
+      showBase ? h("span", null, item.base) : h("span", null, item.slot)),
+    h("div", { class: "pw-tip-body" },
+      propsLines.length ? h("div", { class: "eq-tip-props" }, ...propsLines) : null,
+      reqLines.length ? h("div", { class: "eq-tip-reqs" }, ...reqLines) : null,
+      enchant.length ? h("ul", { class: "pw-tip-mods" }, enchant.map((line) => h("li", { class: "eq-tip-enchant" }, line))) : null,
+      implicit.length ? h("ul", { class: "pw-tip-mods" }, implicit.map((line) => h("li", { class: "eq-tip-implicit" }, line))) : null,
+      explicit.length ? h("ul", { class: "pw-tip-mods" }, explicit.map((line) => h("li", { class: "eq-tip-explicit" }, line))) : null,
+      item.corrupted ? h("p", { class: "eq-tip-corrupted" }, "Corrupted") : null,
+      guideBlock),
+  );
+}
+
+function showEqTooltip(spec, anchor, pin = false) {
+  if (!eqTooltip || !anchor) return;
+  if (eqTooltipPinned && !pin && anchor !== eqTooltipAnchor) return;
+  clearTimeout(eqHoverTimer);
+  const open = () => {
+    if (!anchor.isConnected) return;
+    if (eqTooltipAnchor && eqTooltipAnchor !== anchor) eqTooltipAnchor.removeAttribute("data-pinned");
+    eqTooltipAnchor = anchor;
+    if (pin) {
+      eqTooltipPinned = true;
+      anchor.dataset.pinned = "true";
+      eqTooltip.dataset.pinned = "true";
+    }
+    fillEqTooltip(spec);
+    eqTooltip.hidden = false;
+    place(eqTooltip, anchor, { side: "right", align: "start" });
+  };
+  if (pin) {
+    if (eqTooltipPinned && eqTooltipAnchor === anchor) {
+      hideEqTooltip(true);
+      return;
+    }
+    open();
+  } else {
+    eqHoverTimer = setTimeout(open, 70);
+  }
+}
+
+function switchEquipmentWeaponSet(ws) {
+  if (![1, 2, 3].includes(ws)) return;
+  eqWs = ws;
+  hideEqTooltip(true);
+  if (pobStatus?.available && pobStatus?.hasSnapshotXml) {
+    runPobCalc({ weaponSet: ws });
+  } else if (snap) {
+    renderGear();
+  }
+}
+
+function eqSlotButton({ slot, shortLabel, posClass, size = "wide", item = null, guideStep = null, altWs = null }) {
+  const isEquipped = Boolean(item);
+  const gradeTone = item?.verdict === "Upgrade" ? "success" : item?.verdict === "Low match" ? "danger" : "pending";
+  const hasGrade = isEquipped && item.verdict && finite(item.gradePct);
+  const fullBadge = isEquipped ? (hasGrade ? `${item.verdict} ${item.gradePct}%` : item.rarity) : "";
+  const spec = isEquipped ? { kind: "item", item } : { kind: "empty", slot, guideStep };
+  const classes = ["eq-slot", posClass, isEquipped ? "gr-card" : null].filter(Boolean).join(" ");
+  const label = isEquipped ? `${item.slot}: ${item.name || item.base}` : guideStep ? `${slot} (Empty, guide: ${guideStep.title})` : `${slot} (Empty)`;
+  const props = {
+    type: "button",
+    class: classes,
+    "aria-label": label,
+    dataset: {
+      slot: isEquipped ? item.slot : slot,
+      equipped: String(isEquipped),
+      size,
+      rarity: isEquipped ? item.rarity : undefined,
+      hasGuide: !isEquipped && guideStep ? "true" : undefined,
+      altWs: altWs != null ? String(altWs) : undefined,
+    },
+    onmouseenter: (event) => showEqTooltip(spec, event.currentTarget, false),
+    onmouseleave: () => hideEqTooltip(false),
+    onfocus: (event) => showEqTooltip(spec, event.currentTarget, false),
+    onblur: () => hideEqTooltip(false),
+    onclick: (event) => {
+      if (altWs != null) {
+        switchEquipmentWeaponSet(altWs);
+        return;
+      }
+      if (!isEquipped && !guideStep) return;
+      showEqTooltip(spec, event.currentTarget, true);
+    },
+  };
+
+  if (!isEquipped) {
+    return h("button", props,
+      guideStep ? h("span", { class: "eq-slot-guide-dot", "aria-hidden": "true" }) : null,
+      h("span", { class: "eq-slot-empty" }, shortLabel || slot),
+      guideStep ? h("span", { class: "eq-slot-guide-lbl" }, "Guide") : null);
+  }
+
+  const modsHidden = (item.mods ?? []).length
+    ? h("ul", { class: "gr-mods sd-sr-only" }, item.mods.map((line) => h("li", null, line)))
+    : null;
+
+  if (altWs != null) {
+    return h("button", props,
+      h("div", { class: "eq-alt-body" },
+        artTile(item.artKey, "bag", "eq-art"),
+        h("div", { class: "eq-alt-text" },
+          h("span", { class: "gr-slot eq-slot-label" }, item.slot),
+          h("span", { class: "eq-item-name" }, item.name || item.base),
+          h("span", { class: "sd-badge", dataset: { tone: hasGrade ? gradeTone : "neutral" } }, fullBadge))),
+      modsHidden);
+  }
+
+  if (size === "1x1") {
+    return h("button", props,
+      h("span", { class: "gr-slot sd-sr-only" }, item.slot),
+      h("span", { class: "sd-badge sd-sr-only", dataset: { tone: hasGrade ? gradeTone : "neutral" } }, fullBadge),
+      artTile(item.artKey, "bag", "eq-art"),
+      hasGrade ? h("span", { class: "eq-pct", dataset: { tone: gradeTone }, "aria-hidden": "true" }, `${item.gradePct}%`) : null,
+      modsHidden);
+  }
+
+  if (posClass === "eq-pos-belt") {
+    return h("button", props,
+      h("span", { class: "sd-badge sd-sr-only", dataset: { tone: hasGrade ? gradeTone : "neutral" } }, fullBadge),
+      artTile(item.artKey, "bag", "eq-art"),
+      h("div", { class: "eq-slot-foot" },
+        h("span", { class: "gr-slot eq-slot-label" }, item.slot),
+        h("span", { class: "eq-item-name" }, item.name || item.base)),
+      hasGrade ? h("span", { class: "eq-pct", dataset: { tone: gradeTone }, "aria-hidden": "true" }, `${item.gradePct}%`) : null,
+      modsHidden);
+  }
+
+  return h("button", props,
+    h("span", { class: "eq-slot-top" },
+      h("span", { class: "sd-badge", dataset: { tone: hasGrade ? gradeTone : "neutral" } }, fullBadge)),
+    artTile(item.artKey, "bag", "eq-art"),
+    h("div", { class: "eq-slot-foot" },
+      h("span", { class: "gr-slot eq-slot-label" }, item.slot),
+      h("span", { class: "eq-item-name" }, item.name || item.base)),
+    modsHidden);
+}
+
 function applyPobStatus(next) {
   if (!next) return;
   const prevSource = pobStatus?.calc?.source ?? pobStatus?.source ?? null;
@@ -2132,6 +2508,7 @@ function applyPobStatus(next) {
     }
     if (finite(next.calc.weaponSet) && next.calc.weaponSet > 0) {
       pobOptions.weaponSet = next.calc.weaponSet;
+      eqWs = next.calc.weaponSet;
     }
     if (pobOptions.bossMode == null && typeof next.calc.bossMode === "string" && next.calc.bossMode) {
       pobOptions.bossMode = next.calc.bossMode;
@@ -2305,7 +2682,7 @@ function renderPob() {
     const defenseRows = [
       pobKvRow("Armour / Evasion", `${compact(calc.armour)} / ${compact(calc.evasion)}`),
       pobKvRow("Block Chance", `${finite(calc.blockChance) ? calc.blockChance.toFixed(0) : "0"}%`),
-      pobKvRow("Fire / Cold / Light Max", `${compact(calc.fireMaxHit)} / ${compact(calc.coldMaxHit)} / ${compact(calc.lightningMaxHit)}`),
+      pobKvRow("Elem Max Hit", `${compact(calc.fireMaxHit)} / ${compact(calc.coldMaxHit)} / ${compact(calc.lightningMaxHit)}`),
       pobKvRow("Chaos Max Hit", compact(calc.chaosMaxHit)),
       pobKvRow("Str / Dex / Int", `${num(calc.strength)} / ${num(calc.dexterity)} / ${num(calc.intelligence)}`),
       pobKvRow("Movement Speed", movePct),
@@ -2337,13 +2714,20 @@ async function refreshPobStatus() {
   const next = await tauriInvoke("pob_status", {}).catch(() => null);
   if (next) {
     applyPobStatus(next);
-    renderPob();
-    if (snap) renderSettings();
+    renderJourneyPobBar();
+    if (snap && game) gemJourney.update(snap, game, pobStatus?.calc ?? null);
+    if (snap) {
+      renderGear();
+      renderSettings();
+    } else {
+      renderPob();
+    }
   }
 }
 
 async function runPobCalc(patch = {}) {
   pobOptions = { ...pobOptions, ...patch };
+  if (finite(patch.weaponSet) && patch.weaponSet >= 1 && patch.weaponSet <= 3) eqWs = patch.weaponSet;
   pobBusy = true;
   pobError = "";
   renderPob();
@@ -2360,8 +2744,218 @@ async function runPobCalc(patch = {}) {
     pobError = errorText(err);
   } finally {
     pobBusy = false;
-    renderPob();
-    if (snap) renderSettings();
+    renderJourneyPobBar();
+    if (snap && game) gemJourney.update(snap, game, pobStatus?.calc ?? null);
+    if (snap) {
+      renderGear();
+      renderSettings();
+    } else {
+      renderPob();
+    }
+  }
+}
+
+function renderSkillsDps(linked, calc, activeBuild, level) {
+  const totalsEl = $("gr-skills-totals");
+  const skillsEl = $("gr-skills");
+  const missingEl = $("gr-skills-missing");
+  const skillsDps = calc?.skillsDps ?? [];
+  const equippedSkills = linked?.equippedSkills ?? [];
+  const compareToGuide = Boolean(linked && activeBuild);
+
+  const merged = [];
+  const matchedEq = new Set();
+  const matchedNames = new Set();
+
+  if (skillsDps.length) {
+    const sorted = [...skillsDps].sort((a, b) => {
+      if (Boolean(a.active) !== Boolean(b.active)) return a.active ? -1 : 1;
+      return (b.combinedDps ?? 0) - (a.combinedDps ?? 0);
+    });
+    for (const dps of sorted) {
+      const eq = matchEquippedSkill(dps.name, equippedSkills, dps.weaponSet ?? null, matchedEq, dps.index ?? null)
+        ?? matchEquippedSkill(dps.label, equippedSkills, dps.weaponSet ?? null, matchedEq, dps.index ?? null);
+      if (eq) matchedEq.add(eq);
+      matchedNames.add(normKey(dps.name));
+      matchedNames.add(normKey(dps.label));
+      merged.push({
+        name: dps.name || dps.label,
+        level: dps.level ?? eq?.level ?? null,
+        quality: dps.quality ?? eq?.quality ?? null,
+        weaponSet: dps.weaponSet ?? eq?.weaponSet ?? null,
+        artKey: dps.artKey ?? eq?.artKey ?? null,
+        supports: eq?.supports?.length ? eq.supports : (dps.supports ?? []),
+        supportArtKeys: eq?.supportArtKeys ?? [],
+        inGuide: eq?.inGuide ?? false,
+        matchedGuideSupports: eq?.matchedGuideSupports ?? [],
+        missingGuideSupports: eq?.missingGuideSupports ?? [],
+        hasPob: true,
+        enabled: dps.enabled !== false,
+        calculated: Boolean(dps.calculated),
+        pobIndex: dps.index,
+        active: Boolean(dps.active || (calc?.mainSocketGroup && dps.index === calc.mainSocketGroup)),
+        includeInFullDps: Boolean(dps.includeInFullDps),
+        combinedDps: finite(dps.combinedDps) ? dps.combinedDps : 0,
+        hitDps: finite(dps.hitDps) ? dps.hitDps : 0,
+        dotDps: finite(dps.dotDps) ? dps.dotDps : 0,
+        minionDps: finite(dps.minionDps) ? dps.minionDps : 0,
+        averageDamage: finite(dps.averageDamage) ? dps.averageDamage : 0,
+        speed: finite(dps.speed) ? dps.speed : 0,
+        critChance: finite(dps.critChance) ? dps.critChance : 0,
+        manaCost: finite(dps.manaCost) ? dps.manaCost : 0,
+        dpsSharePct: finite(dps.dpsSharePct) ? dps.dpsSharePct : 0,
+      });
+    }
+  }
+
+  for (const eq of equippedSkills) {
+    if (matchedEq.has(eq)) continue;
+    matchedNames.add(normKey(eq.mainSkill));
+    merged.push({
+      name: eq.mainSkill,
+      level: eq.level ?? null,
+      quality: eq.quality ?? null,
+      weaponSet: eq.weaponSet ?? null,
+      artKey: eq.artKey ?? null,
+      supports: eq.supports ?? [],
+      supportArtKeys: eq.supportArtKeys ?? [],
+      inGuide: Boolean(eq.inGuide),
+      matchedGuideSupports: eq.matchedGuideSupports ?? [],
+      missingGuideSupports: eq.missingGuideSupports ?? [],
+      hasPob: false,
+      enabled: true,
+      calculated: false,
+      pobIndex: null,
+      active: false,
+      includeInFullDps: false,
+      combinedDps: 0,
+      hitDps: 0,
+      dotDps: 0,
+      minionDps: 0,
+      averageDamage: 0,
+      speed: 0,
+      critChance: 0,
+      manaCost: 0,
+      dpsSharePct: 0,
+    });
+  }
+
+  const inGuideCount = merged.filter((s) => s.inGuide).length;
+  setText($("gr-skills-meta"), merged.length
+    ? (compareToGuide ? `${inGuideCount} of ${merged.length} match guide` : `${merged.length} skill groups`)
+    : "");
+
+  const showTotals = Boolean(calc && (skillsDps.length > 0 || (calc.combinedDps ?? 0) > 0 || (calc.fullDps ?? 0) > 0));
+  totalsEl.hidden = !showTotals;
+  if (showTotals) {
+    const totalsSig = JSON.stringify([calc.fullDps, calc.totalGemDps, Boolean(calc.totalGemDpsIncomplete), calc.activeSkillName, calc.combinedDps, inGuideCount, merged.length, compareToGuide]);
+    renderIf("gear-skills-totals", totalsSig, () => {
+      const cells = [];
+      if (finite(calc.fullDps) && calc.fullDps > 0) {
+        cells.push(h("div", { class: "gr-total-item" }, h("span", null, "Full DPS"), h("b", null, compact(calc.fullDps))));
+      }
+      if (finite(calc.totalGemDps) && calc.totalGemDps > 0) {
+        const gemTotalLabel = calc.totalGemDpsIncomplete ? "Total across gems (partial)" : "Total across gems";
+        cells.push(h("div", { class: "gr-total-item" }, h("span", null, gemTotalLabel), h("b", null, compact(calc.totalGemDps))));
+      }
+      cells.push(h("div", { class: "gr-total-item" },
+        h("span", null, `Main skill (${calc.activeSkillName || "Active"})`),
+        h("b", null, `${compact(calc.combinedDps)} DPS`)));
+      if (compareToGuide) {
+        cells.push(h("div", { class: "gr-total-item" }, h("span", null, "Guide match"), h("b", null, `${inGuideCount} of ${merged.length}`)));
+      }
+      totalsEl.replaceChildren(...cells);
+    });
+  }
+
+  renderIf("gear-skills", JSON.stringify([merged, compareToGuide]), () => {
+    skillsEl.replaceChildren(...(merged.length
+      ? merged.map((row) => {
+          const metaParts = [row.level ? `Lv ${row.level}` : null, row.quality ? `${row.quality}% Q` : null].filter(Boolean).join(" · ");
+          const missingN = row.missingGuideSupports.length;
+          const guideBadge = compareToGuide
+            ? (row.inGuide
+                ? (missingN > 0
+                    ? h("span", { class: "sd-badge", dataset: { tone: "pending" } }, `Missing ${missingN} ${missingN === 1 ? "support" : "supports"}`)
+                    : h("span", { class: "sd-badge", dataset: { tone: "success" } }, "In guide"))
+                : h("span", { class: "sd-badge", dataset: { tone: "neutral" } }, "Not in guide"))
+            : (row.active ? h("span", { class: "sd-badge", dataset: { tone: "accent" } }, "Main skill") : null);
+          const wsBadge = row.weaponSet ? h("span", { class: "tr-ws-badge", dataset: { ws: String(row.weaponSet) } }, `Set ${row.weaponSet}`) : null;
+          const fullBadge = row.includeInFullDps ? h("span", { class: "sd-badge", dataset: { tone: "accent" } }, "Full DPS") : null;
+          const matchedSet = new Set(row.matchedGuideSupports.map(normKey));
+
+          const supportChips = [
+            ...row.supports.map((sup, idx) => h("span", {
+              class: matchedSet.has(normKey(sup)) ? "gr-sup-chip gr-sup-matched" : "gr-sup-chip",
+            }, artTile(row.supportArtKeys[idx] ?? null, "bolt", "gr-sup-ico"), sup)),
+            ...row.missingGuideSupports.map((sup) => h("span", { class: "gr-sup-chip gr-sup-missing" }, `+ ${sup}`)),
+          ];
+
+          const dpsCell = row.hasPob
+            ? (!row.enabled
+                ? h("div", { class: "gr-skill-dps-cell" },
+                    h("span", { class: "gr-dps-utility" }, "Disabled"))
+                : !row.calculated
+                  ? h("div", { class: "gr-skill-dps-cell" },
+                      h("span", { class: "gr-dps-utility" }, "Calculation unavailable"))
+                  : row.combinedDps > 0
+                    ? h("div", { class: "gr-skill-dps-cell" },
+                        h("div", { class: "gr-dps-top" },
+                          h("span", { class: "gr-dps-val" }, `${compact(row.combinedDps)} DPS`),
+                          h("span", { class: "gr-dps-share" }, `${row.dpsSharePct.toFixed(1)}%`)),
+                        h("div", { class: "gr-dps-bar", style: { "--share": `${Math.min(100, Math.max(2, row.dpsSharePct)).toFixed(1)}%` } }, h("i")),
+                        h("span", { class: "gr-dps-stats" }, [
+                          `Hit ${compact(row.hitDps)}`,
+                          `DoT ${compact(row.dotDps)}`,
+                          `Avg ${compact(row.averageDamage)}`,
+                          row.speed > 0 ? `${row.speed.toFixed(2)}/s` : null,
+                          `Crit ${row.critChance.toFixed(0)}%`,
+                          `Mana ${Math.round(row.manaCost)}`,
+                        ].filter(Boolean).join(" · ")))
+                    : h("div", { class: "gr-skill-dps-cell" },
+                        h("span", { class: "gr-dps-utility" }, `Utility / Buff · Mana ${Math.round(row.manaCost)}`)))
+            : h("div", { class: "gr-skill-dps-cell" },
+                h("span", { class: "gr-dps-utility" }, metaParts || "Equipped"));
+
+          const main = h("div", { class: "gr-skill-main" },
+            h("div", { class: "gr-skill-head" },
+              artTile(row.artKey, "bolt", "gr-gem-ico"),
+              h("b", null, row.name),
+              metaParts ? h("span", { class: "gr-skill-meta" }, metaParts) : null,
+              wsBadge,
+              fullBadge,
+              guideBadge),
+            supportChips.length ? h("div", { class: "gr-supports" }, ...supportChips) : h("span", { class: "gr-item-sub" }, "No linked supports"));
+
+          if (row.hasPob && finite(row.pobIndex) && row.pobIndex > 0) {
+            return h("button", {
+              type: "button",
+              class: "gr-skill",
+              dataset: { active: String(row.active) },
+              onclick: () => runPobCalc({ skillGroup: row.pobIndex }),
+            }, main, dpsCell);
+          }
+          return h("article", { class: "gr-skill", dataset: { active: String(row.active) } }, main, dpsCell);
+        })
+      : [h("p", { class: "pw-empty" }, "No active skill groups found in character snapshot.")]));
+  });
+
+  const currentLevel = finite(level) ? level : null;
+  const missingSteps = (activeBuild?.steps ?? []).filter((step) =>
+    step.kind === "skill"
+    && (currentLevel == null || step.level <= currentLevel)
+    && !matchedNames.has(normKey(step.title)));
+  missingEl.hidden = missingSteps.length === 0 || !compareToGuide;
+  if (!missingEl.hidden) {
+    renderIf("gear-skills-missing", JSON.stringify(missingSteps.map((s) => [s.id, s.title, s.level])), () => {
+      missingEl.replaceChildren(
+        h("h4", null, `Missing from guide (${missingSteps.length})`),
+        h("div", { class: "gr-missing-list" }, ...missingSteps.map((step) => h("div", { class: "gr-missing-card" },
+          artTile(step.artKey, "bolt", "gr-gem-ico"),
+          h("div", null,
+            h("b", null, step.title),
+            h("span", null, `Lv ${step.level}${(step.supports ?? []).length ? ` · ${step.supports.map((s) => s.name).join(", ")}` : ""}`))))));
+    });
   }
 }
 
@@ -2369,6 +2963,7 @@ function renderGear() {
   renderPob();
   const url = snap.linkedPoeninjaUrl ?? "";
   const linked = snap.linkedCharacter ?? null;
+  const calc = pobStatus?.calc ?? null;
   const gearKey = JSON.stringify([url, linked?.fetchedTsMs ?? 0]);
   if (gearKey !== lastGearKey) {
     lastGearKey = gearKey;
@@ -2381,6 +2976,7 @@ function renderGear() {
   const unlinkBtn = $("gr-unlink-btn");
   const linkForm = $("gr-link-form");
   const summary = $("gr-summary");
+  const wsSwitch = $("eq-ws-switch");
 
   changeBtn.hidden = !linked;
   refreshBtn.hidden = !url;
@@ -2389,18 +2985,26 @@ function renderGear() {
   setText(changeBtn, gearFormOpen ? "Hide" : "Change");
   changeBtn.setAttribute("aria-expanded", String(gearFormOpen));
 
+  const items = linked?.equippedItems ?? [];
+  const hasSet3 = (calc?.weaponSetCount ?? 0) >= 3 || items.some((item) => weaponSetOfSlot(item.slot) === 3);
+  if (eqWs === 3 && !hasSet3) eqWs = 1;
+  wsSwitch.hidden = !linked && !calc;
+  $("eq-ws-3").hidden = !hasSet3;
+  for (const btn of wsSwitch.querySelectorAll("button[data-ws]")) {
+    btn.setAttribute("aria-pressed", String(Number(btn.dataset.ws) === eqWs));
+    btn.disabled = pobBusy;
+  }
+
   if (!linked) {
+    hideEqTooltip(true);
     setText(badge, "Not loaded");
     setData(badge, "tone", "neutral");
     summary.hidden = true;
-    setText($("gr-items-meta"), "Load a character to compare gear");
-    setText($("gr-skills-meta"), "");
+    setText($("gr-items-meta"), "Load a character to inspect equipment");
     renderIf("gear-items", "none", () => {
       $("gr-items").replaceChildren(h("p", { class: "pw-empty" }, "Paste a PoB2 share code, pobb.in link, or poe.ninja character URL above to load your equipped gear, skills, and passive tree."));
     });
-    renderIf("gear-skills", "none", () => {
-      $("gr-skills").replaceChildren(h("p", { class: "pw-empty" }, "No character skills loaded yet."));
-    });
+    renderSkillsDps(null, calc, snap.activeBuild ?? null, snap.run?.level ?? null);
     return;
   }
 
@@ -2434,51 +3038,100 @@ function renderGear() {
     );
   });
 
-  const items = linked.equippedItems ?? [];
   setText($("gr-items-meta"), `${items.length} equipped ${items.length === 1 ? "slot" : "slots"}`);
-  renderIf("gear-items", JSON.stringify(items), () => {
-    $("gr-items").replaceChildren(...(items.length
-      ? items.map((item) => {
-          const gradeTone = item.verdict === "Upgrade" ? "success" : item.verdict === "Low match" ? "danger" : "pending";
-          const gradeBadge = item.verdict && finite(item.gradePct)
-            ? h("span", { class: "sd-badge", dataset: { tone: gradeTone } }, `${item.verdict} ${item.gradePct}%`)
-            : h("span", { class: "sd-badge", dataset: { tone: "neutral" } }, item.rarity);
-          const sub = [item.base !== item.name ? item.base : null, item.itemClass, item.itemLevel ? `iLvl ${item.itemLevel}` : null].filter(Boolean).join(" · ");
-          return h(
-            "article",
-            { class: "gr-card", dataset: { rarity: item.rarity } },
-            h("div", { class: "gr-card-head" }, h("span", { class: "gr-slot" }, item.slot), gradeBadge),
-            h("p", { class: "gr-item-name" }, item.name || item.base),
-            sub ? h("p", { class: "gr-item-sub" }, sub) : null,
-            (item.mods ?? []).length
-              ? h("ul", { class: "gr-mods" }, item.mods.slice(0, 6).map((line) => h("li", null, line)))
-              : null,
-          );
-        })
-      : [h("p", { class: "pw-empty" }, "No equipped items found in character snapshot.")]));
+  const activeBuild = snap.activeBuild ?? null;
+  const charLevel = finite(linked.level) ? linked.level : (finite(snap.run?.level) ? snap.run.level : null);
+  const itemsSig = JSON.stringify([eqWs, hasSet3, items, activeBuild?.id ?? null, charLevel]);
+  renderIf("gear-items", itemsSig, () => {
+    hideEqTooltip(true);
+    const byKey = new Map();
+    const jewels = [];
+    const altWeapons = [];
+    const extraItems = [];
+    const weapon1ByWs = new Map();
+    const weapon2ByWs = new Map();
+    const dollKeys = new Set(["helmet", "amulet", "ring1", "bodyarmour", "ring2", "ring3", "gloves", "belt", "boots", "flask1", "flask2", "charm1", "charm2", "charm3"]);
+
+    for (const item of items) {
+      const key = baseSlotKey(item.slot);
+      if (/^jewel/i.test(item.slot)) {
+        jewels.push(item);
+        continue;
+      }
+      const ws = weaponSetOfSlot(item.slot);
+      if (ws != null && (key === "weapon1" || key === "weapon2")) {
+        const map = key === "weapon1" ? weapon1ByWs : weapon2ByWs;
+        if (!map.has(ws)) {
+          map.set(ws, item);
+          if (ws !== eqWs) altWeapons.push({ item, ws });
+          continue;
+        }
+      }
+      if (dollKeys.has(key) && !byKey.has(key)) {
+        byKey.set(key, item);
+        continue;
+      }
+      extraItems.push(item);
+    }
+
+    const w1Item = weapon1ByWs.get(eqWs) ?? null;
+    const w2Item = weapon2ByWs.get(eqWs) ?? null;
+    const ring3Item = byKey.get("ring3") ?? null;
+    const ring3Guide = guideStepForSlot("Ring 3", activeBuild, charLevel);
+    const showRing3 = Boolean(ring3Item || ring3Guide);
+
+    const w1Label = eqWs === 1 ? "Weapon 1" : `Weapon 1 (Set ${eqWs})`;
+    const w2Label = eqWs === 1 ? "Weapon 2" : `Weapon 2 (Set ${eqWs})`;
+
+    const dollNodes = [
+      eqSlotButton({ slot: w1Label, shortLabel: eqWs === 1 ? "Weapon 1" : `W1 (Set ${eqWs})`, posClass: "eq-pos-weapon1", item: w1Item, guideStep: w1Item ? null : guideStepForSlot(w1Label, activeBuild, charLevel) }),
+      eqSlotButton({ slot: "Helmet", posClass: "eq-pos-helmet", item: byKey.get("helmet") ?? null, guideStep: byKey.has("helmet") ? null : guideStepForSlot("Helmet", activeBuild, charLevel) }),
+      eqSlotButton({ slot: w2Label, shortLabel: eqWs === 1 ? "Weapon 2" : `W2 (Set ${eqWs})`, posClass: "eq-pos-weapon2", item: w2Item, guideStep: w2Item ? null : guideStepForSlot(w2Label, activeBuild, charLevel) }),
+      eqSlotButton({ slot: "Amulet", shortLabel: "Amulet", posClass: "eq-pos-amulet", size: "1x1", item: byKey.get("amulet") ?? null, guideStep: byKey.has("amulet") ? null : guideStepForSlot("Amulet", activeBuild, charLevel) }),
+      eqSlotButton({ slot: "Ring 1", shortLabel: "Ring 1", posClass: "eq-pos-ring1", size: "1x1", item: byKey.get("ring1") ?? null, guideStep: byKey.has("ring1") ? null : guideStepForSlot("Ring 1", activeBuild, charLevel) }),
+      eqSlotButton({ slot: "Body Armour", posClass: "eq-pos-body", item: byKey.get("bodyarmour") ?? null, guideStep: byKey.has("bodyarmour") ? null : guideStepForSlot("Body Armour", activeBuild, charLevel) }),
+      eqSlotButton({ slot: "Ring 2", shortLabel: "Ring 2", posClass: "eq-pos-ring2", size: "1x1", item: byKey.get("ring2") ?? null, guideStep: byKey.has("ring2") ? null : guideStepForSlot("Ring 2", activeBuild, charLevel) }),
+      showRing3 ? eqSlotButton({ slot: "Ring 3", shortLabel: "Ring 3", posClass: "eq-pos-ring3", size: "1x1", item: ring3Item, guideStep: ring3Item ? null : ring3Guide }) : null,
+      eqSlotButton({ slot: "Gloves", posClass: "eq-pos-gloves", item: byKey.get("gloves") ?? null, guideStep: byKey.has("gloves") ? null : guideStepForSlot("Gloves", activeBuild, charLevel) }),
+      eqSlotButton({ slot: "Belt", posClass: "eq-pos-belt", item: byKey.get("belt") ?? null, guideStep: byKey.has("belt") ? null : guideStepForSlot("Belt", activeBuild, charLevel) }),
+      eqSlotButton({ slot: "Boots", posClass: "eq-pos-boots", item: byKey.get("boots") ?? null, guideStep: byKey.has("boots") ? null : guideStepForSlot("Boots", activeBuild, charLevel) }),
+    ].filter(Boolean);
+
+    const flasksNodes = [
+      eqSlotButton({ slot: "Flask 1", shortLabel: "Life", posClass: "", size: "1x1", item: byKey.get("flask1") ?? null, guideStep: byKey.has("flask1") ? null : guideStepForSlot("Flask 1", activeBuild, charLevel) }),
+      eqSlotButton({ slot: "Charm 1", shortLabel: "Charm 1", posClass: "", size: "1x1", item: byKey.get("charm1") ?? null, guideStep: byKey.has("charm1") ? null : guideStepForSlot("Charm 1", activeBuild, charLevel) }),
+      eqSlotButton({ slot: "Charm 2", shortLabel: "Charm 2", posClass: "", size: "1x1", item: byKey.get("charm2") ?? null, guideStep: byKey.has("charm2") ? null : guideStepForSlot("Charm 2", activeBuild, charLevel) }),
+      eqSlotButton({ slot: "Charm 3", shortLabel: "Charm 3", posClass: "", size: "1x1", item: byKey.get("charm3") ?? null, guideStep: byKey.has("charm3") ? null : guideStepForSlot("Charm 3", activeBuild, charLevel) }),
+      eqSlotButton({ slot: "Flask 2", shortLabel: "Mana", posClass: "", size: "1x1", item: byKey.get("flask2") ?? null, guideStep: byKey.has("flask2") ? null : guideStepForSlot("Flask 2", activeBuild, charLevel) }),
+    ];
+
+    const sections = [
+      h("div", { class: "eq-doll", role: "group", "aria-label": "Equipped gear layout" }, ...dollNodes),
+      h("div", { class: "eq-flasks", role: "group", "aria-label": "Flasks and charms" }, ...flasksNodes),
+    ];
+
+    if (jewels.length) {
+      sections.push(h("div", { class: "eq-strip" },
+        h("h4", { class: "eq-strip-label" }, `Socketed jewels (${jewels.length})`),
+        h("div", { class: "eq-jewels" }, ...jewels.map((item) => eqSlotButton({ slot: item.slot, posClass: "", size: "1x1", item })))));
+    }
+
+    if (altWeapons.length) {
+      sections.push(h("div", { class: "eq-strip" },
+        h("h4", { class: "eq-strip-label" }, "Alternate weapon sets"),
+        h("div", { class: "eq-alt-ws" }, ...altWeapons.map(({ item, ws }) => eqSlotButton({ slot: item.slot, posClass: "", item, altWs: ws })))));
+    }
+
+    if (extraItems.length) {
+      sections.push(h("div", { class: "eq-strip" },
+        h("h4", { class: "eq-strip-label" }, `Additional equipment (${extraItems.length})`),
+        h("div", { class: "eq-extra" }, ...extraItems.map((item) => eqSlotButton({ slot: item.slot, posClass: "", size: "1x1", item })))));
+    }
+
+    $("gr-items").replaceChildren(...sections);
   });
 
-  const skills = linked.equippedSkills ?? [];
-  const inGuideCount = skills.filter((s) => s.inGuide).length;
-  setText($("gr-skills-meta"), snap.activeBuild ? `${inGuideCount} of ${skills.length} match active build` : `${skills.length} skill groups`);
-  renderIf("gear-skills", JSON.stringify(skills), () => {
-    $("gr-skills").replaceChildren(...(skills.length
-      ? skills.map((group) => {
-          const meta = [group.level ? `Lv ${group.level}` : null, group.quality ? `${group.quality}% Q` : null].filter(Boolean).join(" · ");
-          return h(
-            "article",
-            { class: "gr-skill" },
-            h("div", { class: "gr-skill-head" },
-              h("b", null, group.mainSkill),
-              h("span", { class: "sd-badge", dataset: { tone: group.inGuide ? "success" : "neutral" } }, group.inGuide ? "In build" : meta || "Equipped")),
-            meta && group.inGuide ? h("p", { class: "gr-item-sub" }, meta) : null,
-            (group.supports ?? []).length
-              ? h("div", { class: "gr-supports" }, group.supports.map((sup) => h("span", null, sup)))
-              : h("p", { class: "gr-item-sub" }, "No linked supports"),
-          );
-        })
-      : [h("p", { class: "pw-empty" }, "No active skill groups found in character snapshot.")]));
-  });
+  renderSkillsDps(linked, calc, activeBuild, charLevel);
 }
 
 function renderFilter() {
@@ -2693,7 +3346,8 @@ function onState(next) {
   }
   renderChrome();
   renderCharacters();
-  gemJourney.update(next, game);
+  renderJourneyPobBar();
+  gemJourney.update(next, game, pobStatus?.calc ?? null);
   renderStage();
   updateRuler();
   const focus = focusTarget(next.run);
@@ -2718,6 +3372,7 @@ function onState(next) {
   renderUpdater();
   renderBuilds();
   syncGrade(next.lastGradedItem);
+  if (eqTooltipAnchor && !eqTooltipAnchor.isConnected) hideEqTooltip(true);
 }
 
 async function loadGame() {
@@ -2731,6 +3386,7 @@ async function loadGame() {
 }
 
 function route() {
+  hideEqTooltip(true);
   const [rawView, rawSub] = location.hash.slice(1).split("/");
   const view = VIEWS.includes(rawView) ? rawView : "journey";
   document.body.dataset.view = view;
@@ -3356,11 +4012,50 @@ function bindGear() {
     const idx = Number.parseInt(event.target.value, 10);
     if (Number.isInteger(idx) && idx > 0) runPobCalc({ skillGroup: idx });
   });
+  $("eq-ws-switch").addEventListener("click", (event) => {
+    const btn = event.target.closest("button[data-ws]");
+    if (!btn) return;
+    const ws = Number.parseInt(btn.dataset.ws, 10);
+    if (Number.isInteger(ws) && ws >= 1 && ws <= 3) switchEquipmentWeaponSet(ws);
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && eqTooltip && !eqTooltip.hidden) {
+      hideEqTooltip(true);
+    }
+  });
+  document.addEventListener("pointerdown", (event) => {
+    if (!eqTooltipPinned || !eqTooltip || eqTooltip.hidden) return;
+    if (eqTooltip.contains(event.target) || event.target.closest?.(".eq-slot")) return;
+    hideEqTooltip(true);
+  });
+  const syncEqTooltipPosition = () => {
+    if (!eqTooltip || eqTooltip.hidden) return;
+    if (!eqTooltipAnchor || !eqTooltipAnchor.isConnected) {
+      hideEqTooltip(true);
+      return;
+    }
+    const contentEl = $("content");
+    const anchorRect = eqTooltipAnchor.getBoundingClientRect();
+    const contentRect = contentEl.getBoundingClientRect();
+    if (
+      contentEl.hidden
+      || anchorRect.bottom < contentRect.top
+      || anchorRect.top > contentRect.bottom
+      || anchorRect.right < contentRect.left
+      || anchorRect.left > contentRect.right
+    ) {
+      hideEqTooltip(true);
+      return;
+    }
+    place(eqTooltip, eqTooltipAnchor, { side: "right", align: "start" });
+  };
+  $("content").addEventListener("scroll", syncEqTooltipPosition, { passive: true });
+  window.addEventListener("resize", syncEqTooltipPosition, { passive: true });
   $("gr-pob-ws").addEventListener("click", (event) => {
     const btn = event.target.closest("button[data-ws]");
     if (!btn) return;
     const ws = Number.parseInt(btn.dataset.ws, 10);
-    if (Number.isInteger(ws) && ws >= 1 && ws <= 3) runPobCalc({ weaponSet: ws });
+    if (Number.isInteger(ws) && ws >= 1 && ws <= 3) switchEquipmentWeaponSet(ws);
   });
   $("gr-pob-boss").addEventListener("change", (event) => {
     runPobCalc({ bossMode: event.target.value });
@@ -3504,8 +4199,14 @@ async function boot() {
   await tauriListen("wayofexile:pob-calc", (next) => {
     if (next) {
       applyPobStatus(next);
-      renderPob();
-      if (snap) renderSettings();
+      renderJourneyPobBar();
+      if (snap && game) gemJourney.update(snap, game, pobStatus?.calc ?? null);
+      if (snap) {
+        renderGear();
+        renderSettings();
+      } else {
+        renderPob();
+      }
     }
   });
   await tauriListen("wayofexile:art-ready", onArtReady);

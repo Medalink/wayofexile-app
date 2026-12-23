@@ -285,8 +285,45 @@ Each actor owns its own file (no mixed writes):
     "fetchedTsMs": 0,
     "passiveGraphIds": [44871],
     "passiveWeaponSets": { "44871": 1 },
-    "equippedItems": [],
-    "equippedSkills": []
+    "equippedItems": [
+      {
+        "slot": "Body Armours",
+        "name": "string",
+        "base": "string",
+        "itemClass": "Body Armours",
+        "rarity": "Rare",
+        "itemLevel": 80,
+        "mods": ["string"],
+        "gradePct": 85,
+        "verdict": "Upgrade",
+        "artKey": "string | null",
+        "quality": 20,
+        "sockets": "S S",
+        "properties": ["Armour: 450"],
+        "requirements": ["Requires Level 75", "Requires 120 Str"],
+        "enchantMods": ["string"],
+        "implicitMods": ["string"],
+        "explicitMods": ["string"],
+        "corrupted": false,
+        "guideSlotTarget": "string | null",
+        "matchedMods": [{ "target": "string", "actual": "string", "matched": true }]
+      }
+    ],
+    "equippedSkills": [
+      {
+        "mainSkill": "Spark",
+        "level": 20,
+        "quality": 20,
+        "supports": ["Arcane Tempo"],
+        "inGuide": true,
+        "artKey": "string | null",
+        "supportArtKeys": ["string | null"],
+        "socketGroupIndex": 1,
+        "weaponSet": 1,
+        "matchedGuideSupports": ["Arcane Tempo"],
+        "missingGuideSupports": ["Persistence"]
+      }
+    ]
   },
   "allocatedPassiveGraphIds": [44871],
   "allocatedPassiveWeaponSets": { "44871": 1 },
@@ -379,7 +416,7 @@ A `suggested` vendor regex has two quoted groups, and the game shows only items 
 - `unlink_poeninja_character() -> AppSnapshot` (clears the linked `poe.ninja` URL and cached gear/passive snapshot for the active character)
 - `inspect_loot_filters() -> LootFilterReport` (reads local `*.filter` and subscribed `OnlineFilters/*` files, checks strictness vs current level, evaluates active build item bases, and produces a level-synced `.filter` override block)
 - `write_level_loot_filter(include_active_base: bool) -> WriteFilterResult` (`{ writtenPath, snapshot }`; writes `<docs>/wayofexile-level-sync.filter` atomically without modifying existing user filters)
-- `pob_status() -> PobEngineStatus` (`{ available, runtimeDir, runtimeVersion, hasSnapshotXml, source, error, calc }`; non-blocking status and cached calculation summary matching the active PoB2 XML; `calc` includes `dpsMetricLabel`, `accuracyHitChance`, `isAttack`, dynamic `fireResMax`/`coldResMax`/`lightningResMax`/`chaosResMax`, and `missingFireRes`/`missingColdRes`/`missingLightningRes`)
+- `pob_status() -> PobEngineStatus` (`{ available, runtimeDir, runtimeVersion, hasSnapshotXml, source, error, calc }`; non-blocking status and cached calculation summary matching the active PoB2 XML; `calc` includes `dpsMetricLabel`, `totalGemDps`, `totalGemDpsIncomplete`, `skillsDps` (`PobSkillDps[]`), `accuracyHitChance`, `isAttack`, dynamic `fireResMax`/`coldResMax`/`lightningResMax`/`chaosResMax`, and `missingFireRes`/`missingColdRes`/`missingLightningRes`). Each `PobSkillDps` entry contains `{ index, name, label, enabled, calculated, active, includeInFullDps, weaponSet, level, quality, supports, combinedDps, hitDps, dotDps, minionDps, averageDamage, speed, critChance, hitChance, manaCost, dpsSharePct, artKey }`. `totalGemDps` sums `combinedDps` across enabled calculated entries with positive DPS, `totalGemDpsIncomplete` is `true` when any enabled entry has `calculated: false`, and `dpsSharePct` is each enabled calculated entry's percentage share of `totalGemDps`.
 - `pob_calc(options: Option<PobCalcOptions>) -> Result<PobEngineStatus, String>` (runs the persistent PoB2 worker process with optional `{ skillGroup, weaponSet, bossMode }`, caches the summary, emits `wayofexile:pob-calc`, and returns status)
 - `pob_compare_item(raw: String) -> Result<Option<PobItemImpact>, String>` (ensures the active build XML is loaded on the warm PoB2 worker and returns real DPS, EHP, defense, resist, attribute deltas, verdict, and tips)
 - `install_pob_runtime() -> Result<PobEngineStatus, String>` (downloads the latest PoB2 portable release ZIP from GitHub Releases or `WAYOFEXILE_POB_RELEASE_BASE` loopback override, extracts only headless runtime files into `<data>/pob-runtime/`, saves `settings.pobRuntimeDir`, and returns status)

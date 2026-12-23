@@ -18,7 +18,7 @@ const USAGE: &str = "usage:
   wayofexile filter --out <dir> [--write] [--include-base]
   wayofexile export-vetting --out <dir>
   wayofexile pob-worker --runtime <dir> [--scratch <dir>]
-  wayofexile pob-calc --xml <path> [--runtime <dir>] [--weapon-set <1|2|3>] [--skill-group <n>] [--boss <none|boss|pinnacle>] [--compare <item-txt-path>]
+  wayofexile pob-calc --xml <path> [--runtime <dir>] [--weapon-set <1|2|3>] [--skill-group <n>] [--boss <none|boss|pinnacle>] [--compare <item-txt-path>] [--json]
   wayofexile ipc --out <dir>   (JSON lines on stdin/stdout for the browser dev host)
   wayofexile ipc --list";
 
@@ -261,9 +261,126 @@ fn pob_worker_cmd(args: &[String]) -> CliResult {
     Ok(pob_worker::run_worker_stdio(&runtime, scratch.as_deref())?)
 }
 
+fn format_pob_num(value: f64) -> String {
+    let abs = value.abs();
+    if abs >= 1_000_000.0 {
+        format!("{:.2}M", value / 1_000_000.0)
+    } else if abs >= 10_000.0 {
+        format!("{:.1}K", value / 1_000.0)
+    } else if abs >= 1_000.0 {
+        format!("{:.2}K", value / 1_000.0)
+    } else {
+        format!("{value:.0}")
+    }
+}
+
+fn format_pob_calc_text(output: &pob_worker::PobCalcOutput) -> String {
+    let calc = &output.calc;
+    let mut lines = Vec::new();
+    let main_dps = if calc.full_dps > 0.0 {
+        calc.full_dps
+    } else {
+        calc.combined_dps
+    };
+    let timing = match output.compare_ms {
+        Some(cmp_ms) => format!(
+            "boot={}ms calc={}ms compare={}ms",
+            output.boot_ms, output.calc_ms, cmp_ms
+        ),
+        None => format!("boot={}ms calc={}ms", output.boot_ms, output.calc_ms),
+    };
+    lines.push(format!(
+        "PoB2 {} ({timing})  Weapon Set {}/{}",
+        output.runtime_version, calc.weapon_set, calc.weapon_set_count
+    ));
+    if !calc.active_skill_name.is_empty() {
+        lines.push(format!("Active skill: {}", calc.active_skill_name));
+    }
+    lines.push(format!(
+        "{}: {}  |  EHP: {}  |  Life: {}  ES: {}  Mana: {}  Spirit: {}/{}",
+        calc.dps_metric_label,
+        format_pob_num(main_dps),
+        format_pob_num(calc.ehp),
+        format_pob_num(calc.life),
+        format_pob_num(calc.energy_shield),
+        format_pob_num(calc.mana),
+        format_pob_num(calc.spirit_unreserved),
+        format_pob_num(calc.spirit),
+    ));
+    lines.push(format!(
+        "Resists: Fire {:.0}/{:.0}%  Cold {:.0}/{:.0}%  Lightning {:.0}/{:.0}%  Chaos {:.0}/{:.0}%",
+        calc.fire_res,
+        calc.fire_res_max,
+        calc.cold_res,
+        calc.cold_res_max,
+        calc.lightning_res,
+        calc.lightning_res_max,
+        calc.chaos_res,
+        calc.chaos_res_max,
+    ));
+    lines.push(String::new());
+    lines.push("Skills DPS".to_owned());
+    let enabled_skills: Vec<_> = calc.skills_dps.iter().filter(|s| s.enabled).collect();
+    if enabled_skills.is_empty() {
+        lines.push("  (no enabled skills)".to_owned());
+    } else {
+        for skill in enabled_skills {
+            let active_mark = if skill.active { "*" } else { " " };
+            let name = if skill.name.is_empty() {
+                &skill.label
+            } else {
+                &skill.name
+            };
+            if !skill.calculated {
+                lines.push(format!("  {active_mark} {name:<28} (unavailable)"));
+            } else {
+                lines.push(format!(
+                    "  {active_mark} {name:<28} {:>10}  {:>5.1}%  {:.2}/s",
+                    format_pob_num(skill.combined_dps),
+                    skill.dps_share_pct,
+                    skill.speed,
+                ));
+            }
+        }
+    }
+    let total_label = if calc.total_gem_dps_incomplete {
+        "Total across gems (partial)"
+    } else {
+        "Total across gems"
+    };
+    lines.push(format!(
+        "  {total_label}: {}",
+        format_pob_num(calc.total_gem_dps)
+    ));
+    if let Some(ref impact) = output.compare {
+        lines.push(String::new());
+        lines.push(format!(
+            "Compare ({}): {:?}  {:+.1}% {}  {:+.1}% EHP",
+            impact.slot,
+            impact.verdict,
+            impact.dps_delta_pct,
+            impact.dps_metric_label,
+            impact.ehp_delta_pct,
+        ));
+        for tip in &impact.tips {
+            lines.push(format!("  - {tip}"));
+        }
+    }
+    lines.join("\n")
+}
+
 fn pob_calc_cmd(args: &[String]) -> CliResult {
+    let mut json_out = false;
+    let mut value_args = Vec::new();
+    for arg in args {
+        if arg == "--json" {
+            json_out = true;
+        } else {
+            value_args.push(arg.clone());
+        }
+    }
     let flags = parse_flags(
-        args,
+        &value_args,
         &[
             "--xml",
             "--runtime",
@@ -335,12 +452,16 @@ fn pob_calc_cmd(args: &[String]) -> CliResult {
         .and_then(|name| name.to_str())
         .unwrap_or("cli");
     let output = pob_worker::calc_once(&runtime, &xml, source, &options, compare_text.as_deref())?;
-    emit_json(&serde_json::json!({
-        "runtimeVersion": output.runtime_version,
-        "bootMs": output.boot_ms,
-        "calcMs": output.calc_ms,
-        "compareMs": output.compare_ms,
-        "calc": output.calc,
-        "compare": output.compare,
-    }))
+    if json_out {
+        emit_json(&serde_json::json!({
+            "runtimeVersion": output.runtime_version,
+            "bootMs": output.boot_ms,
+            "calcMs": output.calc_ms,
+            "compareMs": output.compare_ms,
+            "calc": output.calc,
+            "compare": output.compare,
+        }))
+    } else {
+        emit(&format_pob_calc_text(&output))
+    }
 }

@@ -1,9 +1,16 @@
-import { h, partForRun } from "./shared.js";
+import { compact, finite, h, partForRun } from "./shared.js";
 
 const names = (gems) => gems.map((gem) => gem.name).join(" · ");
 const guideName = (guide) => guide ? `${guide.from}–${guide.to} guide` : "Selected guide";
 const arrow = () => h("span", { class: "jx-gem-arrow", "aria-hidden": "true" }, "→");
-const skillFor = (skills, title) => skills.find((skill) => skill.title === title);
+const normName = (value) => (value ?? "").trim().toLowerCase();
+const skillFor = (skills, title) => skills.find((skill) => normName(skill.title) === normName(title));
+
+function matchSkillDps(title, skillsDps) {
+  const key = normName(title);
+  if (!key || !skillsDps?.length) return null;
+  return skillsDps.find((entry) => normName(entry.name) === key || normName(entry.label) === key) ?? null;
+}
 
 function guideSkills(steps, guide) {
   return steps.filter((step) => step.kind === "skill" && (!guide || step.level <= guide.to))
@@ -57,14 +64,45 @@ function summary(row, previous) {
   return [from, action, kept.length ? `Keep ${names(kept)}` : null];
 }
 
-function gemRow(row, target, linked, tile) {
+function gemRow(row, target, linked, tile, pobCalc) {
   const { skill, prior, before, added, kept, changed } = row;
   const [from, action, hint] = summary(row, target.previous);
   const link = (gem) => tile(gem.artKey, "bolt", "jx-gem-link");
-  const group = (title, supports) => h("div", null, h("b", null, title),
-    supports == null ? "Not in guide" : supports.length ? supports.map((gem) =>
-      h("span", { class: "jx-gem-support" }, link(gem), gem.name)) : "No supports listed");
-  const equipped = linked?.equippedSkills?.find((entry) => entry.mainSkill === skill.title);
+  const dpsEntry = matchSkillDps(skill.title, pobCalc?.skillsDps);
+  const equipped = linked?.equippedSkills?.find((entry) => normName(entry.mainSkill) === normName(skill.title));
+  const missingSet = new Set((equipped?.missingGuideSupports ?? []).map(normName));
+  const group = (title, supports, missingList = []) => h("div", null, h("b", null, title),
+    supports == null ? "Not in guide" : supports.length || missingList.length ? [
+      ...supports.map((gem) => h("span", { class: "jx-gem-support" }, link(gem), gem.name)),
+      ...missingList.map((name) => h("span", { class: "jx-gem-support jx-gem-missing" }, `+ ${name}`)),
+    ] : "No supports listed");
+  const dpsBadge = dpsEntry && dpsEntry.enabled !== false && dpsEntry.calculated !== false && finite(dpsEntry.combinedDps) && dpsEntry.combinedDps > 0
+    ? h("span", { class: "jx-gem-dps" }, `${compact(dpsEntry.combinedDps)} DPS${finite(dpsEntry.dpsSharePct) && dpsEntry.dpsSharePct > 0 ? ` · ${Math.round(dpsEntry.dpsSharePct)}%` : ""}`)
+    : null;
+  const statsCol = dpsEntry
+    ? h("div", { class: "jx-gem-stats" },
+        h("b", null, "PoB2 live stats"),
+        h("dl", null,
+          dpsEntry.enabled === false
+            ? h("div", null, h("dt", null, "Status"), h("dd", null, "Disabled"))
+            : dpsEntry.calculated === false
+              ? h("div", null, h("dt", null, "Status"), h("dd", null, "Calculation unavailable"))
+              : [
+                  h("div", null, h("dt", null, "Combined DPS"), h("dd", null, dpsEntry.combinedDps > 0 ? compact(dpsEntry.combinedDps) : "Utility")),
+                  dpsEntry.combinedDps > 0 && h("div", null, h("dt", null, "Hit / DoT"), h("dd", null, `${compact(dpsEntry.hitDps)} / ${compact(dpsEntry.dotDps)}`)),
+                  dpsEntry.combinedDps > 0 && h("div", null, h("dt", null, "Avg Hit"), h("dd", null, compact(dpsEntry.averageDamage))),
+                  h("div", null, h("dt", null, "Speed"), h("dd", null, finite(dpsEntry.speed) ? `${dpsEntry.speed.toFixed(2)}/s` : "-")),
+                  h("div", null, h("dt", null, "Crit"), h("dd", null, `${finite(dpsEntry.critChance) ? dpsEntry.critChance.toFixed(1) : "0.0"}%`)),
+                  h("div", null, h("dt", null, "Mana"), h("dd", null, finite(dpsEntry.manaCost) ? String(Math.round(dpsEntry.manaCost)) : "0")),
+                ]))
+    : null;
+  const guideSupports = skill.supports.map((gem) => ({
+    ...gem,
+    missing: missingSet.has(normName(gem.name)),
+  }));
+  const guideCol = h("div", null, h("b", null, guideName(target.guide)),
+    guideSupports.length ? guideSupports.map((gem) =>
+      h("span", { class: gem.missing ? "jx-gem-support jx-gem-missing" : "jx-gem-support" }, link(gem), gem.missing ? `${gem.name} (missing)` : gem.name)) : "No supports listed");
   return h("details", { class: "jx-gem-row" },
     h("summary", null,
       h("span", { class: "jx-gem-left" }, tile(skill.artKey, "bolt", "jx-gem-main"),
@@ -72,11 +110,18 @@ function gemRow(row, target, linked, tile) {
       arrow(),
       h("span", { class: "jx-gem-right", dataset: { tone: !changed ? "same" : !prior && target.previous ? "new" : "change" } },
         h("span", null, action, hint && h("small", null, hint)),
-        h("span", { class: "jx-gem-icons" }, (changed ? added : kept).map(link)))),
+        h("span", { class: "jx-gem-right-meta" },
+          dpsBadge,
+          h("span", { class: "jx-gem-icons" }, (changed ? added : kept).map(link))))),
     h("div", { class: "jx-gem-compare" },
       target.previous && group(guideName(target.previous), prior && before),
-      group(guideName(target.guide), skill.supports),
-      equipped && group(linked.characterName ? `${linked.characterName} · Gear snapshot` : "Gear snapshot · PoB2", equipped.supports.map((name) => ({ name })))));
+      guideCol,
+      equipped && group(
+        linked.characterName ? `${linked.characterName} · Gear snapshot` : "Gear snapshot · PoB2",
+        equipped.supports.map((name, idx) => ({ name, artKey: equipped.supportArtKeys?.[idx] ?? null })),
+        equipped.missingGuideSupports ?? [],
+      ),
+      statsCol));
 }
 
 export function createGemJourney(tile, center) {
@@ -112,7 +157,7 @@ export function createGemJourney(tile, center) {
     display();
   };
 
-  function update(snap, game) {
+  function update(snap, game, pobCalc = null) {
     const { activeBuild: build, gemProgression: guide, run, linkedCharacter: linked } = snap;
     const skills = guideSkills(build?.steps ?? [], guide);
     head.hidden = !Number.isFinite(run.level) || !skills.length || (!snap.characterLoaded && (snap.characters?.length || !run.hasRealEvents));
@@ -120,7 +165,8 @@ export function createGemJourney(tile, center) {
     if (head.hidden) return;
     const art = game.stopById.get(run.areaId)?.artKey ?? run.areaArtKey ?? partForRun(game, run)?.artKey;
     const key = JSON.stringify([snap.activeCharacter, build.id, run.level]);
-    const nextSignature = JSON.stringify([key, run.levelSource, run.areaName, run.areaPart, art, build.name, skills, guide, linked?.characterName, linked?.fetchedTsMs]);
+    const dpsSig = (pobCalc?.skillsDps ?? []).map((entry) => [entry.name, Math.round(entry.combinedDps), Math.round(entry.dpsSharePct)]);
+    const nextSignature = JSON.stringify([key, run.levelSource, run.areaName, run.areaPart, art, build.name, skills, guide, linked?.characterName, linked?.fetchedTsMs, linked?.equippedSkills, pobCalc?.computedTsMs, dpsSig]);
     if (signature === nextSignature) return;
     signature = nextSignature;
     const [current, next] = milestones(run.level, skills, guide);
@@ -165,7 +211,7 @@ export function createGemJourney(tile, center) {
       for (const [button, active] of [[left, !preview], [changesBtn, !showAll], [allBtn, showAll]]) {
         button.setAttribute("aria-pressed", String(active));
       }
-      rows.replaceChildren(...(showAll ? comparisons : changes).map((row) => gemRow(row, target, linked, tile)));
+      rows.replaceChildren(...(showAll ? comparisons : changes).map((row) => gemRow(row, target, linked, tile, pobCalc)));
       if (!comparisons.length) rows.append(h("p", { class: "pw-empty" }, "No guide gems at this level"));
     }
     left.onclick = () => { preview = false; draw(); };

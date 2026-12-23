@@ -3168,9 +3168,13 @@ function syntheticPob2BuildXml() {
   </Tree>
   <Skills activeSkillSet="1">
     <SkillSet id="1">
-      <Skill enabled="true" slot="Weapon 1" mainActiveSkill="1">
-        <Gem gemId="Metadata/Items/Gems/SkillGemLightningArrow" nameSpec="Lightning Arrow" level="16" quality="0" enabled="true"/>
+      <Skill enabled="true" slot="Weapon 1" mainActiveSkill="1" includeInFullDPS="true">
+        <Gem gemId="Metadata/Items/Gems/SkillGemLightningArrow" nameSpec="Lightning Arrow" level="16" quality="20" enabled="true"/>
         <Gem gemId="Metadata/Items/Gems/SupportGemMartialTempo" nameSpec="Martial Tempo" level="1" quality="0" enabled="true"/>
+      </Skill>
+      <Skill enabled="true" slot="Weapon 1" mainActiveSkill="1" includeInFullDPS="true">
+        <Gem gemId="Metadata/Items/Gems/SkillGemLightningRod" nameSpec="Lightning Rod" level="15" quality="0" enabled="true"/>
+        <Gem gemId="Metadata/Items/Gems/SupportGemScattershot" nameSpec="Scattershot" level="1" quality="0" enabled="true"/>
       </Skill>
     </SkillSet>
   </Skills>
@@ -3179,6 +3183,7 @@ function syntheticPob2BuildXml() {
 Rarity: RARE
 Tempest Arc
 Dualstring Bow
+Quality: 20
 Item Level: 75
 Implicits: 0
 Adds 24 to 48 Physical Damage
@@ -3188,15 +3193,79 @@ Adds 15 to 95 Lightning Damage
     </Item>
     <Item id="2">
 Rarity: RARE
+Gale Quiver
+Broadhead Quiver
+Item Level: 72
+Implicits: 1
+Adds 1 to 3 Physical Damage to Attacks
+Adds 8 to 14 Physical Damage to Attacks
++35 to maximum Life
++22% to Fire Resistance
+    </Item>
+    <Item id="3">
+Rarity: RARE
+Storm Crest
+Felt Cap
+Quality: 12
+Item Level: 74
+Implicits: 0
++65 to maximum Life
++30% to Lightning Resistance
++18% to Cold Resistance
+    </Item>
+    <Item id="4">
+Rarity: RARE
 Bramble Ward
 Strider Vest
+Quality: 20
 Item Level: 70
 Implicits: 0
 +85 to maximum Life
 +35% to Fire Resistance
 +28% to Cold Resistance
     </Item>
-    <Item id="3">
+    <Item id="5">
+Rarity: RARE
+Spark Grips
+Suede Bracers
+Item Level: 71
+Implicits: 0
+Adds 6 to 12 Lightning Damage to Attacks
++45 to maximum Life
+10% increased Attack Speed
+    </Item>
+    <Item id="6">
+Rarity: RARE
+Wind Striders
+Rawhide Boots
+Item Level: 70
+Implicits: 0
+25% increased Movement Speed
++52 to maximum Life
++24% to Cold Resistance
+    </Item>
+    <Item id="7">
+Rarity: RARE
+Cinder Cord
+Rawhide Belt
+Item Level: 69
+Implicits: 2
+{enchant}+15 to maximum Mana
++25 to maximum Life
++48 to maximum Life
++26% to Fire Resistance
+    </Item>
+    <Item id="8">
+Rarity: RARE
+Amber Talisman
+Amber Amulet
+Item Level: 72
+Implicits: 1
++22 to Strength
++40 to maximum Life
++18% to All Elemental Resistances
+    </Item>
+    <Item id="9">
 Rarity: RARE
 Storm Band
 Iron Ring
@@ -3205,10 +3274,83 @@ Implicits: 0
 +35 to maximum Life
 +12% to Fire Resistance
     </Item>
+    <Item id="10">
+Rarity: RARE
+Dusk Loop
+Iron Ring
+Item Level: 62
+Implicits: 0
++14 to maximum Life
+    </Item>
+    <Item id="11">
+Rarity: MAGIC
+Ultimate Life Flask
+Item Level: 70
+Implicits: 0
+Recovers 920 Life over 3.00 Seconds
+    </Item>
+    <Item id="12">
+Rarity: MAGIC
+Ultimate Mana Flask
+Item Level: 70
+Implicits: 0
+Recovers 360 Mana over 3.00 Seconds
+    </Item>
+    <Item id="13">
+Rarity: MAGIC
+Ruby Charm
+Item Level: 65
+Implicits: 0
+Used when you take Fire damage from a Hit
+    </Item>
+    <Item id="14">
+Rarity: MAGIC
+Sapphire Charm
+Item Level: 65
+Implicits: 0
+Used when you take Cold damage from a Hit
+    </Item>
+    <Item id="15">
+Rarity: MAGIC
+Topaz Charm
+Item Level: 65
+Implicits: 0
+Used when you take Lightning damage from a Hit
+    </Item>
+    <Item id="16">
+Rarity: RARE
+Verdant Gaze
+Emerald
+Item Level: 75
+Implicits: 0
+12% increased Projectile Damage
+8% increased Attack Speed with Bows
+    </Item>
+    <Item id="17">
+Rarity: MAGIC
+Thawing Charm
+Item Level: 65
+Implicits: 0
+Used when you become Frozen
+    </Item>
     <ItemSet id="1" useSecondWeaponSet="false">
       <Slot name="Weapon 1" itemId="1"/>
-      <Slot name="Body Armour" itemId="2"/>
-      <Slot name="Ring 1" itemId="3"/>
+      <Slot name="Weapon 2" itemId="2"/>
+      <Slot name="Helmet" itemId="3"/>
+      <Slot name="Body Armour" itemId="4"/>
+      <Slot name="Gloves" itemId="5"/>
+      <Slot name="Boots" itemId="6"/>
+      <Slot name="Belt" itemId="7"/>
+      <Slot name="Amulet" itemId="8"/>
+      <Slot name="Ring 1" itemId="9"/>
+      <Slot name="Ring 2" itemId="10"/>
+      <Slot name="Flask 1" itemId="11"/>
+      <Slot name="Flask 2" itemId="12"/>
+      <Slot name="Charm 1" itemId="13"/>
+      <Slot name="Charm 2" itemId="14"/>
+      <Slot name="Charm 3" itemId="15"/>
+      <Slot name="Charm 4" itemId="17"/>
+      <Slot name="Jewel 1" itemId="16"/>
     </ItemSet>
   </Items>
   <Config activeConfigSet="1">
@@ -3320,6 +3462,51 @@ async function pobAppLane(ctx) {
 
     await check("app: PoB2 engine calculates full DPS, EHP, tips, and real Ctrl+C item deltas on Gear and Overlay", async () => {
       await app.evaluate(`window.__TAURI__.core.invoke("set_settings", { patch: { pobRuntimeDir: ${js(hostRuntime)} } })`);
+      const guideJson = JSON.stringify({
+        name: "Demo Lightning Deadeye Guide",
+        author: "Fixture Author",
+        ascendancy: "Deadeye",
+        skills: [
+          {
+            id: "Metadata/Items/Gems/SkillGemLightningArrow",
+            level_interval: [1, 80],
+            support_skills: [
+              { id: "Metadata/Items/Gems/SupportGemMartialTempo" },
+              { id: "Metadata/Items/Gems/SupportGemLightningInfusion" },
+            ],
+          },
+          {
+            id: "Metadata/Items/Gems/SkillGemLightningRod",
+            level_interval: [1, 80],
+            support_skills: [
+              { id: "Metadata/Items/Gems/SupportGemScattershot" },
+            ],
+          },
+          {
+            id: "Metadata/Items/Gems/SkillGemHeraldOfThunder",
+            level_interval: [12, 80],
+            support_skills: [],
+          },
+        ],
+        inventory_slots: [
+          {
+            inventory_id: "Helm",
+            additional_text: "Storm Crest\n+60 to maximum Life\n+25% to Lightning Resistance",
+          },
+          {
+            inventory_id: "BodyArmour",
+            additional_text: "Strider Vest\n+80 to maximum Life\n+30% to Fire Resistance\n+25% to Cold Resistance",
+          },
+          {
+            inventory_id: "Ring2",
+            additional_text: "Topaz Ring\n+60 to maximum Life\n+30% to Lightning Resistance\n+20% to Fire Resistance",
+          },
+        ],
+        passives: [],
+      });
+      await app.evaluate(`window.__TAURI__.core.invoke("import_build", { source: ${js(guideJson)}, name: "Demo Lightning Deadeye Guide" })`);
+      await app.evaluate(`window.__TAURI__.core.invoke("set_manual_level", { level: 75 })`);
+
       const shareCode = encodePobShareCode(syntheticPob2BuildXml());
       await app.evaluate(`(() => {
         const el = document.getElementById("gr-url");
@@ -3331,12 +3518,88 @@ async function pobAppLane(ctx) {
       await app.until(`${text("#gr-pob-badge")}.startsWith("PoB2 ") && !document.getElementById("gr-pob-kpis").hidden`, "Gear displays real PoB2 calculation KPIs", 45_000);
       const badge = await app.evaluate(text("#gr-pob-badge"));
       expectTrue(`badge shows PoB2 version (${badge})`, /^PoB2 \S+/.test(badge));
+      expectEqual("nav link displays Equipment", await app.evaluate(text('a[data-nav="gear"]')), "Equipment");
       const initialCalc = await app.evaluate(`window.__TAURI__.core.invoke("pob_status")`);
       expectTrue("initial calc has positive DPS", (initialCalc.calc?.combinedDps ?? 0) > 0 || (initialCalc.calc?.fullDps ?? 0) > 0);
       expectTrue("initial calc has positive EHP", (initialCalc.calc?.ehp ?? 0) > 0);
       expectTrue("initial calc has positive Life", (initialCalc.calc?.life ?? 0) > 0);
       expectTrue("initial calc produces character tips", (initialCalc.calc?.tips?.length ?? 0) > 0);
       expectTrue("#gr-pob-tips renders tip cards", (await app.evaluate(count("#gr-pob-tips .gr-pob-tip"))) > 0);
+
+      const expectedDollSlots = ["Weapon 1", "Helmet", "Weapon 2", "Amulet", "Ring 1", "Body Armour", "Ring 2", "Gloves", "Belt", "Boots"];
+      const dollSlots = await app.evaluate(`[...document.querySelectorAll("#gr-items .eq-doll .eq-slot")].map((el) => el.dataset.slot)`);
+      expectEqual("paper doll renders full PoE2 slot layout", dollSlots, expectedDollSlots);
+      const flaskSlots = await app.evaluate(`[...document.querySelectorAll("#gr-items .eq-flasks .eq-slot")].map((el) => el.dataset.slot)`);
+      expectEqual("flasks bar renders Flask 1, Charm 1..3, Flask 2", flaskSlots, ["Flask 1", "Charm 1", "Charm 2", "Charm 3", "Flask 2"]);
+      expectEqual("socketed jewel renders in .eq-jewels", await app.evaluate(count("#gr-items .eq-jewels .eq-slot")), 1);
+      expectEqual("Charm 4 renders in .eq-extra", await app.evaluate(count("#gr-items .eq-extra .eq-slot[data-slot='Charm 4']")), 1);
+
+      const linkedState = await app.evaluate(`window.__TAURI__.core.invoke("app_state")`);
+      const origCharName = linkedState.activeCharacter;
+      const beltItem = (linkedState.linkedCharacter?.equippedItems ?? []).find((it) => it.slot === "Belt");
+      expectTrue("Belt item exists with enchant/implicit/explicit split", Boolean(beltItem));
+      expectEqual("Belt enchantMods contains enchant line", beltItem.enchantMods, ["+15 to maximum Mana"]);
+      expectEqual("Belt implicitMods contains only implicit line", beltItem.implicitMods, ["+25 to maximum Life"]);
+      expectEqual("Belt explicitMods keeps explicit mods unshifted", beltItem.explicitMods, ["+48 to maximum Life", "+26% to Fire Resistance"]);
+
+      await app.evaluate(`(() => {
+        const charm4 = document.querySelector('#gr-items .eq-extra .eq-slot[data-slot="Charm 4"]');
+        charm4.dispatchEvent(new MouseEvent("mouseenter", { bubbles: true }));
+        charm4.focus();
+        return true;
+      })()`);
+      await app.until(`!document.getElementById("eq-tooltip").hidden && ${text("#eq-tooltip")}.includes("Thawing Charm")`, "hovering Charm 4 opens PoE2 item tooltip", 5000);
+      await app.evaluate(`(document.activeElement || document.body).dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))`);
+      await app.until(`document.getElementById("eq-tooltip").hidden`, "Escape dismisses Charm 4 tooltip", 5000);
+
+      await app.evaluate(`document.querySelector(".eq-workspace").scrollIntoView({ block: "start" })`);
+      await sleep(250);
+      await shot("equipment-paperdoll");
+
+      await app.evaluate(`(() => {
+        const slot = document.querySelector('#gr-items .eq-slot[data-slot="Helmet"]');
+        slot.dispatchEvent(new MouseEvent("mouseenter", { bubbles: true }));
+        slot.focus();
+        return true;
+      })()`);
+      await app.until(`!document.getElementById("eq-tooltip").hidden && ${text("#eq-tooltip")}.includes("Storm Crest")`, "hovering Helmet opens PoE2 item tooltip", 5000);
+      const tipText = await app.evaluate(text("#eq-tooltip"));
+      expectTrue("tooltip includes rarity header, mods, and guide comparison", tipText.includes("Storm Crest") && tipText.includes("Felt Cap") && tipText.includes("Lightning Resistance") && tipText.includes("Guide target"));
+      await shot("equipment-tooltip");
+      await app.evaluate(`(document.activeElement || document.body).dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))`);
+      await app.until(`document.getElementById("eq-tooltip").hidden`, "Escape dismisses #eq-tooltip", 5000);
+
+      await app.until(`!document.getElementById("gr-skills-totals").hidden && ${count("#gr-skills .gr-skill")} >= 2`, "Skills & Gem DPS renders totals and multiple skill rows", 10_000);
+      const totalsText = await app.evaluate(text("#gr-skills-totals"));
+      expectTrue("skills totals shows Total across gems", totalsText.includes("Total across gems"));
+      const skillRowsInfo = await app.evaluate(`[...document.querySelectorAll("#gr-skills .gr-skill")].map((el) => ({ text: el.textContent.trim(), active: el.dataset.active }))`);
+      expectTrue("at least 2 skill rows show non-zero DPS and % share", skillRowsInfo.filter((r) => /\d/.test(r.text) && r.text.includes("%")).length >= 2);
+      await app.evaluate(`document.getElementById("gr-skills-h").scrollIntoView({ block: "start" })`);
+      await sleep(200);
+      await shot("equipment-gems-dps");
+
+      const firstSkillName = initialCalc.calc.activeSkillName;
+      await app.evaluate(`(() => {
+        const inactive = [...document.querySelectorAll("#gr-skills button.gr-skill")].find((el) => el.dataset.active !== "true");
+        inactive?.click();
+        return Boolean(inactive);
+      })()`);
+      await app.until(`document.getElementById("gr-pob-recalc").disabled === false && ${text("#gr-pob-badge")}.startsWith("PoB2 ")`, "clicking inactive skill row recalculates active skill", 30_000);
+      const switchedSkillCalc = await app.evaluate(`window.__TAURI__.core.invoke("pob_status")`);
+      expectTrue(`active skill changed from ${firstSkillName} to ${switchedSkillCalc.calc.activeSkillName}`, switchedSkillCalc.calc.activeSkillName !== firstSkillName);
+
+      await app.evaluate(`location.hash = "#journey"`);
+      await app.until(`document.body.dataset.view === "journey" && !document.getElementById("jx-pob-bar").hidden && !document.getElementById("jx-compact").hidden`, "Journey shows live PoB2 bar and Compact gem guide", 10_000);
+      const jxBarText = await app.evaluate(text("#jx-pob-bar"));
+      expectTrue("Journey PoB2 bar shows DPS, EHP, and Equipment link", jxBarText.includes("DPS") && jxBarText.includes("EHP") && jxBarText.includes("Equipment"));
+      expectEqual("Journey PoB2 bar has no literal null text", jxBarText.includes("null"), false);
+      const jxCompactText = await app.evaluate(text("#jx-compact"));
+      expectTrue("Journey Compact shows live per-gem DPS pill", jxCompactText.includes("DPS") && jxCompactText.includes("%"));
+      await sleep(200);
+      await shot("journey-pob-guide");
+
+      await app.evaluate(`location.hash = "#gear"`);
+      await app.until(`document.body.dataset.view === "gear" && !document.getElementById("gr-pob-kpis").hidden`, "return to Equipment for boss/compare checks", 10_000);
 
       const initialDps = initialCalc.calc.fullDps > 0 ? initialCalc.calc.fullDps : initialCalc.calc.combinedDps;
       await app.evaluate(`(() => {
@@ -3442,6 +3705,28 @@ async function pobAppLane(ctx) {
       const unpinnedSnap = await app.evaluate(`window.__TAURI__.core.invoke("set_pinned_character", { name: null })`);
       expectEqual("set_pinned_character clears lastGradedItem", unpinnedSnap.lastGradedItem, null);
       await app.until(`!document.querySelector("#gr-compare-result .pw-grade-card")`, "set_pinned_character clears #gr-compare-result", 10_000);
+
+      if (origCharName) {
+        await app.evaluate(`window.__TAURI__.core.invoke("select_character", { name: ${js(origCharName)} })`);
+        await app.until(`Boolean(document.querySelector('#gr-items .eq-slot[data-slot="Helmet"]'))`, "return to linked character", 10_000);
+        await app.evaluate(`document.querySelector('#gr-items .eq-slot[data-slot="Helmet"]').click()`);
+        await app.until(`!document.getElementById("eq-tooltip").hidden && document.getElementById("eq-tooltip").dataset.pinned === "true"`, "clicking Helmet pins #eq-tooltip", 5000);
+        await app.evaluate(`document.getElementById("gr-unlink-btn").click()`);
+        await app.until(`document.getElementById("eq-tooltip").hidden`, "unlinking character dismisses pinned #eq-tooltip", 5000);
+      }
+
+      const disabledSetsXml = syntheticPob2BuildXml().replace(
+        "</SkillSet>",
+        `      <Skill enabled="true" set1="false" set2="false" set3="false" slot="Weapon 1" mainActiveSkill="1">
+        <Gem gemId="Metadata/Items/Gems/SkillGemLightningArrow" nameSpec="Lightning Arrow" level="1" quality="0" enabled="true"/>
+      </Skill>
+    </SkillSet>`,
+      );
+      const disabledSetsSnap = await app.evaluate(`window.__TAURI__.core.invoke("link_poeninja_character", { url: ${js(encodePobShareCode(disabledSetsXml))} })`);
+      const disabledSetsSkill = (disabledSetsSnap.linkedCharacter?.equippedSkills ?? []).find((sk) => sk.socketGroupIndex === 3);
+      expectTrue("enabled skill with all weapon sets false parses without panic", Boolean(disabledSetsSkill));
+      expectEqual("enabled skill with all weapon sets false has null weaponSet", disabledSetsSkill.weaponSet, null);
+      await app.evaluate(`window.__TAURI__.core.invoke("unlink_poeninja_character", {})`);
 
       const banner = await app.evaluate(`(() => { const b = document.getElementById("banner"); return b.hidden ? "" : b.textContent.trim(); })()`);
       expectEqual("pob lane error banner", banner, "");

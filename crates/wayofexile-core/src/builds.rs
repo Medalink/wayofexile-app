@@ -1722,7 +1722,7 @@ pub fn load_maxroll_value(
     })
 }
 
-fn strip_support_tier(name: &str) -> &str {
+pub(crate) fn strip_support_tier(name: &str) -> &str {
     let trimmed = name.trim();
     if let Some((base, tier)) = trimmed.rsplit_once(' ')
         && matches!(
@@ -1733,6 +1733,18 @@ fn strip_support_tier(name: &str) -> &str {
         return base.trim_end();
     }
     trimmed
+}
+
+pub(crate) fn resolve_gem_art_key(game: &GameData, name: &str) -> Option<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let gem = game.gem_by_name(trimmed).or_else(|| {
+        let base = strip_support_tier(trimmed);
+        (base != trimmed).then(|| game.gem_by_name(base)).flatten()
+    });
+    gem.and_then(|found| found.art_key.clone())
 }
 
 fn skill_step_match(step: &BuildStep, equipped_skills: &[LinkedSkillGroup]) -> Option<String> {

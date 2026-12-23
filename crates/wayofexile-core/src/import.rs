@@ -6,6 +6,7 @@ use roxmltree::Document;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::builds;
 use crate::error::{Error, Result};
 use crate::game_data::GameData;
 use crate::grader::{self, ParsedItem};
@@ -2134,6 +2135,27 @@ fn find_magic_base(game: &GameData, name: &str) -> Option<String> {
         .cloned()
 }
 
+const POB_PROPERTY_KEYS: [&str; 18] = [
+    "armour",
+    "evasion",
+    "energy shield",
+    "physical damage",
+    "elemental damage",
+    "chaos damage",
+    "critical strike chance",
+    "critical hit chance",
+    "attacks per second",
+    "weapon range",
+    "chance to block",
+    "block chance",
+    "spirit",
+    "charm slots",
+    "life",
+    "mana",
+    "duration",
+    "charges",
+];
+
 fn strip_pob_mod_prefixes(line: &str) -> &str {
     let mut rest = line.trim();
     while rest.starts_with('{') {
@@ -2143,6 +2165,68 @@ fn strip_pob_mod_prefixes(line: &str) -> &str {
         }
     }
     rest
+}
+
+fn has_pob_enchant_or_rune_tag(line: &str) -> bool {
+    let mut rest = line.trim();
+    while let Some(after_open) = rest.strip_prefix('{') {
+        let Some((tag, tail)) = after_open.split_once('}') else {
+            break;
+        };
+        let lower = tag.trim().to_ascii_lowercase();
+        if lower == "enchant"
+            || lower == "rune"
+            || lower.starts_with("enchant:")
+            || lower.starts_with("rune:")
+        {
+            return true;
+        }
+        rest = tail.trim_start();
+    }
+    false
+}
+
+fn parse_pob_quality(lines: &[&str]) -> Option<u8> {
+    lines.iter().find_map(|line| {
+        let val = line.strip_prefix("Quality:")?;
+        let cleaned = val.trim().trim_start_matches('+').trim_end_matches('%');
+        cleaned.trim().parse::<u8>().ok()
+    })
+}
+
+fn parse_pob_requirements(lines: &[&str]) -> Vec<String> {
+    let mut reqs = Vec::new();
+    for line in lines {
+        let Some((key, val)) = line.split_once(':') else {
+            continue;
+        };
+        let trimmed = val.trim();
+        let Ok(num) = trimmed.parse::<u32>() else {
+            continue;
+        };
+        if num == 0 {
+            continue;
+        }
+        match key.trim() {
+            "LevelReq" => reqs.push(format!("Requires Level {num}")),
+            "StrReq" => reqs.push(format!("Requires {num} Str")),
+            "DexReq" => reqs.push(format!("Requires {num} Dex")),
+            "IntReq" => reqs.push(format!("Requires {num} Int")),
+            _ => {}
+        }
+    }
+    reqs
+}
+
+fn is_pob_property_line(line: &str) -> bool {
+    let Some((key, val)) = line.split_once(':') else {
+        return false;
+    };
+    if val.trim().is_empty() {
+        return false;
+    }
+    let key_lower = key.trim().to_ascii_lowercase();
+    POB_PROPERTY_KEYS.contains(&key_lower.as_str())
 }
 
 fn parse_pob_gear_item(
@@ -2185,22 +2269,58 @@ fn parse_pob_gear_item(
                 .or_else(|| line.strip_prefix("LevelReq:"))
         })
         .and_then(|value| value.trim().parse::<u8>().ok());
-    let implicit_index = lines
+    let quality = parse_pob_quality(&lines);
+    let sockets = lines.iter().find_map(|line| {
+        line.strip_prefix("Sockets:")
+            .map(str::trim)
+            .filter(|val| !val.is_empty())
+            .map(str::to_owned)
+    });
+    let corrupted = lines.contains(&"Corrupted");
+    let implicit_header = lines.iter().position(|line| line.starts_with("Implicits:"));
+    let header_end = implicit_header.unwrap_or(lines.len());
+    let header_lines = &lines[..header_end];
+    let requirements = parse_pob_requirements(header_lines);
+    let properties: Vec<String> = header_lines
         .iter()
-        .position(|line| line.starts_with("Implicits:"))
-        .map_or(lines.len(), |index| index + 1);
-    let mods: Vec<String> = lines
-        .iter()
-        .skip(implicit_index)
-        .map(|line| strip_pob_mod_prefixes(line))
-        .filter(|line| !line.is_empty() && *line != "Corrupted" && !line.starts_with('<'))
-        .map(str::to_owned)
+        .filter(|line| is_pob_property_line(line))
+        .map(|line| (*line).to_owned())
         .collect();
-    let item_class = game
-        .base_items
-        .get(&base)
+    let implicit_count = implicit_header
+        .and_then(|idx| lines[idx].strip_prefix("Implicits:"))
+        .and_then(|val| val.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    let implicit_index = implicit_header.map_or(lines.len(), |index| index + 1);
+    let mut mods = Vec::new();
+    let mut enchant_mods = Vec::new();
+    let mut implicit_mods = Vec::new();
+    let mut explicit_mods = Vec::new();
+    let mut remaining_implicits = implicit_count;
+    for raw_line in lines.iter().skip(implicit_index) {
+        let is_enchant = has_pob_enchant_or_rune_tag(raw_line);
+        let stripped = strip_pob_mod_prefixes(raw_line);
+        if stripped.is_empty() || stripped == "Corrupted" || stripped.starts_with('<') {
+            continue;
+        }
+        mods.push(stripped.to_owned());
+        if remaining_implicits > 0 {
+            remaining_implicits -= 1;
+            if is_enchant {
+                enchant_mods.push(stripped.to_owned());
+            } else {
+                implicit_mods.push(stripped.to_owned());
+            }
+        } else if is_enchant {
+            enchant_mods.push(stripped.to_owned());
+        } else {
+            explicit_mods.push(stripped.to_owned());
+        }
+    }
+    let base_entry = game.base_items.get(&base);
+    let item_class = base_entry
         .map(|entry| entry.item_class.clone())
         .unwrap_or_else(|| grader::slot_fallback_item_class(slot).to_owned());
+    let art_key = base_entry.and_then(|entry| entry.art_key.clone());
 
     let parsed = ParsedItem {
         item_class: item_class.clone(),
@@ -2210,7 +2330,16 @@ fn parse_pob_gear_item(
         item_level,
         mods: mods.clone(),
     };
-    let grade = grader::grade_equipped(&parsed, active_build, slot);
+    let graded = grader::grade_equipped_with_target(&parsed, active_build, slot);
+    let (grade_pct, verdict, guide_slot_target, matched_mods) = match graded {
+        Some((grade, target)) => (
+            Some(grade.score_pct),
+            Some(grade.verdict),
+            target,
+            grade.matched_mods,
+        ),
+        None => (None, None, None, Vec::new()),
+    };
     Some(LinkedGearItem {
         slot: slot.to_owned(),
         name,
@@ -2219,9 +2348,46 @@ fn parse_pob_gear_item(
         rarity,
         item_level,
         mods,
-        grade_pct: grade.as_ref().map(|g| g.score_pct),
-        verdict: grade.as_ref().map(|g| g.verdict),
+        grade_pct,
+        verdict,
+        art_key,
+        quality,
+        sockets,
+        properties,
+        requirements,
+        enchant_mods,
+        implicit_mods,
+        explicit_mods,
+        corrupted,
+        guide_slot_target,
+        matched_mods,
     })
+}
+
+fn match_guide_supports(
+    equipped_supports: &[String],
+    guide_step: &BuildStep,
+) -> (Vec<String>, Vec<String>) {
+    let mut used = vec![false; equipped_supports.len()];
+    let mut matched = Vec::new();
+    let mut missing = Vec::new();
+    for target in &guide_step.supports {
+        let target_norm = target.name.trim().to_ascii_lowercase();
+        let target_base = builds::strip_support_tier(&target_norm);
+        if target_base.is_empty() {
+            continue;
+        }
+        if let Some((idx, _)) = equipped_supports.iter().enumerate().find(|(idx, eq)| {
+            !used[*idx]
+                && builds::strip_support_tier(&eq.trim().to_ascii_lowercase()) == target_base
+        }) {
+            used[idx] = true;
+            matched.push(target.name.clone());
+        } else {
+            missing.push(target.name.clone());
+        }
+    }
+    (matched, missing)
 }
 
 pub fn regrade_linked_character(
@@ -2229,22 +2395,53 @@ pub fn regrade_linked_character(
     linked: &mut LinkedCharacter,
     active_build: Option<&ActiveBuild>,
 ) {
-    let guide_skills: HashSet<String> = active_build
+    let guide_skills: Vec<&BuildStep> = active_build
         .map(|build| {
             build
                 .steps
                 .iter()
                 .filter(|step| step.kind == StepKind::Skill)
-                .map(|step| step.title.to_ascii_lowercase())
                 .collect()
         })
         .unwrap_or_default();
 
     for skill in &mut linked.equipped_skills {
-        skill.in_guide = guide_skills.contains(&skill.main_skill.to_ascii_lowercase());
+        skill.art_key = builds::resolve_gem_art_key(game, &skill.main_skill);
+        skill.support_art_keys = skill
+            .supports
+            .iter()
+            .map(|support| builds::resolve_gem_art_key(game, support))
+            .collect();
+        let best_match = guide_skills
+            .iter()
+            .filter(|step| step.title.eq_ignore_ascii_case(&skill.main_skill))
+            .map(|step| match_guide_supports(&skill.supports, step))
+            .max_by_key(|(matched, missing)| (matched.len(), usize::MAX - missing.len()));
+        if let Some((matched, missing)) = best_match {
+            skill.in_guide = true;
+            skill.matched_guide_supports = matched;
+            skill.missing_guide_supports = missing;
+        } else {
+            skill.in_guide = false;
+            skill.matched_guide_supports.clear();
+            skill.missing_guide_supports.clear();
+        }
     }
 
     for item in &mut linked.equipped_items {
+        if item.art_key.is_none() {
+            item.art_key = game
+                .base_items
+                .get(&item.base)
+                .and_then(|entry| entry.art_key.clone());
+        }
+        if item.enchant_mods.is_empty()
+            && item.implicit_mods.is_empty()
+            && item.explicit_mods.is_empty()
+            && !item.mods.is_empty()
+        {
+            item.explicit_mods = item.mods.clone();
+        }
         if item.item_class.is_empty() {
             item.item_class = game
                 .base_items
@@ -2260,9 +2457,20 @@ pub fn regrade_linked_character(
             item_level: item.item_level,
             mods: item.mods.clone(),
         };
-        let grade = grader::grade_equipped(&parsed, active_build, &item.slot);
-        item.grade_pct = grade.as_ref().map(|g| g.score_pct);
-        item.verdict = grade.as_ref().map(|g| g.verdict);
+        match grader::grade_equipped_with_target(&parsed, active_build, &item.slot) {
+            Some((grade, target)) => {
+                item.grade_pct = Some(grade.score_pct);
+                item.verdict = Some(grade.verdict);
+                item.guide_slot_target = target;
+                item.matched_mods = grade.matched_mods;
+            }
+            None => {
+                item.grade_pct = None;
+                item.verdict = None;
+                item.guide_slot_target = None;
+                item.matched_mods.clear();
+            }
+        }
     }
 }
 
@@ -2426,10 +2634,15 @@ pub fn parse_poeninja_character_snapshot(
             .filter(|n| n.has_tag_name("SkillSet"))
             .find(|n| wanted_set.is_none_or(|id| n.attribute("id") == Some(id)))
             .unwrap_or(skills_node);
-        for group in skill_set.children().filter(|n| n.has_tag_name("Skill")) {
+        for (idx, group) in skill_set
+            .children()
+            .filter(|n| n.has_tag_name("Skill"))
+            .enumerate()
+        {
             if group.attribute("enabled") == Some("false") {
                 continue;
             }
+            let socket_group_index = Some(idx + 1);
             let gems: Vec<_> = group
                 .children()
                 .filter(|n| n.has_tag_name("Gem") && n.attribute("enabled") != Some("false"))
@@ -2461,6 +2674,32 @@ pub fn parse_poeninja_character_snapshot(
                 .map(gem_display)
                 .filter(|name| !name.is_empty())
                 .collect();
+            let set1_attr = group.attribute("set1");
+            let set2_attr = group.attribute("set2");
+            let set3_attr = group.attribute("set3");
+            let weapon_set = if set1_attr.is_some() || set2_attr.is_some() || set3_attr.is_some() {
+                let s1 = set1_attr != Some("false");
+                let s2 = set2_attr != Some("false");
+                let s3 = match set3_attr {
+                    Some("true") => true,
+                    Some("false") => false,
+                    _ => s1 && s2,
+                };
+                let active_sets: Vec<u8> = [(1_u8, s1), (2_u8, s2), (3_u8, s3)]
+                    .into_iter()
+                    .filter_map(|(num, on)| on.then_some(num))
+                    .collect();
+                match active_sets.as_slice() {
+                    [only] => Some(*only),
+                    _ => None,
+                }
+            } else {
+                group
+                    .attribute("usingSkillSet")
+                    .or_else(|| group.attribute("weaponSet"))
+                    .and_then(|v| v.parse::<u8>().ok())
+                    .filter(|v| (1..=3).contains(v))
+            };
             for gem in gems.iter().filter(|gem| !is_support(gem)) {
                 let main_skill = gem_display(gem);
                 if main_skill.is_empty() {
@@ -2472,6 +2711,12 @@ pub fn parse_poeninja_character_snapshot(
                     quality: gem.attribute("quality").and_then(|v| v.parse::<u8>().ok()),
                     supports: supports.clone(),
                     in_guide: false,
+                    art_key: None,
+                    support_art_keys: Vec::new(),
+                    socket_group_index,
+                    weapon_set,
+                    matched_guide_supports: Vec::new(),
+                    missing_guide_supports: Vec::new(),
                 });
             }
         }

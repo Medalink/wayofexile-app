@@ -84,24 +84,76 @@ button.jx-gem-card:enabled:hover { background: var(--sd-tone-3); }
 .jx-gem-row summary::before { display: none; }
 .jx-gem-left, .jx-gem-right { display: flex; align-items: center; gap: 16px; font-size: 18px; overflow-wrap: anywhere; }
 .jx-gem-right { justify-content: space-between; padding-inline-start: 22px; font-weight: 600; text-wrap: balance; }
+.jx-gem-right-meta { display: flex; align-items: center; gap: 12px; flex: none; }
+.jx-gem-dps {
+  padding: 4px 10px;
+  background: color-mix(in oklab, var(--sd-accent) 16%, transparent);
+  color: var(--sd-fg);
+  font-family: var(--sd-font-mono);
+  font-size: 14px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  border-inline-start: 2px solid var(--sd-accent);
+}
 .jx-gem-right[data-tone="new"] { color: var(--sd-success); }
 .jx-gem-right[data-tone="same"] { color: var(--sd-fg-muted); }
-.jx-gem-icons { display: flex; flex-wrap: wrap; flex: none; max-inline-size: 40%; justify-content: end; }
+.jx-gem-icons { display: flex; flex-wrap: wrap; flex: none; max-inline-size: 100%; justify-content: end; }
 .jx-gem-link { inline-size: 42px; block-size: 42px; }
 .jx-gem-icons .jx-gem-link + .jx-gem-link { margin-inline-start: -5px; }
 .jx-gem-compare {
   display: grid;
   grid-auto-flow: column;
   grid-auto-columns: minmax(0, 1fr);
-  gap: 42px;
+  gap: 32px;
   padding: 16px 22px;
   background: var(--sd-tone-1);
   border-block-end: 1px solid var(--sd-line);
   font-size: 16px;
 }
-.jx-gem-compare b { display: block; color: var(--sd-fg-muted); margin-block-end: 8px; }
-.jx-gem-support { display: flex; gap: 10px; align-items: center; }
+.jx-gem-compare b { display: block; color: var(--sd-fg-muted); margin-block-end: 8px; font-size: 14px; }
+.jx-gem-support { display: flex; gap: 10px; align-items: center; margin-block-end: 4px; }
 .jx-gem-support .jx-gem-link { inline-size: 36px; block-size: 36px; }
+.jx-gem-missing {
+  display: inline-flex;
+  padding: 2px 8px;
+  border: 1px dashed var(--sd-pending);
+  color: var(--sd-pending);
+  font-size: 14px;
+}
+.jx-gem-stats dl { display: grid; gap: 5px; margin: 0; font-size: 14px; }
+.jx-gem-stats dl > div { display: flex; justify-content: space-between; gap: 12px; }
+.jx-gem-stats dt { color: var(--sd-fg-muted); }
+.jx-gem-stats dd { margin: 0; font-family: var(--sd-font-mono); font-size: var(--text-base); color: var(--sd-fg); font-variant-numeric: tabular-nums; }
+.jx-pob-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 18px;
+  padding: 8px 20px;
+  background: var(--sd-tone-0);
+  border-block-end: 1px solid var(--sd-line);
+  font-size: 14px;
+  color: var(--sd-fg);
+}
+.jx-pob-bar[hidden] { display: none; }
+.jx-pob-bar-metric { display: inline-flex; align-items: baseline; gap: 6px; white-space: nowrap; }
+.jx-pob-bar-metric span { color: var(--sd-fg-muted); font-size: 14px; }
+.jx-pob-bar-metric b { font-family: var(--sd-font-mono); font-size: 16px; color: var(--sd-fg); font-variant-numeric: tabular-nums; }
+.jx-pob-bar-res { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; font-family: var(--sd-font-mono); font-size: 14px; }
+.jx-pob-bar-res i { font-style: normal; padding: 2px 6px; background: var(--sd-tone-2); border-inline-start: 2px solid var(--sd-fg-faint); }
+.jx-pob-bar-res i[data-tone="success"] { border-inline-start-color: var(--sd-success); color: var(--sd-fg); }
+.jx-pob-bar-res i[data-tone="danger"] { border-inline-start-color: var(--sd-danger); color: var(--sd-danger); }
+.jx-pob-bar-tip {
+  flex: 1 1 14rem;
+  min-inline-size: 0;
+  color: var(--sd-fg-muted);
+  font-size: 14px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.jx-pob-bar-link { margin-inline-start: auto; flex: none; }
 @media (max-width: 850px) {
   .jx-guide-head { flex-wrap: wrap; gap: 8px; }
   .jx-guide-head h2 { flex: 1; }
@@ -109,4 +161,5 @@ button.jx-gem-card:enabled:hover { background: var(--sd-tone-3); }
   .jx-gem-card .jx-gem-main { inline-size: 44px; block-size: 44px; }
   .jx-gem-right { padding-inline-start: 0; }
   .jx-gem-icons { display: none; }
+  .jx-gem-compare { grid-auto-flow: row; gap: 18px; }
 }

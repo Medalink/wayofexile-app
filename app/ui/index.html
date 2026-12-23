@@ -49,7 +49,7 @@
       <a href="#journey" data-nav="journey" aria-current="page"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 12 6 8l3 3 5-7"/></svg><span>Journey</span></a>
       <a href="#stats" data-nav="stats"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 13V8M8 13V3M13 13V6M1.5 13h13"/></svg><span>Stats</span></a>
       <a href="#tree" data-nav="tree"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="3.5" r="1.8"/><circle cx="3.8" cy="12" r="1.8"/><circle cx="12.2" cy="12" r="1.8"/><path d="M7.2 5.1 4.6 10.4M8.8 5.1l2.6 5.3M5.6 12h4.8"/></svg><span>Tree</span></a>
-      <a href="#gear" data-nav="gear"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.2 13 4.2v3.6c0 3-2.1 5.1-5 6-2.9-.9-5-3-5-6V4.2L8 2.2Z"/></svg><span>Gear</span></a>
+      <a href="#gear" data-nav="gear"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.2 13 4.2v3.6c0 3-2.1 5.1-5 6-2.9-.9-5-3-5-6V4.2L8 2.2Z"/></svg><span>Equipment</span></a>
       <a href="#filter" data-nav="filter"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 3.5h11L9.5 8.2v4.3l-3-1.5V8.2L2.5 3.5Z"/></svg><span>Filter</span></a>
       <a href="#overlay" data-nav="overlay"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="3" width="12" height="10" rx="1"/><rect x="9" y="5.5" width="3" height="2.5" fill="currentColor" stroke="none"/></svg><span>Overlay</span></a>
       <a href="#vetting" data-nav="vetting"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 8.5 6 12l7.5-8"/></svg><span>Vetting</span></a>
@@ -101,6 +101,7 @@
           <button class="sd-btn sd-btn-sm" id="jx-timeline-btn" type="button" aria-controls="jx-timeline">Timeline</button>
         </div>
       </header>
+      <div class="jx-pob-bar" id="jx-pob-bar" hidden></div>
       <div class="jx-compact" id="jx-compact" hidden></div>
       <div class="jx-page" id="jx-timeline">
       <aside class="jx-stage" id="jx-stage" tabindex="0" aria-label="Where you are now">
@@ -394,8 +395,8 @@
         </section>
       </section>
 
-      <section class="pw-page" data-page="gear" id="gear" aria-label="Gear and character snapshot" hidden>
-        <h2 class="pw-pagetitle">Character gear</h2>
+      <section class="pw-page" data-page="gear" id="gear" aria-label="Equipment and character snapshot" hidden>
+        <h2 class="pw-pagetitle">Equipment</h2>
         <section class="pw-panel" aria-labelledby="gr-link-h">
           <header class="pw-panel-head">
             <div class="pw-panel-title"><h3 id="gr-link-h">Character snapshot</h3><span class="sd-badge" id="gr-badge" data-tone="neutral">Not loaded</span></div>
@@ -415,37 +416,64 @@
           <p class="pw-import-status" id="gr-status" role="status" aria-live="polite" hidden></p>
           <div class="gr-summary" id="gr-summary" hidden></div>
         </section>
-        <section class="pw-panel" id="gr-pob-panel" aria-labelledby="gr-pob-h">
+        <div class="eq-workspace">
+          <section class="pw-panel eq-panel" aria-labelledby="gr-items-h">
+            <header class="pw-panel-head eq-panel-head">
+              <div class="pw-panel-title">
+                <h3 id="gr-items-h">Equipment</h3>
+                <span class="pw-panel-meta" id="gr-items-meta"></span>
+              </div>
+              <div class="sd-btn-group eq-ws-switch" id="eq-ws-switch" role="group" aria-label="Equipment weapon set" hidden>
+                <button class="sd-btn sd-btn-sm" type="button" data-ws="1" aria-pressed="true">Set I</button>
+                <button class="sd-btn sd-btn-sm" type="button" data-ws="2" aria-pressed="false">Set II</button>
+                <button class="sd-btn sd-btn-sm" type="button" id="eq-ws-3" data-ws="3" aria-pressed="false" hidden>Set III</button>
+              </div>
+            </header>
+            <div class="eq-items" id="gr-items"></div>
+          </section>
+          <section class="pw-panel" id="gr-pob-panel" aria-labelledby="gr-pob-h">
+            <header class="pw-panel-head">
+              <div class="pw-panel-title">
+                <h3 id="gr-pob-h">Character calculations</h3>
+                <span class="sd-badge" id="gr-pob-badge" data-tone="neutral">Checking...</span>
+              </div>
+              <div class="gr-pob-controls" id="gr-pob-controls" hidden>
+                <select class="sd-input gr-pob-select" id="gr-pob-skill" aria-label="Main skill"></select>
+                <div class="sd-btn-group" id="gr-pob-ws" role="group" aria-label="Weapon set">
+                  <button class="sd-btn sd-btn-sm" type="button" data-ws="1" aria-pressed="true">Set 1</button>
+                  <button class="sd-btn sd-btn-sm" type="button" data-ws="2" aria-pressed="false">Set 2</button>
+                  <button class="sd-btn sd-btn-sm" type="button" id="gr-pob-ws-3" data-ws="3" aria-pressed="false" hidden>Set 3</button>
+                </div>
+                <select class="sd-input gr-pob-select" id="gr-pob-boss" aria-label="Boss preset">
+                  <option value="None">Normal</option>
+                  <option value="Boss">Map Boss</option>
+                  <option value="Pinnacle">Pinnacle</option>
+                </select>
+                <button class="sd-btn sd-btn-sm" type="button" id="gr-pob-recalc">Recalculate</button>
+              </div>
+            </header>
+            <div class="gr-pob-empty" id="gr-pob-empty">
+              <p id="gr-pob-empty-msg">Checking PoB2 calculation engine...</p>
+              <div class="sd-actions" id="gr-pob-empty-actions" hidden>
+                <button class="sd-btn sd-btn-primary sd-btn-sm" type="button" id="gr-pob-install">Install PoB2 engine</button>
+                <a class="sd-btn sd-btn-ghost sd-btn-sm" href="#settings">Open Settings</a>
+              </div>
+            </div>
+            <div class="gr-pob-kpis" id="gr-pob-kpis" hidden></div>
+            <div class="gr-pob-grid" id="gr-pob-grid" hidden></div>
+            <div class="gr-pob-tips" id="gr-pob-tips" hidden></div>
+          </section>
+        </div>
+        <section class="pw-panel" aria-labelledby="gr-skills-h">
           <header class="pw-panel-head">
             <div class="pw-panel-title">
-              <h3 id="gr-pob-h">Character calculations</h3>
-              <span class="sd-badge" id="gr-pob-badge" data-tone="neutral">Checking...</span>
-            </div>
-            <div class="gr-pob-controls" id="gr-pob-controls" hidden>
-              <select class="sd-input gr-pob-select" id="gr-pob-skill" aria-label="Main skill"></select>
-              <div class="sd-btn-group" id="gr-pob-ws" role="group" aria-label="Weapon set">
-                <button class="sd-btn sd-btn-sm" type="button" data-ws="1" aria-pressed="true">Set 1</button>
-                <button class="sd-btn sd-btn-sm" type="button" data-ws="2" aria-pressed="false">Set 2</button>
-                <button class="sd-btn sd-btn-sm" type="button" id="gr-pob-ws-3" data-ws="3" aria-pressed="false" hidden>Set 3</button>
-              </div>
-              <select class="sd-input gr-pob-select" id="gr-pob-boss" aria-label="Boss preset">
-                <option value="None">Normal</option>
-                <option value="Boss">Map Boss</option>
-                <option value="Pinnacle">Pinnacle</option>
-              </select>
-              <button class="sd-btn sd-btn-sm" type="button" id="gr-pob-recalc">Recalculate</button>
+              <h3 id="gr-skills-h">Skills &amp; Gem DPS</h3>
+              <span class="pw-panel-meta" id="gr-skills-meta"></span>
             </div>
           </header>
-          <div class="gr-pob-empty" id="gr-pob-empty">
-            <p id="gr-pob-empty-msg">Checking PoB2 calculation engine...</p>
-            <div class="sd-actions" id="gr-pob-empty-actions" hidden>
-              <button class="sd-btn sd-btn-primary sd-btn-sm" type="button" id="gr-pob-install">Install PoB2 engine</button>
-              <a class="sd-btn sd-btn-ghost sd-btn-sm" href="#settings">Open Settings</a>
-            </div>
-          </div>
-          <div class="gr-pob-kpis" id="gr-pob-kpis" hidden></div>
-          <div class="gr-pob-grid" id="gr-pob-grid" hidden></div>
-          <div class="gr-pob-tips" id="gr-pob-tips" hidden></div>
+          <div class="gr-skills-totals" id="gr-skills-totals" hidden></div>
+          <div class="gr-skills" id="gr-skills"></div>
+          <div class="gr-skills-missing" id="gr-skills-missing" hidden></div>
         </section>
         <section class="pw-panel" id="gr-compare-panel" aria-labelledby="gr-compare-h">
           <header class="pw-panel-head">
@@ -460,20 +488,6 @@
             <button class="sd-btn sd-btn-primary sd-btn-sm" type="submit" id="gr-compare-btn">Compare item</button>
           </form>
           <div id="gr-compare-result" aria-live="polite"></div>
-        </section>
-        <section class="pw-panel" aria-labelledby="gr-items-h">
-          <header class="pw-panel-head">
-            <h3 id="gr-items-h">Equipped gear vs active build</h3>
-            <span class="pw-panel-meta" id="gr-items-meta"></span>
-          </header>
-          <div class="gr-grid" id="gr-items"></div>
-        </section>
-        <section class="pw-panel" aria-labelledby="gr-skills-h">
-          <header class="pw-panel-head">
-            <h3 id="gr-skills-h">Equipped skills</h3>
-            <span class="pw-panel-meta" id="gr-skills-meta"></span>
-          </header>
-          <div class="gr-skills" id="gr-skills"></div>
         </section>
       </section>
 
@@ -837,6 +851,7 @@
 
 <div class="jx-detail" id="jx-detail" popover></div>
 <div class="jx-hovertip" id="jx-hovertip" role="tooltip" hidden></div>
+<div class="pw-tip eq-tip" id="eq-tooltip" role="tooltip" hidden></div>
 
 <dialog class="sd-dialog sd-dialog-lg jx-import" id="characters" aria-labelledby="chars-title">
   <div class="sd-dialog-head"><h2 class="sd-dialog-title" id="chars-title">Characters</h2>

@@ -612,6 +612,28 @@ pub struct LinkedGearItem {
     pub mods: Vec<String>,
     pub grade_pct: Option<u8>,
     pub verdict: Option<ItemVerdict>,
+    #[serde(default)]
+    pub art_key: Option<String>,
+    #[serde(default)]
+    pub quality: Option<u8>,
+    #[serde(default)]
+    pub sockets: Option<String>,
+    #[serde(default)]
+    pub properties: Vec<String>,
+    #[serde(default)]
+    pub requirements: Vec<String>,
+    #[serde(default)]
+    pub enchant_mods: Vec<String>,
+    #[serde(default)]
+    pub implicit_mods: Vec<String>,
+    #[serde(default)]
+    pub explicit_mods: Vec<String>,
+    #[serde(default)]
+    pub corrupted: bool,
+    #[serde(default)]
+    pub guide_slot_target: Option<String>,
+    #[serde(default)]
+    pub matched_mods: Vec<ModMatch>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -622,6 +644,18 @@ pub struct LinkedSkillGroup {
     pub quality: Option<u8>,
     pub supports: Vec<String>,
     pub in_guide: bool,
+    #[serde(default)]
+    pub art_key: Option<String>,
+    #[serde(default)]
+    pub support_art_keys: Vec<Option<String>>,
+    #[serde(default)]
+    pub socket_group_index: Option<usize>,
+    #[serde(default)]
+    pub weapon_set: Option<u8>,
+    #[serde(default)]
+    pub matched_guide_supports: Vec<String>,
+    #[serde(default)]
+    pub missing_guide_supports: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -949,6 +983,8 @@ pub struct PobSkillOption {
     pub index: usize,
     pub label: String,
     pub enabled: bool,
+    #[serde(default)]
+    pub calculated: bool,
     pub active: bool,
 }
 
@@ -959,6 +995,34 @@ pub struct PobTip {
     pub title: String,
     pub detail: String,
     pub slot: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PobSkillDps {
+    pub index: usize,
+    pub name: String,
+    pub label: String,
+    pub enabled: bool,
+    #[serde(default)]
+    pub calculated: bool,
+    pub active: bool,
+    pub include_in_full_dps: bool,
+    pub weapon_set: Option<u8>,
+    pub level: Option<u8>,
+    pub quality: Option<u8>,
+    pub supports: Vec<String>,
+    pub combined_dps: f64,
+    pub hit_dps: f64,
+    pub dot_dps: f64,
+    pub minion_dps: f64,
+    pub average_damage: f64,
+    pub speed: f64,
+    pub crit_chance: f64,
+    pub hit_chance: f64,
+    pub mana_cost: f64,
+    pub dps_share_pct: f64,
+    pub art_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -976,6 +1040,10 @@ pub struct PobCalcSummary {
     pub dps_metric_label: String,
     pub combined_dps: f64,
     pub total_dps: f64,
+    pub total_gem_dps: f64,
+    #[serde(default)]
+    pub total_gem_dps_incomplete: bool,
+    pub skills_dps: Vec<PobSkillDps>,
     pub hit_dps: f64,
     pub dot_dps: f64,
     pub full_dps: f64,

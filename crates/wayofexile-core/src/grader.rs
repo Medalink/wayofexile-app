@@ -220,6 +220,7 @@ fn slot_prefixes(item_class: &str) -> &'static [&'static str] {
         "rings" | "ring" => &["ring"],
         "lifeflasks" | "manaflasks" | "flasks" => &["flask"],
         "charms" => &["charm"],
+        "jewels" | "jewel" => &["jewel"],
         "foci" | "focus" | "quivers" | "bucklers" | "targes" => &["offhand", "weapon2"],
         class if class.ends_with("shields") => &["offhand", "weapon2"],
         "sceptres" | "wands" | "staves" | "bows" | "daggers" | "spears" | "flails"
@@ -448,29 +449,36 @@ fn best_class_match<'a>(
         .max_by_key(|(_, score)| score.percent)
 }
 
+pub(crate) fn grade_equipped_with_target(
+    item: &ParsedItem,
+    build: Option<&ActiveBuild>,
+    equipped_slot: &str,
+) -> Option<(ItemGrade, Option<String>)> {
+    let active = build?;
+    let targets = item_step_slot_targets(equipped_slot, active.format);
+    let (step, score) = if !targets.is_empty() {
+        active
+            .steps
+            .iter()
+            .filter(|step| {
+                step.kind == StepKind::Item
+                    && targets.contains(&normalize_label(&step.label).as_str())
+            })
+            .map(|step| (step, score_step(item, step)))
+            .max_by_key(|(_, score)| score.percent)?
+    } else {
+        best_class_match(item, active)?
+    };
+    let target_title = Some(step.title.clone());
+    Some((finish_grade(item, Some((step, score))), target_title))
+}
+
 pub fn grade_equipped(
     item: &ParsedItem,
     build: Option<&ActiveBuild>,
     equipped_slot: &str,
 ) -> Option<ItemGrade> {
-    let active = build?;
-    let targets = equipped_slot_targets(equipped_slot, active.format);
-    let best = if !targets.is_empty() {
-        Some(
-            active
-                .steps
-                .iter()
-                .filter(|step| {
-                    step.kind == StepKind::Item
-                        && targets.contains(&normalize_label(&step.label).as_str())
-                })
-                .map(|step| (step, score_step(item, step)))
-                .max_by_key(|(_, score)| score.percent)?,
-        )
-    } else {
-        best_class_match(item, active)
-    };
-    Some(finish_grade(item, best))
+    grade_equipped_with_target(item, build, equipped_slot).map(|(grade, _)| grade)
 }
 
 pub fn grade(item: &ParsedItem, build: Option<&ActiveBuild>) -> ItemGrade {

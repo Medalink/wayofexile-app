@@ -2,7 +2,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::builds::resolve_gem_art_key;
 use crate::error::{Error, Result};
+use crate::game_data::GameData;
 use crate::import::decode_pob_code;
 use crate::model::{ItemVerdict, PobCalcSummary, PobItemImpact, PobTip};
 
@@ -113,6 +115,10 @@ pub fn finite(value: f64) -> f64 {
     if value.is_finite() { value } else { 0.0 }
 }
 
+fn finite_non_neg(value: f64) -> f64 {
+    finite(value).max(0.0)
+}
+
 pub fn normalize_boss_mode(raw: &str) -> &'static str {
     match raw.trim().to_ascii_lowercase().as_str() {
         "" => "",
@@ -140,6 +146,40 @@ pub fn decode_build_input(raw: &str) -> Result<String> {
 pub fn sanitize_summary(mut summary: PobCalcSummary) -> PobCalcSummary {
     summary.combined_dps = finite(summary.combined_dps);
     summary.total_dps = finite(summary.total_dps);
+    let game = GameData::get();
+    let mut total_gem_dps = 0.0_f64;
+    for skill in &mut summary.skills_dps {
+        skill.combined_dps = finite_non_neg(skill.combined_dps);
+        skill.hit_dps = finite_non_neg(skill.hit_dps);
+        skill.dot_dps = finite_non_neg(skill.dot_dps);
+        skill.minion_dps = finite_non_neg(skill.minion_dps);
+        skill.average_damage = finite_non_neg(skill.average_damage);
+        skill.speed = finite_non_neg(skill.speed);
+        skill.crit_chance = finite_non_neg(skill.crit_chance);
+        skill.hit_chance = finite_non_neg(skill.hit_chance);
+        skill.mana_cost = finite_non_neg(skill.mana_cost);
+        if skill.art_key.is_none() {
+            skill.art_key = resolve_gem_art_key(game, &skill.name)
+                .or_else(|| resolve_gem_art_key(game, &skill.label));
+        }
+        if skill.enabled && skill.calculated && skill.combined_dps > 0.0 {
+            total_gem_dps += skill.combined_dps;
+        }
+    }
+    summary.total_gem_dps = total_gem_dps;
+    summary.total_gem_dps_incomplete = summary
+        .skills_dps
+        .iter()
+        .any(|skill| skill.enabled && !skill.calculated);
+    for skill in &mut summary.skills_dps {
+        skill.dps_share_pct =
+            if skill.enabled && skill.calculated && total_gem_dps > 0.0 && skill.combined_dps > 0.0
+            {
+                (skill.combined_dps / total_gem_dps * 100.0).clamp(0.0, 100.0)
+            } else {
+                0.0
+            };
+    }
     summary.hit_dps = finite(summary.hit_dps);
     summary.dot_dps = finite(summary.dot_dps);
     summary.full_dps = finite(summary.full_dps);

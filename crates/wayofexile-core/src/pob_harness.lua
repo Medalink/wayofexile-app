@@ -304,6 +304,171 @@ local function woex_build_summary(b, source)
 	if b.itemsTab and b.itemsTab.GetWeaponSetCount then
 		weaponSetCount = tonumber(b.itemsTab:GetWeaponSetCount()) or 2
 	end
+	local skillsDps = {}
+	local totalGemDps = 0
+	local totalGemDpsIncomplete = false
+	local calcsMod = b.calcsTab and b.calcsTab.calcs
+	local okMisc, calcFunc = pcall(function()
+		return b.calcsTab and b.calcsTab.GetMiscCalculator and b.calcsTab:GetMiscCalculator()
+	end)
+	if b.skillsTab and b.skillsTab.socketGroupList then
+		for idx, group in ipairs(b.skillsTab.socketGroupList) do
+			local supports = {}
+			local activeGems = {}
+			if group.gemList then
+				for _, gem in ipairs(group.gemList) do
+					if gem.enabled ~= false and gem.gemData and gem.gemData.grantedEffect then
+						local gemName = tostring(gem.nameSpec or gem.gemData.name or "")
+						if gem.gemData.grantedEffect.support then
+							if gemName ~= "" then
+								table.insert(supports, gemName)
+							end
+						else
+							table.insert(activeGems, gem)
+						end
+					end
+				end
+			end
+			local mainIdx = tonumber(group.mainActiveSkill) or 1
+			local activeSkill
+			if type(group.displaySkillList) == "table" and #group.displaySkillList > 0 then
+				activeSkill = group.displaySkillList[mainIdx] or group.displaySkillList[1]
+			end
+			local activeGem
+			if not activeSkill and #activeGems > 0 then
+				activeGem = activeGems[mainIdx] or activeGems[1]
+			end
+			if activeSkill or activeGem then
+				local label = woex_skill_label(group, idx)
+				local groupEnabled = group.enabled ~= false
+				local includeInFull = group.includeInFullDPS and true or false
+				local calcWsRaw
+				if b.skillsTab.GetSocketGroupWeaponSet then
+					local okWs, wsVal = pcall(function()
+						return b.skillsTab:GetSocketGroupWeaponSet(group)
+					end)
+					if okWs then
+						calcWsRaw = tonumber(wsVal)
+					end
+				end
+				if not calcWsRaw then
+					calcWsRaw = tonumber(group.usingSkillSet)
+				end
+				local calcWs = (calcWsRaw and calcWsRaw >= 1 and calcWsRaw <= 3) and calcWsRaw or nil
+				local inAllWs = false
+				if b.skillsTab.IsSocketGroupInAllWeaponSets then
+					local okAll, allVal = pcall(function()
+						return b.skillsTab:IsSocketGroupInAllWeaponSets(group)
+					end)
+					if okAll and allVal then
+						inAllWs = true
+					end
+				end
+				local groupWs = (not inAllWs and calcWs) and calcWs or nil
+				local sOut
+				local calculated = false
+				if groupEnabled then
+					if idx == mainGroup and (not calcWs or calcWs == weaponSet) then
+						sOut = out
+						calculated = type(sOut) == "table"
+						if not activeSkill and mainSkill and mainSkill.socketGroup == group then
+							activeSkill = mainSkill
+						end
+					elseif (not activeSkill or (calcWs and calcWs ~= weaponSet)) and calcsMod and type(calcsMod.initEnv) == "function" and type(calcsMod.perform) == "function" then
+						local override = { mainSocketGroup = idx }
+						if calcWs then
+							override.weaponSet = calcWs
+						end
+						local okEnv, sEnv = pcall(function()
+							local e = calcsMod.initEnv(b, "CALCULATOR", override)
+							if e and e.player then
+								e.triggerSourceCache = {}
+								calcsMod.perform(e, true)
+							end
+							return e
+						end)
+						if okEnv and type(sEnv) == "table" and sEnv.player and type(sEnv.player.output) == "table" then
+							sOut = sEnv.player.output
+							calculated = true
+							if sEnv.player.mainSkill and sEnv.player.mainSkill.socketGroup == group then
+								activeSkill = sEnv.player.mainSkill
+							end
+						end
+					elseif okMisc and type(calcFunc) == "function" then
+						local override = { mainSocketGroup = idx }
+						if calcWs then
+							override.weaponSet = calcWs
+						end
+						local okSkill, resOut = pcall(function()
+							return calcFunc(override, false, nil, true)
+						end)
+						if okSkill and type(resOut) == "table" then
+							sOut = resOut
+							calculated = true
+						end
+					end
+					if not calculated then
+						totalGemDpsIncomplete = true
+					end
+				end
+				local activeEffect = activeSkill and activeSkill.activeEffect
+				local srcInstance = activeEffect and activeEffect.srcInstance
+				local grantedEffect = activeEffect and activeEffect.grantedEffect
+				local skillName
+				if grantedEffect and grantedEffect.name and grantedEffect.name ~= "" then
+					skillName = tostring(grantedEffect.name)
+				elseif srcInstance and srcInstance.nameSpec and srcInstance.nameSpec ~= "" then
+					skillName = tostring(srcInstance.nameSpec)
+				elseif activeGem then
+					skillName = tostring(activeGem.nameSpec or (activeGem.gemData and activeGem.gemData.name) or label)
+				else
+					skillName = label
+				end
+				if skillName == "" then
+					skillName = label
+				end
+				local gemLevel = (srcInstance and tonumber(srcInstance.level)) or (activeGem and tonumber(activeGem.level)) or nil
+				local gemQuality = (srcInstance and tonumber(srcInstance.quality)) or (activeGem and tonumber(activeGem.quality)) or nil
+				local mOut = sOut or {}
+				local entryCombined = woex_combined_dps(mOut)
+				local entryDot = woex_num(mOut.TotalDotDPS ~= nil and mOut.TotalDotDPS or mOut.TotalDot)
+				local entryMinion = mOut.Minion and woex_num(mOut.Minion.CombinedDPS) or 0
+				if groupEnabled and calculated and entryCombined > 0 then
+					totalGemDps = totalGemDps + entryCombined
+				end
+				table.insert(skillsDps, {
+					index = idx,
+					name = skillName,
+					label = label,
+					enabled = groupEnabled,
+					calculated = calculated,
+					active = idx == mainGroup,
+					includeInFullDps = includeInFull,
+					weaponSet = groupWs,
+					level = gemLevel,
+					quality = gemQuality,
+					supports = supports,
+					combinedDps = entryCombined,
+					hitDps = woex_num(mOut.TotalDPS),
+					dotDps = entryDot,
+					minionDps = entryMinion,
+					averageDamage = woex_num(mOut.AverageDamage),
+					speed = woex_num(mOut.Speed),
+					critChance = woex_num(mOut.CritChance),
+					hitChance = woex_num(mOut.HitChance),
+					manaCost = woex_num(mOut.ManaCost),
+					dpsSharePct = 0,
+				})
+			end
+		end
+	end
+	if totalGemDps > 0 then
+		for _, entry in ipairs(skillsDps) do
+			if entry.enabled and entry.calculated and entry.combinedDps > 0 then
+				entry.dpsSharePct = entry.combinedDps / totalGemDps * 100
+			end
+		end
+	end
 	local bossMode = ""
 	if b.configTab and b.configTab.input and b.configTab.input.enemyIsBoss then
 		bossMode = tostring(b.configTab.input.enemyIsBoss)
@@ -329,6 +494,9 @@ local function woex_build_summary(b, source)
 		dpsMetricLabel = dpsMetricLabel,
 		combinedDps = combined,
 		totalDps = woex_num(out.TotalDPS),
+		totalGemDps = totalGemDps,
+		totalGemDpsIncomplete = totalGemDpsIncomplete,
+		skillsDps = skillsDps,
 		hitDps = woex_num(out.TotalDPS),
 		dotDps = woex_num(out.TotalDotDPS ~= nil and out.TotalDotDPS or out.TotalDot),
 		fullDps = fullDps,
