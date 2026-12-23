@@ -13,7 +13,7 @@ use crate::import::{self, ImportSource, ImportedMaxrollBuild};
 use crate::model::{
     ActiveBuild, AppSnapshot, BuildFormat, BuildSummary, CharacterProfile, CharacterSummary,
     DiscoveredPaths, HealthInfo, ItemGrade, LinkedCharacter, LogEvent, LogEventKind, LootFilterRef,
-    LootFilterReport, OverlayConfig, ProgressState, RunState, Settings, SettingsPatch,
+    LootFilterReport, OverlayConfig, ProgressState, RunState, Settings, SettingsPatch, StepKind,
     UnmatchedLine, UpdaterStatus, VendorRegex, VettingEntry, VettingReport,
 };
 use crate::reducer;
@@ -418,8 +418,10 @@ impl Workspace {
                     && let Some(matched) = find_matching_loaded_build(&builds, loaded_name)
                     && progress.selected_build_id.as_deref() != Some(matched.id.as_str())
                 {
+                    let char_key = loaded_character_key(&progress, &reduced);
                     progress.selected_build_id = Some(matched.id.clone());
                     progress.ticked_step_ids.clear();
+                    clear_build_unticked_steps(&mut progress, &char_key, &matched.id);
                     if let Some(active) = progress.pinned_character.clone() {
                         sync_active_profile(&mut progress, &active);
                     }
@@ -428,6 +430,10 @@ impl Workspace {
                 if let Some(level) = reduced.level
                     && advance_variant_for_level(&mut progress, &builds, level)
                 {
+                    let char_key = loaded_character_key(&progress, &reduced);
+                    if let Some(next_id) = progress.selected_build_id.clone() {
+                        clear_build_unticked_steps(&mut progress, &char_key, &next_id);
+                    }
                     if let Some(active) = progress.pinned_character.clone() {
                         sync_active_profile(&mut progress, &active);
                     }
@@ -641,11 +647,15 @@ impl Workspace {
             .as_deref()
             .and_then(|id| self.catalog_active(id))
             .map(|mut build| {
+                let unticked = char_build_unticked_steps(&progress, &char_key, &build.id);
                 builds::apply_auto_ticks(
+                    self.game,
                     &mut build,
                     logged_passives,
-                    &linked_graph_ids,
+                    linked_character.as_ref(),
                     manual_passives,
+                    unticked,
+                    run.level,
                 );
                 if let Some(custom) = progress.custom_vendor_regexes.get(&build.id) {
                     build.vendor_regexes.retain(|item| item.pattern != *custom);
@@ -733,8 +743,10 @@ impl Workspace {
             return Err(Error::message(format!("unknown build id {build_id}")));
         }
         let mut progress = self.load_progress()?;
+        let char_key = self.current_char_key(&progress)?;
         progress.selected_build_id = Some(build_id.to_owned());
         progress.ticked_step_ids.clear();
+        clear_build_unticked_steps(&mut progress, &char_key, build_id);
         if let Some(active) = progress.pinned_character.clone() {
             sync_active_profile(&mut progress, &active);
         }
@@ -751,8 +763,10 @@ impl Workspace {
             .find(|build| build.id == id)
             .ok_or_else(|| Error::message("Imported build could not be loaded after saving."))?;
         let mut progress = self.load_progress()?;
+        let char_key = self.current_char_key(&progress)?;
         progress.selected_build_id = Some(summary.id.clone());
         progress.ticked_step_ids.clear();
+        clear_build_unticked_steps(&mut progress, &char_key, &summary.id);
         if let Some(active) = progress.pinned_character.clone() {
             sync_active_profile(&mut progress, &active);
         }
@@ -980,8 +994,10 @@ impl Workspace {
             .cloned()
             .ok_or_else(|| Error::message("Imported builds list was empty."))?;
         let mut progress = self.load_progress()?;
+        let char_key = self.current_char_key(&progress)?;
         progress.selected_build_id = Some(chosen.id.clone());
         progress.ticked_step_ids.clear();
+        clear_build_unticked_steps(&mut progress, &char_key, &chosen.id);
         self.save_progress(&progress)?;
         Ok((imported, chosen))
     }
@@ -1060,6 +1076,10 @@ impl Workspace {
             progress.selected_build_id = None;
             progress.ticked_step_ids.clear();
         }
+        progress.unticked_steps.retain(|_, builds| {
+            builds.remove(build_id);
+            !builds.is_empty()
+        });
         progress.custom_vendor_regexes.remove(build_id);
         progress.custom_loot_filters.remove(build_id);
         self.save_progress(&progress)?;
@@ -1148,9 +1168,47 @@ impl Workspace {
     pub fn tick_step(&self, step_id: &str, on: bool) -> Result<ProgressState> {
         let _guard = self.guard();
         let mut progress = self.load_progress()?;
+        let events = self.load_events()?;
+        let run = reducer::reduce(&events, self.game, &progress, self.log_now_ms());
+        let (char_key, character_loaded) = loaded_character_state(&progress, &run);
+        let selected_build_id = progress.selected_build_id.clone();
         progress.ticked_step_ids.retain(|known| known != step_id);
         if on {
+            if let Some(build_id) = selected_build_id.as_deref() {
+                remove_unticked_step(&mut progress, &char_key, build_id, step_id);
+            }
             progress.ticked_step_ids.push(step_id.to_owned());
+        } else {
+            let settings = self.load_settings()?;
+            self.refresh_builds_for(&settings);
+            let qualifies_for_auto_tick = selected_build_id
+                .as_deref()
+                .and_then(|id| self.catalog_active(id))
+                .is_some_and(|mut build| {
+                    let logged_passives: &[String] = if character_loaded {
+                        &run.allocated_passive_ids
+                    } else {
+                        &[]
+                    };
+                    let linked_character = progress.linked_characters.get(&char_key);
+                    let manual_passives = progress.manual_passive_nodes.get(&char_key);
+                    builds::apply_auto_ticks(
+                        self.game,
+                        &mut build,
+                        logged_passives,
+                        linked_character,
+                        manual_passives,
+                        &[],
+                        run.level,
+                    );
+                    build
+                        .steps
+                        .iter()
+                        .any(|step| step.id == step_id && step.auto_ticked)
+                });
+            if qualifies_for_auto_tick && let Some(build_id) = selected_build_id.as_deref() {
+                insert_unticked_step(&mut progress, &char_key, build_id, step_id);
+            }
         }
         if let Some(active) = progress.pinned_character.clone() {
             sync_active_profile(&mut progress, &active);
@@ -1164,25 +1222,49 @@ impl Workspace {
         let settings = self.load_settings()?;
         self.refresh_builds_for(&settings);
         let mut progress = self.load_progress()?;
-        let run = self.run_state()?;
+        let events = self.load_events()?;
+        let run = reducer::reduce(&events, self.game, &progress, self.log_now_ms());
         let Some(level) = run.level else {
             return Ok(progress);
         };
-        let due: Vec<String> = progress
-            .selected_build_id
+        let (char_key, character_loaded) = loaded_character_state(&progress, &run);
+        let logged_passives: &[String] = if character_loaded {
+            &run.allocated_passive_ids
+        } else {
+            &[]
+        };
+        let linked_character = progress.linked_characters.get(&char_key);
+        let manual_passives = progress.manual_passive_nodes.get(&char_key);
+        let selected_build_id = progress.selected_build_id.clone();
+        let due: Vec<String> = selected_build_id
             .as_deref()
             .and_then(|id| self.catalog_active(id))
-            .map(|build| {
+            .map(|mut build| {
+                let unticked = char_build_unticked_steps(&progress, &char_key, &build.id);
+                builds::apply_auto_ticks(
+                    self.game,
+                    &mut build,
+                    logged_passives,
+                    linked_character,
+                    manual_passives,
+                    unticked,
+                    run.level,
+                );
                 build
                     .steps
                     .into_iter()
-                    .filter(|step| step.level <= level)
+                    .filter(|step| {
+                        step.level <= level
+                            && !step.auto_ticked
+                            && !progress.ticked_step_ids.contains(&step.id)
+                    })
                     .map(|step| step.id)
                     .collect()
             })
             .unwrap_or_default();
-        for id in due {
-            if !progress.ticked_step_ids.contains(&id) {
+        if let Some(build_id) = selected_build_id.as_deref() {
+            for id in due {
+                remove_unticked_step(&mut progress, &char_key, build_id, &id);
                 progress.ticked_step_ids.push(id);
             }
         }
@@ -1260,7 +1342,12 @@ impl Workspace {
             && let Some(value) = progress.manual_level_override
         {
             let builds = self.refresh_builds_for(&settings);
-            advance_variant_for_level(&mut progress, &builds, value);
+            if advance_variant_for_level(&mut progress, &builds, value)
+                && let Some(next_id) = progress.selected_build_id.clone()
+            {
+                let char_key = self.current_char_key(&progress)?;
+                clear_build_unticked_steps(&mut progress, &char_key, &next_id);
+            }
         }
         if let Some(active) = progress.pinned_character.clone() {
             sync_active_profile(&mut progress, &active);
@@ -1323,6 +1410,7 @@ impl Workspace {
         progress.poeninja_links.remove(name);
         progress.linked_characters.remove(name);
         progress.manual_passive_nodes.remove(name);
+        progress.unticked_steps.remove(name);
         if !name.is_empty() {
             progress.hidden_characters.insert(name.to_owned());
         }
@@ -1350,11 +1438,15 @@ impl Workspace {
         Ok(progress)
     }
 
+    fn current_char_key(&self, progress: &ProgressState) -> Result<String> {
+        let events = self.load_events()?;
+        let run = reducer::reduce(&events, self.game, progress, self.log_now_ms());
+        Ok(loaded_character_key(progress, &run))
+    }
+
     pub fn active_character_key(&self) -> Result<String> {
         let progress = self.load_progress()?;
-        let events = self.load_events()?;
-        let run = reducer::reduce(&events, self.game, &progress, self.log_now_ms());
-        Ok(loaded_character_key(&progress, &run))
+        self.current_char_key(&progress)
     }
 
     pub fn save_linked_character(
@@ -1453,9 +1545,24 @@ impl Workspace {
         } else {
             progress
                 .manual_passive_nodes
-                .entry(char_key)
+                .entry(char_key.clone())
                 .or_default()
                 .insert(graph_id, allocated);
+        }
+        let settings = self.load_settings()?;
+        self.refresh_builds_for(&settings);
+        if let Some(build) = progress
+            .selected_build_id
+            .as_deref()
+            .and_then(|id| self.catalog_active(id))
+        {
+            for step in build
+                .steps
+                .iter()
+                .filter(|step| step.passive_graph_id == Some(graph_id))
+            {
+                remove_unticked_step(&mut progress, &char_key, &build.id, &step.id);
+            }
         }
         self.save_progress(&progress)?;
         Ok(progress)
@@ -1468,6 +1575,21 @@ impl Workspace {
         let run = reducer::reduce(&events, self.game, &progress, self.log_now_ms());
         let char_key = loaded_character_key(&progress, &run);
         progress.manual_passive_nodes.remove(&char_key);
+        let settings = self.load_settings()?;
+        self.refresh_builds_for(&settings);
+        if let Some(build) = progress
+            .selected_build_id
+            .as_deref()
+            .and_then(|id| self.catalog_active(id))
+        {
+            for step in build
+                .steps
+                .iter()
+                .filter(|step| step.kind == StepKind::Passive)
+            {
+                remove_unticked_step(&mut progress, &char_key, &build.id, &step.id);
+            }
+        }
         self.save_progress(&progress)?;
         Ok(progress)
     }
@@ -1593,6 +1715,64 @@ impl Workspace {
             "data:{mime};base64,{}",
             base64_encode(&bytes)
         )))
+    }
+}
+
+fn char_build_unticked_steps<'a>(
+    progress: &'a ProgressState,
+    char_key: &str,
+    build_id: &str,
+) -> &'a [String] {
+    progress
+        .unticked_steps
+        .get(char_key)
+        .and_then(|builds| builds.get(build_id))
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+}
+
+fn clear_build_unticked_steps(progress: &mut ProgressState, char_key: &str, build_id: &str) {
+    if let Some(builds) = progress.unticked_steps.get_mut(char_key) {
+        builds.remove(build_id);
+        if builds.is_empty() {
+            progress.unticked_steps.remove(char_key);
+        }
+    }
+}
+
+fn remove_unticked_step(
+    progress: &mut ProgressState,
+    char_key: &str,
+    build_id: &str,
+    step_id: &str,
+) {
+    if let Some(builds) = progress.unticked_steps.get_mut(char_key) {
+        if let Some(list) = builds.get_mut(build_id) {
+            list.retain(|known| known != step_id);
+            if list.is_empty() {
+                builds.remove(build_id);
+            }
+        }
+        if builds.is_empty() {
+            progress.unticked_steps.remove(char_key);
+        }
+    }
+}
+
+fn insert_unticked_step(
+    progress: &mut ProgressState,
+    char_key: &str,
+    build_id: &str,
+    step_id: &str,
+) {
+    let list = progress
+        .unticked_steps
+        .entry(char_key.to_owned())
+        .or_default()
+        .entry(build_id.to_owned())
+        .or_default();
+    if !list.iter().any(|known| known == step_id) {
+        list.push(step_id.to_owned());
     }
 }
 

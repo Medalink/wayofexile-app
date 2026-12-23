@@ -235,7 +235,7 @@ function showHoverTip(spec, anchor) {
       const { stateOf } = stepLists(snap);
       const state = stateOf(step);
       const stateText = state === "done"
-        ? (step.autoTicked ? "Allocated" : "Done")
+        ? (step.autoTicked ? (step.autoTickReason || (step.kind === "passive" ? "Allocated" : "Equipped")) : "Done")
         : state === "due"
           ? "Due now"
           : `Lv ${step.level}`;
@@ -294,7 +294,7 @@ function detailTick(step) {
   return h(
     "div",
     { class: "jx-detail-foot" },
-    h("p", { class: "jx-detail-state" }, on ? "Ticked" : level != null && step.level <= level ? "Due now" : `Unlocks at level ${step.level}`),
+    h("p", { class: "jx-detail-state" }, on ? (step.autoTicked ? (step.autoTickReason || "Auto-ticked") : "Ticked") : level != null && step.level <= level ? "Due now" : `Unlocks at level ${step.level}`),
     h("button", { class: "sd-btn sd-btn-sm", type: "button", dataset: { detailTick: "" }, onclick: () => tickStep(step.id, !on) }, on ? "Untick" : "Tick"),
   );
 }

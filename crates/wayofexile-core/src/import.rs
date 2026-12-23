@@ -1875,35 +1875,6 @@ pub fn variant_family_key(name: &str, source_url: Option<&str>) -> Option<String
     (!combined.is_empty()).then_some(combined)
 }
 
-fn slot_fallback_item_class(slot: &str) -> &'static str {
-    let lower: String = slot
-        .chars()
-        .filter(char::is_ascii_alphanumeric)
-        .collect::<String>()
-        .to_ascii_lowercase();
-    if lower.starts_with("bodyarmour") {
-        "Body Armours"
-    } else if lower.starts_with("helm") {
-        "Helmets"
-    } else if lower.starts_with("glove") {
-        "Gloves"
-    } else if lower.starts_with("boot") {
-        "Boots"
-    } else if lower.starts_with("belt") {
-        "Belts"
-    } else if lower.starts_with("amulet") {
-        "Amulets"
-    } else if lower.starts_with("ring") {
-        "Rings"
-    } else if lower.starts_with("flask") {
-        "Flasks"
-    } else if lower.starts_with("charm") {
-        "Charms"
-    } else {
-        ""
-    }
-}
-
 fn find_magic_base(game: &GameData, name: &str) -> Option<String> {
     let name_lower = name.to_ascii_lowercase();
     game.base_items
@@ -1982,7 +1953,7 @@ fn parse_pob_gear_item(
         .base_items
         .get(&base)
         .map(|entry| entry.item_class.clone())
-        .unwrap_or_else(|| slot_fallback_item_class(slot).to_owned());
+        .unwrap_or_else(|| grader::slot_fallback_item_class(slot).to_owned());
 
     let parsed = ParsedItem {
         item_class: item_class.clone(),
@@ -2032,7 +2003,7 @@ pub fn regrade_linked_character(
                 .base_items
                 .get(&item.base)
                 .map(|entry| entry.item_class.clone())
-                .unwrap_or_else(|| slot_fallback_item_class(&item.slot).to_owned());
+                .unwrap_or_else(|| grader::slot_fallback_item_class(&item.slot).to_owned());
         }
         let parsed = ParsedItem {
             item_class: item.item_class.clone(),

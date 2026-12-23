@@ -9,14 +9,15 @@ use serde_json::Value;
 
 use crate::error::{Error, Result};
 use crate::game_data::{GameData, Gem};
+use crate::grader;
 use crate::import::{
     ImportedMaxrollBuild, extract_text_resources, format_maxroll_stat, maxroll_item_title,
     maxroll_slot_label, parse_level_range_hint, parse_pob_weapon_sets, suggest_vendor_regex,
     variant_family_key,
 };
 use crate::model::{
-    ActiveBuild, BuildFormat, BuildStep, BuildSummary, GemGuide, GemProgression, PassiveAttribute,
-    ReplacedStep, StepKind, SupportGemRef,
+    ActiveBuild, BuildFormat, BuildStep, BuildSummary, GemGuide, GemProgression, LinkedCharacter,
+    LinkedSkillGroup, PassiveAttribute, ReplacedStep, StepKind, SupportGemRef,
 };
 
 const MAX_WALK_DEPTH: u8 = 2;
@@ -543,6 +544,7 @@ fn skill_step(
         passive_id: None,
         passive_graph_id: None,
         auto_ticked: false,
+        auto_tick_reason: None,
         replaces: None,
     }
 }
@@ -570,6 +572,7 @@ fn item_step(game: &GameData, index: usize, draft: ItemDraft) -> BuildStep {
         passive_id: None,
         passive_graph_id: None,
         auto_ticked: false,
+        auto_tick_reason: None,
         replaces: None,
     }
 }
@@ -630,6 +633,7 @@ impl PassivePlan<'_> {
             passive_id: Some(passive_id.to_owned()),
             passive_graph_id: Some(passive.graph_id),
             auto_ticked: false,
+            auto_tick_reason: None,
             replaces: None,
         })
     }
@@ -1718,28 +1722,138 @@ pub fn load_maxroll_value(
     })
 }
 
+fn strip_support_tier(name: &str) -> &str {
+    let trimmed = name.trim();
+    if let Some((base, tier)) = trimmed.rsplit_once(' ')
+        && matches!(
+            tier.to_ascii_lowercase().as_str(),
+            "i" | "ii" | "iii" | "iv" | "v"
+        )
+    {
+        return base.trim_end();
+    }
+    trimmed
+}
+
+fn skill_step_match(step: &BuildStep, equipped_skills: &[LinkedSkillGroup]) -> Option<String> {
+    let matching_groups: Vec<&LinkedSkillGroup> = equipped_skills
+        .iter()
+        .filter(|group| group.main_skill.eq_ignore_ascii_case(&step.title))
+        .collect();
+    if matching_groups.is_empty() {
+        return None;
+    }
+    let wanted_bases: HashSet<String> = step
+        .supports
+        .iter()
+        .map(|support| strip_support_tier(&support.name.trim().to_ascii_lowercase()).to_owned())
+        .filter(|name| !name.is_empty())
+        .collect();
+    if wanted_bases.is_empty() {
+        return Some("Equipped".to_owned());
+    }
+    let wanted = wanted_bases.len();
+    let best_matched = matching_groups
+        .into_iter()
+        .map(|group| {
+            let mut used = vec![false; group.supports.len()];
+            let mut matched = 0;
+            for target_base in &wanted_bases {
+                if let Some((index, _)) = group.supports.iter().enumerate().find(|(idx, eq)| {
+                    !used[*idx]
+                        && strip_support_tier(&eq.trim().to_ascii_lowercase()) == target_base
+                }) {
+                    used[index] = true;
+                    matched += 1;
+                }
+            }
+            matched
+        })
+        .max()
+        .unwrap_or(0);
+    if best_matched == wanted {
+        Some("Equipped".to_owned())
+    } else if best_matched * 2 >= wanted {
+        Some(format!("Equipped · {best_matched}/{wanted} supports"))
+    } else {
+        None
+    }
+}
+
 pub fn apply_auto_ticks(
+    game: &GameData,
     build: &mut ActiveBuild,
     logged_passives: &[String],
-    linked_graph_ids: &[u32],
+    linked: Option<&LinkedCharacter>,
     manual_overrides: Option<&BTreeMap<u32, bool>>,
+    unticked_step_ids: &[String],
+    current_level: Option<u8>,
 ) {
+    let format = build.format;
     let allocated: HashSet<&str> = logged_passives.iter().map(String::as_str).collect();
-    let linked: HashSet<u32> = linked_graph_ids.iter().copied().collect();
+    let linked_graph_ids: HashSet<u32> = linked
+        .map(|character| character.passive_graph_ids.iter().copied().collect())
+        .unwrap_or_default();
+    let unticked: HashSet<&str> = unticked_step_ids.iter().map(String::as_str).collect();
+    let level_eligible = |step_level: u8| current_level.is_some_and(|lvl| step_level <= lvl);
     for step in &mut build.steps {
-        if let Some(graph_id) = step.passive_graph_id {
-            if let Some(forced) = manual_overrides.and_then(|map| map.get(&graph_id).copied()) {
-                step.auto_ticked = forced;
-                continue;
+        if unticked.contains(step.id.as_str()) {
+            step.auto_ticked = false;
+            step.auto_tick_reason = None;
+            continue;
+        }
+        match step.kind {
+            StepKind::Passive => {
+                let on = if let Some(graph_id) = step.passive_graph_id {
+                    if let Some(forced) =
+                        manual_overrides.and_then(|map| map.get(&graph_id).copied())
+                    {
+                        forced
+                    } else if linked_graph_ids.contains(&graph_id) {
+                        true
+                    } else {
+                        step.passive_id
+                            .as_deref()
+                            .is_some_and(|passive| allocated.contains(passive))
+                    }
+                } else {
+                    step.passive_id
+                        .as_deref()
+                        .is_some_and(|passive| allocated.contains(passive))
+                };
+                step.auto_ticked = on;
+                step.auto_tick_reason = on.then(|| "Allocated".to_owned());
             }
-            if linked.contains(&graph_id) {
-                step.auto_ticked = true;
-                continue;
+            StepKind::Skill => {
+                let reason = if level_eligible(step.level) {
+                    linked.and_then(|character| skill_step_match(step, &character.equipped_skills))
+                } else {
+                    None
+                };
+                step.auto_ticked = reason.is_some();
+                step.auto_tick_reason = reason;
+            }
+            StepKind::Item => {
+                let reason = if level_eligible(step.level) {
+                    linked
+                        .and_then(|character| {
+                            grader::item_step_match(game, step, format, &character.equipped_items)
+                        })
+                        .map(|hit| {
+                            if hit.exact_unique {
+                                "Equipped".to_owned()
+                            } else if hit.score_pct >= grader::UPGRADE_MIN_PCT {
+                                format!("Equipped · {}%", hit.score_pct)
+                            } else {
+                                format!("Close match · {}%", hit.score_pct)
+                            }
+                        })
+                } else {
+                    None
+                };
+                step.auto_ticked = reason.is_some();
+                step.auto_tick_reason = reason;
             }
         }
-        step.auto_ticked = step
-            .passive_id
-            .as_deref()
-            .is_some_and(|passive| allocated.contains(passive));
     }
 }

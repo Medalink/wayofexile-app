@@ -2495,6 +2495,407 @@ ${set3Mods}
       await noBanner("gear-pob-tree-weapon-sets");
       noProblems("gear-pob-tree-weapon-sets");
     });
+
+    await check("app: Gear snapshot auto-ticks matching skill, item, and passive steps and persists manual untick", async () => {
+      const prevSnap = await app.evaluate(`window.__TAURI__.core.invoke("app_state")`);
+      const prevBuildId = prevSnap.progress?.selectedBuildId ?? null;
+      const prevManualLevel = prevSnap.progress?.manualLevelOverride ?? null;
+      const charKey = prevSnap.activeCharacter ?? "_default";
+
+      const buildXml = `<?xml version="1.0" encoding="UTF-8"?>
+<PathOfBuilding2>
+  <Build level="72" className="Witch" ascendClassName="Stormweaver"/>
+  <Tree activeSpec="1">
+    <Spec title="Default" nodes="25482"/>
+  </Tree>
+  <Skills activeSkillSet="1">
+    <SkillSet id="1">
+      <Skill enabled="true">
+        <Gem gemId="Metadata/Items/Gems/SkillGemIceNova" nameSpec="Ice Nova" level="16" quality="0" enabled="true"/>
+        <Gem gemId="Metadata/Items/Gems/SupportGemChanceToFreeze" nameSpec="Chance to Freeze" level="16" quality="0" enabled="true"/>
+      </Skill>
+      <Skill enabled="true">
+        <Gem gemId="Metadata/Items/Gems/SkillGemSpark" nameSpec="Spark" level="16" quality="0" enabled="true"/>
+        <Gem gemId="Metadata/Items/Gems/SupportGemPrimalArmament" nameSpec="Elemental Armament I" level="16" quality="0" enabled="true"/>
+        <Gem gemId="Metadata/Items/Gems/SupportGemArcaneSurge" nameSpec="Arcane Surge" level="16" quality="0" enabled="true"/>
+      </Skill>
+      <Skill enabled="true">
+        <Gem gemId="Metadata/Items/Gem/SkillGemFireball" nameSpec="Fireball" level="16" quality="0" enabled="true"/>
+        <Gem gemId="Metadata/Items/Gems/SupportGemBrutality" nameSpec="Brutality I" level="16" quality="0" enabled="true"/>
+        <Gem gemId="Metadata/Items/Gems/SupportGemChanceToFreeze" nameSpec="Chance to Freeze" level="16" quality="0" enabled="true"/>
+      </Skill>
+    </SkillSet>
+  </Skills>
+  <Items activeItemSet="1">
+    <Item id="1">
+Rarity: RARE
+Target Sceptre
+Rattling Sceptre
+LevelReq: 10
+Implicits: 0
++25 to maximum Mana
+16% increased Spell Damage
+    </Item>
+    <Item id="2">
+Rarity: UNIQUE
+Demo Unique Blade
+Shortsword
+LevelReq: 10
+Implicits: 0
++20 to Strength
+    </Item>
+    <Item id="3">
+Rarity: RARE
+Target Chest
+Rusted Cuirass
+LevelReq: 10
+Implicits: 0
++40 to maximum Life
++20% to Fire Resistance
+    </Item>
+    <Item id="4">
+Rarity: RARE
+Target Set Three
+Rattling Sceptre
+LevelReq: 10
+Implicits: 0
++40 to maximum Life
++18% to Fire Resistance
+    </Item>
+    <Item id="5">
+Rarity: RARE
+Target Ring One
+Iron Ring
+LevelReq: 10
+Implicits: 0
++20 to maximum Life
++15% to Fire Resistance
+    </Item>
+    <Item id="6">
+Rarity: RARE
+Target Ring Two
+Ruby Ring
+LevelReq: 10
+Implicits: 0
++20 to maximum Life
++15% to Fire Resistance
+    </Item>
+    <ItemSet id="1">
+      <Slot name="Weapon 1" itemId="1"/>
+      <Slot name="Weapon 2" itemId="2"/>
+      <Slot name="Body Armour" itemId="3"/>
+      <Slot name="Weapon 1 Set 3" itemId="4"/>
+      <Slot name="Ring 1" itemId="5"/>
+      <Slot name="Ring 2" itemId="6"/>
+    </ItemSet>
+  </Items>
+</PathOfBuilding2>`;
+
+      const makeGearXml = (weapon2Block) => `<?xml version="1.0" encoding="UTF-8"?>
+<PathOfBuilding2>
+  <Build level="72" className="Witch" ascendClassName="Stormweaver"/>
+  <Tree activeSpec="1">
+    <Spec title="Default" nodes="25482"/>
+  </Tree>
+  <Skills activeSkillSet="1">
+    <SkillSet id="1">
+      <Skill enabled="true">
+        <Gem gemId="Metadata/Items/Gems/SkillGemIceNova" nameSpec="Ice Nova" level="16" quality="0" enabled="true"/>
+        <Gem gemId="Metadata/Items/Gems/SupportGemChanceToFreeze" nameSpec="Chance to Freeze" level="16" quality="0" enabled="true"/>
+      </Skill>
+      <Skill enabled="true">
+        <Gem gemId="Metadata/Items/Gems/SkillGemSpark" nameSpec="Spark" level="16" quality="0" enabled="true"/>
+        <Gem gemId="Metadata/Items/Gems/SupportGemPrimalArmamentTwo" nameSpec="Elemental Armament II" level="16" quality="0" enabled="true"/>
+      </Skill>
+      <Skill enabled="true">
+        <Gem gemId="Metadata/Items/Gem/SkillGemFireball" nameSpec="Fireball" level="16" quality="0" enabled="true"/>
+        <Gem gemId="Metadata/Items/Gems/SupportGemArcaneSurge" nameSpec="Arcane Surge" level="16" quality="0" enabled="true"/>
+      </Skill>
+    </SkillSet>
+  </Skills>
+  <Items activeItemSet="1">
+    <Item id="1">
+Rarity: RARE
+Equipped Sceptre
+Rattling Sceptre
+Item Level: 70
+Implicits: 0
++25 to maximum Mana
+16% increased Spell Damage
+    </Item>
+    ${weapon2Block}
+    <Item id="3">
+Rarity: RARE
+Equipped Chest
+Rusted Cuirass
+Item Level: 70
+Implicits: 0
++40 to maximum Life
++15% to Cold Resistance
+    </Item>
+    <Item id="4">
+Rarity: RARE
+Equipped Set Three
+Rattling Sceptre
+Item Level: 70
+Implicits: 0
++99 to Armour
++30% to Chaos Resistance
+    </Item>
+    <Item id="5">
+Rarity: RARE
+Equipped Ring One
+Iron Ring
+Item Level: 70
+Implicits: 0
++20 to maximum Life
++15% to Fire Resistance
+    </Item>
+    <ItemSet id="1">
+      <Slot name="Weapon 1" itemId="1"/>
+      <Slot name="Weapon 2" itemId="2"/>
+      <Slot name="Body Armour" itemId="3"/>
+      <Slot name="Weapon 1 Set 3" itemId="4"/>
+      <Slot name="Ring 1" itemId="5"/>
+    </ItemSet>
+  </Items>
+</PathOfBuilding2>`;
+
+      const rareWeapon2 = `<Item id="2">
+Rarity: RARE
+Non Unique Blade
+Shortsword
+Item Level: 70
+Implicits: 0
++20 to Strength
+    </Item>`;
+      const uniqueWeapon2 = `<Item id="2">
+Rarity: UNIQUE
+Demo Unique Blade
+Shortsword
+Item Level: 70
+Implicits: 0
++20 to Strength
+    </Item>`;
+
+      await app.evaluate(`window.__TAURI__.core.invoke("set_manual_level", { level: 72 })`);
+      const imported = await app.evaluate(`window.__TAURI__.core.invoke("import_build", { source: ${js(buildXml)}, name: "Demo AutoTick Build" })`);
+      const buildAId = imported.build.id;
+      await view("journey");
+      await app.until(`${text("#jx-donow-n")} === "10" && ${count("#jx-donow .jx-mini")} === 10`, "AutoTick build starts with 10 due steps in Do now", 8000);
+
+      const byTitle = (snap, title) => (snap.activeBuild?.steps ?? []).find((step) => step.title === title);
+      const snap0 = await app.evaluate(`window.__TAURI__.core.invoke("app_state")`);
+      const preSpark = byTitle(snap0, "Spark");
+      await app.evaluate(`window.__TAURI__.core.invoke("tick_step", { stepId: ${js(preSpark.id)}, on: true })`);
+      await app.evaluate(`window.__TAURI__.core.invoke("tick_step", { stepId: ${js(preSpark.id)}, on: false })`);
+      const snapPre = await app.evaluate(`window.__TAURI__.core.invoke("app_state")`);
+      expectEqual("Pre-gear tick/untick leaves untickedSteps clean for Spark", Boolean(snapPre.progress?.untickedSteps?.[charKey]?.[buildAId]?.includes(preSpark.id)), false);
+
+      await app.evaluate(`window.__TAURI__.core.invoke("link_poeninja_character", { url: ${js(makeGearXml(rareWeapon2))} })`);
+      await app.until(`${text("#jx-donow-n")} === "4" && ${count("#jx-donow .jx-mini")} === 4`, "PoB2 gear snapshot drops Do now from 10 to 4 (Fireball, Demo Unique Blade, Set 3, Ring2)", 8000);
+
+      const snap1 = await app.evaluate(`window.__TAURI__.core.invoke("app_state")`);
+      const iceNova = byTitle(snap1, "Ice Nova");
+      const spark = byTitle(snap1, "Spark");
+      const fireball = byTitle(snap1, "Fireball");
+      const weapon1 = snap1.activeBuild?.steps?.find((step) => step.label === "Weapon1");
+      const chest = snap1.activeBuild?.steps?.find((step) => step.label === "BodyArmour");
+      const set3 = snap1.activeBuild?.steps?.find((step) => step.label === "Weapon1Set3");
+      const ring1 = snap1.activeBuild?.steps?.find((step) => step.label === "Ring1");
+      const ring2 = snap1.activeBuild?.steps?.find((step) => step.label === "Ring2");
+      const namedUnique = byTitle(snap1, "Demo Unique Blade");
+      const beef = byTitle(snap1, "Beef");
+
+      expectEqual("Ice Nova auto-ticked Equipped", [iceNova?.autoTicked, iceNova?.autoTickReason], [true, "Equipped"]);
+      expectEqual("Spark auto-ticked tiered 1/2 supports after pre-gear tick/untick", [spark?.autoTicked, spark?.autoTickReason], [true, "Equipped · 1/2 supports"]);
+      expectEqual("Fireball 0/2 supports stays due", [fireball?.autoTicked, fireball?.autoTickReason ?? null], [false, null]);
+      expectEqual("Weapon1 100% auto-ticked Equipped · 100%", [weapon1?.autoTicked, weapon1?.autoTickReason], [true, "Equipped · 100%"]);
+      expectEqual("BodyArmour 60% auto-ticked Close match · 60%", [chest?.autoTicked, chest?.autoTickReason], [true, "Close match · 60%"]);
+      expectEqual("Weapon1Set3 20% stays due", [set3?.autoTicked, set3?.autoTickReason ?? null], [false, null]);
+      expectEqual("Ring1 100% auto-ticked Equipped · 100%", [ring1?.autoTicked, ring1?.autoTickReason], [true, "Equipped · 100%"]);
+      expectEqual("Ring2 stays due when only Ring 1 equipped", [ring2?.autoTicked, ring2?.autoTickReason ?? null], [false, null]);
+      expectEqual("Named Unique not ticked by rare weapon", [namedUnique?.autoTicked, namedUnique?.autoTickReason ?? null], [false, null]);
+      expectEqual("Passive Beef auto-ticked Allocated", [beef?.autoTicked, beef?.autoTickReason], [true, "Allocated"]);
+
+      await app.evaluate(`(() => { const btn = [...document.querySelectorAll('#jx-tape .jx-stepbtn')].find((el) => el.textContent.includes("Spark") || el.getAttribute("aria-label")?.includes("Spark")); if (!btn) return false; btn.dispatchEvent(new MouseEvent("mouseenter", { bubbles: true })); return true; })()`);
+      await app.until(`document.getElementById("jx-hovertip").hidden === false && document.getElementById("jx-hovertip").textContent.includes("Equipped · 1/2 supports")`, "Hover tooltip shows auto-tick reason for Spark", 5000);
+      await app.evaluate(`(() => { const btn = [...document.querySelectorAll('#jx-tape .jx-stepbtn')].find((el) => el.textContent.includes("Spark") || el.getAttribute("aria-label")?.includes("Spark")); btn?.dispatchEvent(new MouseEvent("mouseleave", { bubbles: true })); return true; })()`);
+
+      await shot("journey-gear-autotick");
+
+      await app.evaluate(`window.__TAURI__.core.invoke("link_poeninja_character", { url: ${js(makeGearXml(uniqueWeapon2))} })`);
+      await app.until(`${text("#jx-donow-n")} === "3" && ${count("#jx-donow .jx-mini")} === 3`, "Equipping exact Unique blade drops Do now to 3", 8000);
+      const snap2 = await app.evaluate(`window.__TAURI__.core.invoke("app_state")`);
+      const namedUniqueAfter = byTitle(snap2, "Demo Unique Blade");
+      expectEqual("Named Unique auto-ticked when exact unique equipped", [namedUniqueAfter?.autoTicked, namedUniqueAfter?.autoTickReason], [true, "Equipped"]);
+
+      await app.evaluate(`(() => { const btn = [...document.querySelectorAll('#jx-tape .jx-stepbtn')].find((el) => el.textContent.includes("Spark") || el.getAttribute("aria-label")?.includes("Spark")); if (!btn) return false; btn.click(); return true; })()`);
+      await app.until(`document.querySelector('#jx-detail [data-detail-tick]')?.textContent?.trim() === "Untick"`, "Spark detail popover opens with Untick button", 5000);
+      await app.evaluate(`document.querySelector('#jx-detail [data-detail-tick]').click()`);
+      await app.until(`${text("#jx-donow-n")} === "4" && ${count("#jx-donow .jx-mini")} === 4`, "Unticking auto-ticked Spark via detail popover returns it to Do now", 8000);
+      await app.evaluate(`document.getElementById("jx-detail")?.hidePopover?.()`);
+      const snap3 = await app.evaluate(`window.__TAURI__.core.invoke("app_state")`);
+      expectTrue("untickedSteps[charKey][buildAId] contains Spark step id", snap3.progress?.untickedSteps?.[charKey]?.[buildAId]?.includes(spark.id));
+      expectEqual("Spark autoTicked false after manual untick", [byTitle(snap3, "Spark")?.autoTicked, byTitle(snap3, "Spark")?.autoTickReason ?? null], [false, null]);
+
+      await app.evaluate(`(() => { const cb = document.querySelector('#jx-donow .jx-cb-input[aria-label="Tick Spark"]'); if (!cb) return false; cb.click(); return true; })()`);
+      await app.until(`${text("#jx-donow-n")} === "3" && ${count("#jx-donow .jx-mini")} === 3`, "Re-ticking Spark via Do now checkbox removes it from Do now", 8000);
+      const snap4 = await app.evaluate(`window.__TAURI__.core.invoke("app_state")`);
+      expectEqual("untickedSteps cleared for Spark after re-tick", Boolean(snap4.progress?.untickedSteps?.[charKey]?.[buildAId]?.includes(spark.id)), false);
+
+      await app.evaluate(`window.__TAURI__.core.invoke("tick_step", { stepId: ${js(beef.id)}, on: false })`);
+      await app.until(`${text("#jx-donow-n")} === "4" && ${count("#jx-donow .jx-mini")} === 4`, "Unticking passive Beef returns it to Do now", 8000);
+      const snapWait = await app.evaluate(`window.__TAURI__.core.invoke("clear_active_character")`);
+      expectEqual("Waiting mode does not inherit character untickedSteps", Boolean(snapWait.progress?.untickedSteps?._default?.[buildAId]?.includes(beef.id)), false);
+      if (charKey !== "_default") {
+        await app.evaluate(`window.__TAURI__.core.invoke("select_character", { name: ${js(charKey)} })`);
+      }
+      await app.evaluate(`window.__TAURI__.core.invoke("toggle_passive_node", { graphId: 25482, allocated: false })`);
+      await app.evaluate(`window.__TAURI__.core.invoke("toggle_passive_node", { graphId: 25482, allocated: true })`);
+      await app.until(`${text("#jx-donow-n")} === "3" && ${count("#jx-donow .jx-mini")} === 3`, "Toggling passive on Tree reconciles Journey untickedSteps", 8000);
+      const snapReconciled = await app.evaluate(`window.__TAURI__.core.invoke("app_state")`);
+      expectEqual("Beef untickedSteps cleared by Tree toggle", Boolean(snapReconciled.progress?.untickedSteps?.[charKey]?.[buildAId]?.includes(beef.id)), false);
+      expectEqual("Beef auto-ticked Allocated after Tree toggle", [byTitle(snapReconciled, "Beef")?.autoTicked, byTitle(snapReconciled, "Beef")?.autoTickReason], [true, "Allocated"]);
+
+      await app.evaluate(click("#tick-all"));
+      await app.until(`${text("#jx-donow-n")} === "" && ${count("#jx-donow .jx-mini")} === 0`, "Tick all clears the 3 remaining due steps", 8000);
+      const snapTickAll = await app.evaluate(`window.__TAURI__.core.invoke("app_state")`);
+      const tickedIds = snapTickAll.progress?.tickedStepIds ?? [];
+      expectTrue("Tick all ticks Fireball, Set3, Ring2", tickedIds.includes(fireball.id) && tickedIds.includes(set3.id) && tickedIds.includes(ring2.id));
+      expectEqual("Tick all does not turn Ice Nova auto-tick into manual tick", tickedIds.includes(iceNova.id), false);
+      expectEqual("Tick all does not turn Weapon1 auto-tick into manual tick", tickedIds.includes(weapon1.id), false);
+      expectEqual("Tick all does not turn BodyArmour auto-tick into manual tick", tickedIds.includes(chest.id), false);
+      expectEqual("Tick all does not turn Named Unique auto-tick into manual tick", tickedIds.includes(namedUnique.id), false);
+      expectEqual("Tick all does not turn Ring1 auto-tick into manual tick", tickedIds.includes(ring1.id), false);
+      expectEqual("Tick all does not turn Beef auto-tick into manual tick", tickedIds.includes(beef.id), false);
+
+      await view("gear");
+      await app.evaluate(click("#gr-unlink-btn"));
+      await view("journey");
+      await app.until(`${text("#jx-donow-n")} === "6" && ${count("#jx-donow .jx-mini")} === 6`, "Unlinking gear returns the 6 previously auto-ticked steps to Do now", 8000);
+
+      const plannerBuild = JSON.stringify({
+        name: "Demo Unique Class And Future Level Build",
+        skills: [
+          {
+            id: "Metadata/Items/Gems/SkillGemSpark",
+            level_interval: [85, 100],
+            support_skills: [],
+          },
+        ],
+        inventory_slots: [
+          {
+            inventory_id: "Weapon1",
+            unique_name: "Unique Sceptre",
+            level_interval: [1, 100],
+          },
+        ],
+      });
+      const makeSingleWeaponXml = (rarity, name, base) => `<?xml version="1.0" encoding="UTF-8"?>
+<PathOfBuilding2>
+  <Build level="72" className="Witch" ascendClassName="Stormweaver"/>
+  <Tree activeSpec="1"><Spec title="Default" nodes=""/></Tree>
+  <Skills activeSkillSet="1">
+    <SkillSet id="1">
+      <Skill enabled="true">
+        <Gem gemId="Metadata/Items/Gems/SkillGemSpark" nameSpec="Spark" level="16" quality="0" enabled="true"/>
+      </Skill>
+    </SkillSet>
+  </Skills>
+  <Items activeItemSet="1">
+    <Item id="1">
+Rarity: ${rarity}
+${name}
+${base}
+Item Level: 70
+Implicits: 0
++25 to maximum Mana
+    </Item>
+    <ItemSet id="1">
+      <Slot name="Weapon 1" itemId="1"/>
+    </ItemSet>
+  </Items>
+</PathOfBuilding2>`;
+
+      const plannerImported = await app.evaluate(`window.__TAURI__.core.invoke("import_build", { source: ${js(plannerBuild)}, name: "Demo Unique Class And Future Level Build" })`);
+      await app.evaluate(`window.__TAURI__.core.invoke("link_poeninja_character", { url: ${js(makeSingleWeaponXml("UNIQUE", "Demo Unique Bow", "Crude Bow"))} })`);
+      const snapBow = await app.evaluate(`window.__TAURI__.core.invoke("app_state")`);
+      expectEqual("Unique Bow does NOT satisfy generic Unique Sceptre", byTitle(snapBow, "Unique Sceptre")?.autoTicked, false);
+      expectEqual("Future Lv 85 Spark does NOT auto-tick at Lv 72", byTitle(snapBow, "Spark")?.autoTicked, false);
+
+      await app.evaluate(`window.__TAURI__.core.invoke("link_poeninja_character", { url: ${js(makeSingleWeaponXml("RARE", "Demo Rare Sceptre", "Rattling Sceptre"))} })`);
+      const snapRareSceptre = await app.evaluate(`window.__TAURI__.core.invoke("app_state")`);
+      expectEqual("Rare Sceptre does NOT satisfy generic Unique Sceptre", byTitle(snapRareSceptre, "Unique Sceptre")?.autoTicked, false);
+      expectEqual("Future Lv 85 Spark still does NOT auto-tick at Lv 72", byTitle(snapRareSceptre, "Spark")?.autoTicked, false);
+
+      await app.evaluate(`window.__TAURI__.core.invoke("link_poeninja_character", { url: ${js(makeSingleWeaponXml("UNIQUE", "Demo Unique Sceptre", "Rattling Sceptre"))} })`);
+      const snapUniqueSceptre = await app.evaluate(`window.__TAURI__.core.invoke("app_state")`);
+      expectEqual("Unique Sceptre DOES satisfy generic Unique Sceptre", [byTitle(snapUniqueSceptre, "Unique Sceptre")?.autoTicked, byTitle(snapUniqueSceptre, "Unique Sceptre")?.autoTickReason], [true, "Equipped"]);
+      expectEqual("Future Lv 85 Spark stays upcoming at Lv 72", byTitle(snapUniqueSceptre, "Spark")?.autoTicked, false);
+      await view("journey");
+      const futureSpark = byTitle(snapUniqueSceptre, "Spark");
+      expectEqual("Future Lv 85 Spark has level 85", futureSpark?.level, 85);
+      await app.until(`document.querySelector('#jx-tape .jx-step[data-step="${futureSpark.id}"]')?.getAttribute("data-state") === "next" && !${text("#jx-donow")}.includes("Spark")`, "Future Lv 85 Spark stays upcoming on the Timeline and out of Do now", 8000);
+
+      await app.evaluate(`window.__TAURI__.core.invoke("unlink_poeninja_character")`);
+      await app.evaluate(`window.__TAURI__.core.invoke("delete_imported_build", { buildId: ${js(plannerImported.build.id)} })`);
+
+      const buildBXml = `<?xml version="1.0" encoding="UTF-8"?>
+<PathOfBuilding2>
+  <Build level="72" className="Witch" ascendClassName="Stormweaver"/>
+  <Tree activeSpec="1"><Spec title="Default" nodes=""/></Tree>
+  <Skills activeSkillSet="1">
+    <SkillSet id="1">
+      <Skill enabled="true">
+        <Gem gemId="Metadata/Items/Gems/SkillGemIceNova" nameSpec="Ice Nova" level="16" quality="0" enabled="true"/>
+        <Gem gemId="Metadata/Items/Gems/SupportGemChanceToFreeze" nameSpec="Chance to Freeze" level="16" quality="0" enabled="true"/>
+      </Skill>
+    </SkillSet>
+  </Skills>
+  <Items activeItemSet="1"><ItemSet id="1"/></Items>
+</PathOfBuilding2>`;
+      const buildBImported = await app.evaluate(`window.__TAURI__.core.invoke("import_build", { source: ${js(buildBXml)}, name: "Demo AutoTick Build B" })`);
+      const buildBId = buildBImported.build.id;
+
+      await app.evaluate(`window.__TAURI__.core.invoke("clear_active_character")`);
+      await app.evaluate(`window.__TAURI__.core.invoke("set_manual_level", { level: 72 })`);
+      await app.evaluate(`window.__TAURI__.core.invoke("select_build", { buildId: ${js(buildAId)} })`);
+      await app.evaluate(`window.__TAURI__.core.invoke("link_poeninja_character", { url: ${js(makeGearXml(rareWeapon2))} })`);
+      const snapWaitA = await app.evaluate(`window.__TAURI__.core.invoke("app_state")`);
+      const waitASkill0 = snapWaitA.activeBuild?.steps?.find((step) => step.id === "skill-0");
+      expectEqual("Waiting mode Build A starts active with null character", snapWaitA.activeCharacter, null);
+      expectEqual("Waiting mode Build A skill-0 auto-ticked before untick", [waitASkill0?.autoTicked, waitASkill0?.autoTickReason], [true, "Equipped"]);
+
+      await app.evaluate(`window.__TAURI__.core.invoke("tick_step", { stepId: "skill-0", on: false })`);
+      const snapWaitAUnticked = await app.evaluate(`window.__TAURI__.core.invoke("app_state")`);
+      expectTrue("untickedSteps._default[buildAId] contains skill-0", snapWaitAUnticked.progress?.untickedSteps?._default?.[buildAId]?.includes("skill-0"));
+      expectEqual("Waiting mode Build A skill-0 suppressed after untick", snapWaitAUnticked.activeBuild?.steps?.find((step) => step.id === "skill-0")?.autoTicked, false);
+
+      await app.evaluate(`window.__TAURI__.core.invoke("select_character", { name: "DemoRoundTripChar" })`);
+      await app.evaluate(`window.__TAURI__.core.invoke("select_build", { buildId: ${js(buildBId)} })`);
+      const snapWaitB = await app.evaluate(`window.__TAURI__.core.invoke("clear_active_character")`);
+      expectEqual("Returning to waiting mode keeps Build B selected", snapWaitB.progress?.selectedBuildId, buildBId);
+      expectTrue("Build A _default untick persists across character switch", snapWaitB.progress?.untickedSteps?._default?.[buildAId]?.includes("skill-0"));
+      const waitBSkill0 = snapWaitB.activeBuild?.steps?.find((step) => step.id === "skill-0");
+      expectEqual("Waiting mode Build B skill-0 stays auto-ticked despite Build A _default untick", [waitBSkill0?.autoTicked, waitBSkill0?.autoTickReason], [true, "Equipped"]);
+
+      await app.evaluate(`window.__TAURI__.core.invoke("unlink_poeninja_character")`);
+      const snapAfterDeleteA = await app.evaluate(`window.__TAURI__.core.invoke("delete_imported_build", { buildId: ${js(buildAId)} })`);
+      expectEqual("Deleting Build A cleans up untickedSteps._default[buildAId]", snapAfterDeleteA.progress?.untickedSteps?._default?.[buildAId] ?? null, null);
+      expectEqual("Empty _default entry pruned after deleting Build A", snapAfterDeleteA.progress?.untickedSteps?._default ?? null, null);
+      await app.evaluate(`window.__TAURI__.core.invoke("delete_imported_build", { buildId: ${js(buildBId)} })`);
+      await app.evaluate(`window.__TAURI__.core.invoke("remove_character", { name: "DemoRoundTripChar" })`);
+      if (charKey !== "_default") {
+        await app.evaluate(`window.__TAURI__.core.invoke("select_character", { name: ${js(charKey)} })`);
+      }
+      if (prevBuildId) {
+        await app.evaluate(`window.__TAURI__.core.invoke("select_build", { buildId: ${js(prevBuildId)} })`);
+      }
+      await app.evaluate(`window.__TAURI__.core.invoke("set_manual_level", { level: ${js(prevManualLevel)} })`);
+      await noBanner("gear-autotick");
+      noProblems("gear-autotick");
+    });
   }
 }
 

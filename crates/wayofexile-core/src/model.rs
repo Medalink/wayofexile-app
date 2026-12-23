@@ -540,6 +540,8 @@ pub struct BuildStep {
     pub passive_id: Option<String>,
     pub passive_graph_id: Option<u32>,
     pub auto_ticked: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_tick_reason: Option<String>,
     #[serde(default)]
     pub replaces: Option<ReplacedStep>,
 }
@@ -751,6 +753,8 @@ pub struct ProgressState {
     pub characters: BTreeMap<String, CharacterProfile>,
     pub hidden_characters: std::collections::BTreeSet<String>,
     pub ticked_step_ids: Vec<String>,
+    #[serde(default)]
+    pub unticked_steps: BTreeMap<String, BTreeMap<String, Vec<String>>>,
     pub claimed_bonuses: BTreeMap<String, BTreeMap<String, bool>>,
     pub atlas_counts: BTreeMap<String, u32>,
     pub manual_level_override: Option<u8>,

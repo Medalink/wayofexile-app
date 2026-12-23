@@ -1,10 +1,12 @@
+use crate::game_data::GameData;
 use crate::model::{
-    ActiveBuild, BuildFormat, BuildStep, ItemGrade, ItemRarity, ItemVerdict, ModMatch, StepKind,
+    ActiveBuild, BuildFormat, BuildStep, ItemGrade, ItemRarity, ItemVerdict, LinkedGearItem,
+    ModMatch, StepKind,
 };
 
 const SECTION_SEPARATOR: &str = "--------";
 const BASE_WEIGHT: f64 = 0.5;
-const UPGRADE_MIN_PCT: u8 = 75;
+pub(crate) const UPGRADE_MIN_PCT: u8 = 75;
 const SIDEGRADE_MIN_PCT: u8 = 50;
 const KEEP_MIN_PCT: u8 = 25;
 const SKIPPED_PREFIXES: [&str; 8] = [
@@ -366,6 +368,53 @@ fn equipped_slot_targets(equipped_slot: &str, format: BuildFormat) -> &'static [
     }
 }
 
+fn item_step_slot_targets(equipped_slot: &str, format: BuildFormat) -> &'static [&'static str] {
+    let weapon_targets = equipped_slot_targets(equipped_slot, format);
+    if !weapon_targets.is_empty() {
+        return weapon_targets;
+    }
+    match equipped_slot {
+        "Ring 1" => &["ring1", "ring"],
+        "Ring 2" => &["ring2", "ring"],
+        "Ring 3" => &["ring3", "ring"],
+        "Flask 1" => &["flask1", "flask"],
+        "Flask 2" => &["flask2", "flask"],
+        "Charm 1" => &["charm1", "charm"],
+        "Charm 2" => &["charm2", "charm"],
+        "Charm 3" => &["charm3", "charm"],
+        "Charm 4" => &["charm4", "charm"],
+        "Charm 5" => &["charm5", "charm"],
+        "Charm 6" => &["charm6", "charm"],
+        _ => &[],
+    }
+}
+
+fn unique_class_matches(wanted_class: &str, actual_item_class: &str) -> bool {
+    let wanted = normalize_label(wanted_class);
+    let actual = normalize_label(actual_item_class);
+    if wanted.is_empty() || actual.is_empty() {
+        return false;
+    }
+    if wanted == actual || format!("{wanted}s") == actual || format!("{actual}s") == wanted {
+        return true;
+    }
+    match wanted.as_str() {
+        "focus" | "foci" => matches!(actual.as_str(), "focus" | "foci"),
+        "staff" | "staves" => matches!(actual.as_str(), "staff" | "staves"),
+        "quarterstaff" | "quarterstaves" => {
+            matches!(actual.as_str(), "quarterstaff" | "quarterstaves")
+        }
+        "warstaff" | "warstaves" => matches!(actual.as_str(), "warstaff" | "warstaves"),
+        "shield" | "shields" => {
+            actual.ends_with("shields") || matches!(actual.as_str(), "bucklers" | "targes")
+        }
+        "flask" | "flasks" => {
+            matches!(actual.as_str(), "lifeflasks" | "manaflasks" | "flasks")
+        }
+        _ => false,
+    }
+}
+
 fn finish_grade(item: &ParsedItem, best: Option<(&BuildStep, StepScore)>) -> ItemGrade {
     let (slot, percent, matched_mods) = match best {
         Some((step, score)) => (step.label.clone(), score.percent, score.matches),
@@ -427,6 +476,125 @@ pub fn grade(item: &ParsedItem, build: Option<&ActiveBuild>) -> ItemGrade {
         item,
         build.and_then(|active| best_class_match(item, active)),
     )
+}
+
+pub fn slot_fallback_item_class(slot: &str) -> &'static str {
+    let lower = normalize_label(slot);
+    if lower.starts_with("bodyarmour") {
+        "Body Armours"
+    } else if lower.starts_with("helm") {
+        "Helmets"
+    } else if lower.starts_with("glove") {
+        "Gloves"
+    } else if lower.starts_with("boot") {
+        "Boots"
+    } else if lower.starts_with("belt") {
+        "Belts"
+    } else if lower.starts_with("amulet") {
+        "Amulets"
+    } else if lower.starts_with("ring") {
+        "Rings"
+    } else if lower.starts_with("flask") {
+        "Flasks"
+    } else if lower.starts_with("charm") {
+        "Charms"
+    } else {
+        ""
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ItemStepMatch {
+    pub score_pct: u8,
+    pub exact_unique: bool,
+}
+
+fn parsed_from_linked(item: &LinkedGearItem, item_class: &str) -> ParsedItem {
+    ParsedItem {
+        item_class: item_class.to_owned(),
+        rarity: item.rarity,
+        name: item.name.clone(),
+        base: item.base.clone(),
+        item_level: item.item_level,
+        mods: item.mods.clone(),
+    }
+}
+
+pub fn item_step_match(
+    game: &GameData,
+    step: &BuildStep,
+    format: BuildFormat,
+    equipped_items: &[LinkedGearItem],
+) -> Option<ItemStepMatch> {
+    if step.kind != StepKind::Item {
+        return None;
+    }
+    let step_label = normalize_label(&step.label);
+    let is_unique_step = step.sub.eq_ignore_ascii_case("Unique");
+    let mut best: Option<ItemStepMatch> = None;
+
+    for item in equipped_items {
+        let item_class = if !item.item_class.is_empty() {
+            item.item_class.as_str()
+        } else {
+            game.base_items
+                .get(&item.base)
+                .map(|entry| entry.item_class.as_str())
+                .unwrap_or_else(|| slot_fallback_item_class(&item.slot))
+        };
+        let targets = item_step_slot_targets(&item.slot, format);
+        if !targets.is_empty() {
+            if !targets.contains(&step_label.as_str()) {
+                continue;
+            }
+        } else {
+            let prefixes = slot_prefixes(item_class);
+            if prefixes.is_empty() || !step_fits_slot(step, prefixes) {
+                continue;
+            }
+        }
+
+        let candidate = if is_unique_step {
+            if item.rarity != ItemRarity::Unique {
+                continue;
+            }
+            if let Some(wanted_class) = step.title.strip_prefix("Unique ") {
+                if unique_class_matches(wanted_class, item_class) {
+                    ItemStepMatch {
+                        score_pct: 100,
+                        exact_unique: true,
+                    }
+                } else {
+                    continue;
+                }
+            } else if item.name.eq_ignore_ascii_case(&step.title) {
+                ItemStepMatch {
+                    score_pct: 100,
+                    exact_unique: true,
+                }
+            } else {
+                continue;
+            }
+        } else {
+            let score = score_step(&parsed_from_linked(item, item_class), step);
+            if score.percent >= SIDEGRADE_MIN_PCT {
+                ItemStepMatch {
+                    score_pct: score.percent,
+                    exact_unique: false,
+                }
+            } else {
+                continue;
+            }
+        };
+
+        if best.is_none_or(|prev| {
+            (candidate.exact_unique, candidate.score_pct) > (prev.exact_unique, prev.score_pct)
+        }) {
+            best = Some(candidate);
+        }
+    }
+
+    best
 }
 
 pub fn grade_text(raw: &str, build: Option<&ActiveBuild>) -> Option<ItemGrade> {
