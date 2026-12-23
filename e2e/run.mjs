@@ -744,6 +744,112 @@ async function cliScenarioLane(ctx) {
     expectEqual("whois-jump advances epoch so level 82/83 have 0 deaths", jumpSnap.run.levelTimes.filter((e) => e.level >= 82).every((e) => e.deaths === 0 && e.xpLost === 0), true);
   });
 
+  await check("cli: waiting mode hides PoB2 bonuses, unconfirmed/foreign Atlas points do not pollute pinned counts, and cached friend unique artKey normalizes", async () => {
+    const base = Date.now() - 10 * MINUTE;
+    const waitFx = writeFixture(path.join(ctx.root, "cli-waiting-bonuses-friend-art"), () => {
+      const log = logWriter();
+      log.raw(base, "***** LOG FILE OPENING *****");
+      areaLines(log, base + 1000, "G1_town", 2);
+      log.at(base + 2000, ": BonusExile (Ranger) is now level 3");
+      areaLines(log, base + 4000, "CharacterSelect", 1);
+      return log.text();
+    });
+    expectEqual("waiting-mode scan exit code", (await runCli(cli, ["scan", "--game", waitFx.game, "--docs", waitFx.docs, "--pob", waitFx.pob, "--out", waitFx.out])).code, 0);
+    const waitProg = readJson(path.join(waitFx.out, "progress.json"));
+    waitProg.linkedCharacters = {
+      BonusExile: {
+        url: "https://example.invalid/pob/bonus",
+        league: "Standard",
+        account: "acct",
+        characterName: "BonusExile",
+        className: "Ranger",
+        ascendancy: "",
+        level: 3,
+        fetchedTsMs: base + 3000,
+        passiveGraphIds: [34570],
+        equippedItems: [],
+        equippedSkills: [],
+      },
+    };
+    waitProg.friends = [
+      {
+        id: "friend-unique-legacy",
+        name: "LegacyFriend",
+        aliases: [],
+        note: null,
+        guildTag: null,
+        webSlug: null,
+        sourceUrl: null,
+        webStats: null,
+        linkedCharacter: {
+          url: "https://example.invalid/pob/friend",
+          league: "Standard",
+          account: "friend-acct",
+          characterName: "LegacyFriend",
+          className: "Witch",
+          ascendancy: "",
+          level: 50,
+          fetchedTsMs: base + 3000,
+          passiveGraphIds: [],
+          equippedItems: [
+            {
+              slot: "Boots",
+              name: "Duskblight",
+              base: "Rawhide Boots",
+              itemClass: "Boots",
+              rarity: "Unique",
+              itemLevel: 50,
+              mods: [],
+              gradePct: null,
+              verdict: null,
+              artKey: "item-rawhide-boots.png",
+            },
+          ],
+          equippedSkills: [],
+        },
+        pobSummary: null,
+        gearFromWeb: false,
+        addedTsMs: base + 1000,
+        lastSyncedMs: base + 3000,
+      },
+    ];
+    fs.writeFileSync(path.join(waitFx.out, "progress.json"), JSON.stringify(waitProg, null, 2));
+    const waitSnap = JSON.parse((await runCli(cli, ["status", "--out", waitFx.out])).out);
+    expectEqual("CharacterSelect reports characterLoaded false", waitSnap.characterLoaded, false);
+    const waitG12 = (waitSnap.run?.campaignBonuses ?? []).find((b) => b.stopId === "G1_2");
+    expectTrue("waiting mode does not inherit BonusExile PoB2 G1_2 bonus", waitG12?.status !== "earned" && waitG12?.autoDetected !== true);
+    const friendBoots = waitSnap.progress?.friends?.[0]?.linkedCharacter?.equippedItems?.[0];
+    expectEqual("cached friend legacy unique normalizes artKey with baseArtKey fallback", [friendBoots?.artKey, friendBoots?.baseArtKey], ["item-duskblight.png", "item-rawhide-boots.png"]);
+
+    const atlasGuardFx = writeFixture(path.join(ctx.root, "cli-atlas-foreign-guard"), () => {
+      const log = logWriter();
+      log.raw(base, "***** LOG FILE OPENING *****");
+      areaLines(log, base + 1000, "MapRustbowl", 75);
+      log.at(base + 2000, ": OwnAtlas (Ranger) is now level 80");
+      log.at(base + 2300, ": LookupOffline is a level 90 Witch in the Standard league who is not currently online.");
+      log.at(base + 2600, ": PartyAtlas is a level 82 Monk in the Standard league and is currently playing in Rustbowl.");
+      log.at(base + 3000, ": You have received 2 Breach Atlas Skill Points.");
+      log.raw(base + 10_000, "***** LOG FILE OPENING *****");
+      areaLines(log, base + 11_000, "MapRustbowl", 75);
+      log.at(base + 12_000, ": You have received 2 Atlas Skill Points.");
+      log.raw(base + 20_000, "***** LOG FILE OPENING *****");
+      areaLines(log, base + 21_000, "MapBackwash", 75);
+      log.at(base + 22_000, ": You have received 3 Boss Atlas Skill Points.");
+      log.at(base + 23_000, ": OtherAtlas is a level 85 Monk in the Standard league and is currently playing in Backwash.");
+      log.raw(base + 30_000, "***** LOG FILE OPENING *****");
+      areaLines(log, base + 31_000, "MapRustbowl", 75);
+      log.at(base + 32_000, ": OwnAtlas (Ranger) is now level 81");
+      return log.text();
+    });
+    expectEqual("atlas-guard scan exit code", (await runCli(cli, ["scan", "--game", atlasGuardFx.game, "--docs", atlasGuardFx.docs, "--pob", atlasGuardFx.pob, "--out", atlasGuardFx.out])).code, 0);
+    const atlasGuardProg = readJson(path.join(atlasGuardFx.out, "progress.json"));
+    atlasGuardProg.pinnedCharacter = "OwnAtlas";
+    fs.writeFileSync(path.join(atlasGuardFx.out, "progress.json"), JSON.stringify(atlasGuardProg, null, 2));
+    const atlasGuardSnap = JSON.parse((await runCli(cli, ["status", "--out", atlasGuardFx.out])).out);
+    expectEqual("confirmed /whois of another player preserves Atlas points while unconfirmed and matching-area foreign /whois drop them", atlasGuardSnap.run?.autoAtlasCounts, { Breach: 2 });
+    expectEqual("matching-area foreign /whois clears unconfirmed session visits", atlasGuardSnap.run?.visitedAreas.includes("MapBackwash"), false);
+  });
+
   await check("cli: a base-class character who moved past the Trial of the Sekhemas is reminded until a trial or an ascended class line", async () => {
     const trialFx = writeFixture(path.join(ctx.root, "cli-trial"), (now) => {
       const log = logWriter();
@@ -1782,9 +1888,33 @@ async function appLane(ctx, lane) {
       const venom = gameData.stops.find((stop) => stop.id === "G3_4");
       expectEqual("the Venom Draught bonus lists its 1.0 options one per line", await app.evaluate(`[...document.querySelectorAll('#jx-bonuses-list li[data-stop-id="G3_4"] .jx-bonus-choices > span')].map((line) => line.textContent)`), venom.choices);
       expectTrue("each Venom Draught option line has its own row", await app.evaluate(`(() => { const lines = [...document.querySelectorAll('#jx-bonuses-list li[data-stop-id="G3_4"] .jx-bonus-choices > span')].map((line) => Math.round(line.getBoundingClientRect().top)); return lines.length === 3 && new Set(lines).size === 3; })()`));
+      const bonusOverlap = await app.evaluate(`(() => {
+        const items = [...document.querySelectorAll("#jx-bonuses-list > li")].filter((el) => el.getBoundingClientRect().height > 0);
+        const bad = [];
+        for (let i = 0; i < items.length; i += 1) {
+          const li = items[i];
+          const lr = li.getBoundingClientRect();
+          const hit = li.querySelector(".jx-hit");
+          if (hit) {
+            const hr = hit.getBoundingClientRect();
+            if (hr.top < lr.top - 1 || hr.bottom > lr.bottom + 1) {
+              bad.push({ id: li.dataset.stopId, kind: "hit-overflow", lr: [Math.round(lr.top), Math.round(lr.bottom)], hr: [Math.round(hr.top), Math.round(hr.bottom)] });
+            }
+          }
+          if (i + 1 < items.length) {
+            const nr = items[i + 1].getBoundingClientRect();
+            if (lr.bottom > nr.top + 1) {
+              bad.push({ id: li.dataset.stopId, next: items[i + 1].dataset.stopId, kind: "row-overlap", bottom: Math.round(lr.bottom), nextTop: Math.round(nr.top) });
+            }
+          }
+        }
+        return bad;
+      })()`);
+      expectEqual("campaign bonus rows do not overflow or overlap adjacent rows", bonusOverlap, []);
       if (ctx.shots) {
         await app.evaluate(`document.querySelector('#jx-bonuses-list li[data-stop-id="G3_4"]').scrollIntoView({ block: "center" })`);
         await app.screenshot(path.join(ctx.shots, "journey-bonus-choices.png"));
+        await app.screenshot(path.join(ctx.shots, "journey-bonuses-fixed.png"));
       }
       expectEqual("Clearfell Cold Resistance auto-detected with Auto badge and overrideable checkbox", await app.evaluate(`(() => { const li = document.querySelector('#jx-bonuses-list li[data-stop-id="G1_2"]'); return Boolean(li && li.querySelector("input").checked && !li.querySelector("input").disabled && li.textContent.includes("Auto")); })()`), true);
       await app.evaluate(click('#jx-bonuses-list li[data-stop-id="G1_11"] input'));
@@ -2464,6 +2594,26 @@ async function appLane(ctx, lane) {
         mapOverlay.detach();
       }
       await setOverlayVisible(false);
+      await view("journey");
+      await app.evaluate(`(() => { const btn = document.getElementById("jx-timeline-btn"); if (btn && btn.getAttribute("aria-pressed") !== "true") btn.click(); return true; })()`);
+      await app.until(`!document.getElementById("jx-atlas").hidden`, "Journey Timeline shows Atlas panel for auto-tracking check", 8000);
+      const atlasLog = logWriter();
+      atlasLog.at(baseMs + 115_000, `: You have received 2 Atlas Skill Points.`);
+      atlasLog.at(baseMs + 116_000, `: You have received 2 Breach Atlas Skill Points.`);
+      atlasLog.at(baseMs + 117_000, `: You have received 1 Boss Atlas Skill Point.`);
+      fs.appendFileSync(fx.clientTxt, atlasLog.text());
+      const atlasGame = await app.evaluate(`window.__TAURI__.core.invoke("get_game_data")`);
+      const atlasCap = atlasGame.atlas.reduce((sum, tree) => sum + (tree.notables ?? 0), 0);
+      await app.until(`${text("#jx-atlas-badge")} === "5/${atlasCap}"`, "Atlas badge auto-tracks Client.txt Atlas Skill Point books", 8000);
+      expectTrue("Atlas badge has explanatory tooltip", (await app.evaluate(`document.getElementById("jx-atlas-badge").title`)).includes("Client.txt") && (await app.evaluate(`document.getElementById("jx-atlas-badge").title`)).includes("PoB2"));
+      const atlasSnap = await app.evaluate(`window.__TAURI__.core.invoke("app_state")`);
+      expectEqual("autoAtlasCounts tracks Generic, Breach, and Boss", atlasSnap.run?.autoAtlasCounts, { Boss: 1, Breach: 2, Generic: 2 });
+      await app.evaluate(`document.getElementById("jx-atlas").open = true`);
+      await app.evaluate(click('#jx-atlas-rows .jx-atlas-row:first-child button[aria-label^="Add point to"]'));
+      await app.until(`${text("#jx-atlas-badge")} === "6/${atlasCap}"`, "Atlas manual + starts from auto-tracked count", 5000);
+      await waitFile(() => progress().atlasOverrides?.Generic === 3 && progress().atlasCounts?.Generic === 3, "progress.json saves atlasOverrides and atlasCounts");
+      await app.evaluate(`document.getElementById("jx-atlas").scrollIntoView({ block: "center" })`);
+      await shot("journey-atlas-auto");
       await view("settings");
       await app.evaluate(click('[data-subnav="settings"] [data-sub="sync"]'));
       await app.until(`document.getElementById("settings").dataset.sub === "sync"`, "Wayofexile.com sync tab opens for mapRuns privacy check");
@@ -2755,10 +2905,10 @@ ${set3Mods}
       await view("gear");
       await app.until(`document.querySelectorAll("#gr-items .gr-card").length === 3`, "Gear shows 3 weapon set items for set-specific grading", 8000);
       const grades = await app.evaluate(`[...document.querySelectorAll("#gr-items .gr-card")].map((card) => ({ slot: card.querySelector(".gr-slot").textContent.trim(), badge: card.querySelector(".sd-badge").textContent.trim() }))`);
-      expectEqual("Set 1 and Set 2 grade Upgrade 100% while Set 3 grades against its own target (Low match 20%)", grades, [
-        { slot: "Weapon 1", badge: "Upgrade 100%" },
-        { slot: "Weapon 1 (Set 2)", badge: "Upgrade 100%" },
-        { slot: "Weapon 1 (Set 3)", badge: "Low match 20%" },
+      expectEqual("Set 1 and Set 2 grade Matched 100% while Set 3 grades against its own target (Replace 20%)", grades, [
+        { slot: "Weapon 1", badge: "Matched 100%" },
+        { slot: "Weapon 1 (Set 2)", badge: "Matched 100%" },
+        { slot: "Weapon 1 (Set 3)", badge: "Replace 20%" },
       ]);
 
       const wsBuildRes = await app.evaluate(`window.__TAURI__.core.invoke("import_build", { source: ${js(wsBuildJson)}, name: "Demo Duelist Sets" })`);
@@ -3840,6 +3990,10 @@ async function pobAppLane(ctx) {
             inventory_id: "Ring2",
             additional_text: "Topaz Ring\n+60 to maximum Life\n+30% to Lightning Resistance\n+20% to Fire Resistance",
           },
+          {
+            inventory_id: "Boots",
+            additional_text: "Rawhide Boots",
+          },
         ],
         passives: [],
       });
@@ -3880,6 +4034,20 @@ async function pobAppLane(ctx) {
       expectEqual("Belt enchantMods contains enchant line", beltItem.enchantMods, ["+15 to maximum Mana"]);
       expectEqual("Belt implicitMods contains only implicit line", beltItem.implicitMods, ["+25 to maximum Life"]);
       expectEqual("Belt explicitMods keeps explicit mods unshifted", beltItem.explicitMods, ["+48 to maximum Life", "+26% to Fire Resistance"]);
+      const bootsItem = (linkedState.linkedCharacter?.equippedItems ?? []).find((it) => it.slot === "Boots");
+      expectTrue("Boots item exists", Boolean(bootsItem));
+      expectEqual("modless non-unique Boots guide step produces no gradePct", bootsItem.gradePct ?? null, null);
+      expectEqual("modless non-unique Boots guide step produces no verdict", bootsItem.verdict ?? null, null);
+      const bootsBadge = await app.evaluate(text('#gr-items .eq-doll .eq-slot[data-slot="Boots"] .sd-badge'));
+      expectEqual("modless rare Boots slot renders Rare, not Matched 100%", bootsBadge, "Rare");
+      const bootsStep = (linkedState.activeBuild?.steps ?? []).find((step) => step.kind === "item" && step.title === "Rawhide Boots");
+      expectTrue("exact-base modless Boots Do now step exists", Boolean(bootsStep));
+      expectTrue("exact-base modless Boots Do now step still auto-ticks", bootsStep.autoTicked === true && String(bootsStep.autoTickReason ?? "").includes("Equipped"));
+      const eqBadges = await app.evaluate(`[...document.querySelectorAll("#gr-items .eq-doll .eq-slot[data-equipped='true'] .sd-badge")].map((el) => el.textContent.trim())`);
+      expectTrue(`equipped slots use Matched/Partial/Weak/Replace labels (saw ${JSON.stringify(eqBadges)})`, eqBadges.some((b) => /^(Matched|Partial|Weak|Replace) \d+%$/.test(b)) && eqBadges.every((b) => !/^(Upgrade|Sidegrade|Keep|Low match) \d+%$/.test(b)));
+      const flaskSprites = await app.evaluate(`[...document.querySelectorAll("#gr-items .eq-flasks .eq-slot[data-slot='Flask 1'] .eq-flask-sprite img, #gr-items .eq-flasks .eq-slot[data-slot='Flask 2'] .eq-flask-sprite img")].map((img) => ({ cls: img.className, w: img.naturalWidth, h: img.naturalHeight }))`);
+      expectEqual("Flask 1 and Flask 2 render 2-layer composited flask sprites", flaskSprites.map((s) => s.cls), ["eq-flask-liquid", "eq-flask-frame", "eq-flask-liquid", "eq-flask-frame"]);
+      expectTrue("composited flask sprite images load cleanly", flaskSprites.every((s) => s.w > 0 && s.h > 0));
 
       await app.evaluate(`(() => {
         const charm4 = document.querySelector('#gr-items .eq-extra .eq-slot[data-slot="Charm 4"]');
@@ -3904,6 +4072,7 @@ async function pobAppLane(ctx) {
       await app.until(`!document.getElementById("eq-tooltip").hidden && ${text("#eq-tooltip")}.includes("Storm Crest")`, "hovering Helmet opens PoE2 item tooltip", 5000);
       const tipText = await app.evaluate(text("#eq-tooltip"));
       expectTrue("tooltip includes rarity header, mods, and guide comparison", tipText.includes("Storm Crest") && tipText.includes("Felt Cap") && tipText.includes("Lightning Resistance") && tipText.includes("Guide target"));
+      expectTrue(`tooltip uses Matched/Partial/Weak/Replace label (saw ${tipText})`, /(Matched|Partial|Weak|Replace) \d+%/.test(tipText) && !/(Upgrade|Sidegrade|Keep|Low match) \d+%/.test(tipText));
       await shot("equipment-tooltip");
       await app.evaluate(`(document.activeElement || document.body).dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))`);
       await app.until(`document.getElementById("eq-tooltip").hidden`, "Escape dismisses #eq-tooltip", 5000);
@@ -4065,6 +4234,34 @@ async function pobAppLane(ctx) {
       const disabledSetsSkill = (disabledSetsSnap.linkedCharacter?.equippedSkills ?? []).find((sk) => sk.socketGroupIndex === 3);
       expectTrue("enabled skill with all weapon sets false parses without panic", Boolean(disabledSetsSkill));
       expectEqual("enabled skill with all weapon sets false has null weaponSet", disabledSetsSkill.weaponSet, null);
+      await app.evaluate(`window.__TAURI__.core.invoke("unlink_poeninja_character", {})`);
+
+      const questXml = syntheticPob2BuildXml()
+        .replace(
+          '<Spec title="Default" treeVersion="0_1" classId="2" ascendClassId="1" nodes=""/>',
+          `<Spec title="Default" treeVersion="0_1" classId="2" ascendClassId="1" nodes="34570,14354,22820,52660,7855,30762,61559">\n      <Overrides>\n        <VariantOverride nodeId="22820" effectId="53229"/>\n        <VariantOverride nodeId="52660" effectId="1322"/>\n        <VariantOverride nodeId="7855" effectId="28411"/>\n        <VariantOverride nodeId="30762" effectId="24890"/>\n        <VariantOverride nodeId="61559" effectId="29191"/>\n      </Overrides>\n    </Spec>`,
+        )
+        .replace(
+          'Wind Striders\nRawhide Boots',
+          "Duskblight\nRawhide Boots",
+        )
+        .replace(
+          /<Item id="6">\s*Rarity: RARE/,
+          `<Item id="6">\nRarity: UNIQUE`,
+        );
+      const questSnap = await app.evaluate(`window.__TAURI__.core.invoke("link_poeninja_character", { url: ${js(encodePobShareCode(questXml))} })`);
+      const bonusById = Object.fromEntries((questSnap.run?.campaignBonuses ?? []).map((b) => [b.stopId, b]));
+      expectEqual("PoB2 passive 34570 auto-detects Clearfell G1_2", [bonusById.G1_2?.status, bonusById.G1_2?.autoDetected], ["earned", true]);
+      expectEqual("PoB2 passive 14354 auto-detects Freythorn G1_12", [bonusById.G1_12?.status, bonusById.G1_12?.autoDetected], ["earned", true]);
+      expectEqual("PoB2 VariantOverride picks Sun Clan Relic on G2_6", bonusById.G2_6?.chosen, "Sun Clan Relic: 30% increased Charm Effect Duration, +1 Charm Slot");
+      expectEqual("PoB2 VariantOverride picks Venom Draught of the Veil on G3_4", bonusById.G3_4?.chosen, "Venom Draught of the Veil: 30% increased Elemental Ailment Threshold");
+      expectEqual("PoB2 all 3 tattoo nodes earn G4_4_2 with combined chosen labels", [bonusById.G4_4_2?.status, bonusById.G4_4_2?.chosen], ["earned", "+5 Strength (Ngamahu) · +5% Lightning Res (Tawhoa) · +5 Intelligence (Tasalio)"]);
+      const uniqueBoots = (questSnap.linkedCharacter?.equippedItems ?? []).find((it) => it.slot === "Boots");
+      expectEqual("Unique item gets unique artKey with baseArtKey fallback", [uniqueBoots?.artKey, uniqueBoots?.baseArtKey], ["item-duskblight.png", "item-rawhide-boots.png"]);
+      const partialTattooXml = questXml.replace(",61559", "");
+      const partialSnap = await app.evaluate(`window.__TAURI__.core.invoke("link_poeninja_character", { url: ${js(encodePobShareCode(partialTattooXml))} })`);
+      const partialG4 = (partialSnap.run?.campaignBonuses ?? []).find((b) => b.stopId === "G4_4_2");
+      expectTrue("2 of 3 Ancestral Tattoos keeps G4_4_2 unearned with partial chosen labels", partialG4?.status !== "earned" && partialG4?.chosen === "+5 Strength (Ngamahu) · +5% Lightning Res (Tawhoa)");
       await app.evaluate(`window.__TAURI__.core.invoke("unlink_poeninja_character", {})`);
 
       const banner = await app.evaluate(`(() => { const b = document.getElementById("banner"); return b.hidden ? "" : b.textContent.trim(); })()`);

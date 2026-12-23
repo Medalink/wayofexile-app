@@ -356,6 +356,8 @@ pub struct CampaignBonus {
     pub boss: Option<String>,
     pub status: CampaignBonusStatus,
     pub auto_detected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chosen: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -501,6 +503,8 @@ pub struct RunState {
     pub filter_loaded_id: Option<String>,
     pub filter_loaded_ok: Option<bool>,
     pub rewards_earned: Vec<String>,
+    #[serde(default)]
+    pub auto_atlas_counts: BTreeMap<String, u32>,
     #[serde(default)]
     pub campaign_bonuses: Vec<CampaignBonus>,
     #[serde(default)]
@@ -651,6 +655,8 @@ pub struct LinkedGearItem {
     pub verdict: Option<ItemVerdict>,
     #[serde(default)]
     pub art_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_art_key: Option<String>,
     #[serde(default)]
     pub quality: Option<u8>,
     #[serde(default)]
@@ -710,6 +716,8 @@ pub struct LinkedCharacter {
     pub passive_graph_ids: Vec<u32>,
     #[serde(default)]
     pub passive_weapon_sets: BTreeMap<u32, u8>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub passive_variant_overrides: BTreeMap<u32, u32>,
     #[serde(default)]
     pub equipped_items: Vec<LinkedGearItem>,
     #[serde(default)]
@@ -800,6 +808,8 @@ pub struct CharacterProfile {
     pub selected_build_id: Option<String>,
     pub ticked_step_ids: Vec<String>,
     pub atlas_counts: BTreeMap<String, u32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub atlas_overrides: BTreeMap<String, u32>,
     pub manual_level_override: Option<u8>,
     pub manual_level_set_ms: Option<i64>,
 }
@@ -914,6 +924,8 @@ pub struct ProgressState {
     pub unticked_steps: BTreeMap<String, BTreeMap<String, Vec<String>>>,
     pub claimed_bonuses: BTreeMap<String, BTreeMap<String, bool>>,
     pub atlas_counts: BTreeMap<String, u32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub atlas_overrides: BTreeMap<String, u32>,
     pub manual_level_override: Option<u8>,
     pub manual_level_set_ms: Option<i64>,
     pub recent_keys: Vec<String>,

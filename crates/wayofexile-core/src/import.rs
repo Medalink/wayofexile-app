@@ -2320,7 +2320,6 @@ fn parse_pob_gear_item(
     let item_class = base_entry
         .map(|entry| entry.item_class.clone())
         .unwrap_or_else(|| grader::slot_fallback_item_class(slot).to_owned());
-    let art_key = base_entry.and_then(|entry| entry.art_key.clone());
 
     let parsed = ParsedItem {
         item_class: item_class.clone(),
@@ -2340,7 +2339,7 @@ fn parse_pob_gear_item(
         ),
         None => (None, None, None, Vec::new()),
     };
-    Some(LinkedGearItem {
+    let mut item = LinkedGearItem {
         slot: slot.to_owned(),
         name,
         base,
@@ -2350,7 +2349,8 @@ fn parse_pob_gear_item(
         mods,
         grade_pct,
         verdict,
-        art_key,
+        art_key: None,
+        base_art_key: None,
         quality,
         sockets,
         properties,
@@ -2361,7 +2361,46 @@ fn parse_pob_gear_item(
         corrupted,
         guide_slot_target,
         matched_mods,
-    })
+    };
+    normalize_linked_item_art(game, &mut item);
+    Some(item)
+}
+
+pub fn normalize_linked_item_art(game: &GameData, item: &mut LinkedGearItem) {
+    let resolved_base_art = game
+        .base_items
+        .get(&item.base)
+        .and_then(|entry| entry.art_key.clone());
+    if item.base_art_key.is_none() {
+        item.base_art_key = resolved_base_art;
+    }
+    if item.rarity == ItemRarity::Unique
+        && !item.name.is_empty()
+        && !item.name.eq_ignore_ascii_case(&item.base)
+    {
+        let fallback_base_slug = item
+            .base_art_key
+            .clone()
+            .or_else(|| builds::art_slug("item", &item.base, "png"));
+        if let Some(unique_slug) = builds::art_slug("item", &item.name, "png")
+            && (item.art_key.is_none()
+                || item.art_key == item.base_art_key
+                || item.art_key == fallback_base_slug)
+        {
+            if item.base_art_key.is_none() && item.art_key == fallback_base_slug {
+                item.base_art_key = fallback_base_slug;
+            }
+            item.art_key = Some(unique_slug);
+        }
+    } else if item.art_key.is_none() {
+        item.art_key.clone_from(&item.base_art_key);
+    }
+}
+
+pub fn normalize_linked_character_art(game: &GameData, linked: &mut LinkedCharacter) {
+    for item in &mut linked.equipped_items {
+        normalize_linked_item_art(game, item);
+    }
 }
 
 fn match_guide_supports(
@@ -2429,12 +2468,7 @@ pub fn regrade_linked_character(
     }
 
     for item in &mut linked.equipped_items {
-        if item.art_key.is_none() {
-            item.art_key = game
-                .base_items
-                .get(&item.base)
-                .and_then(|entry| entry.art_key.clone());
-        }
+        normalize_linked_item_art(game, item);
         if item.enchant_mods.is_empty()
             && item.implicit_mods.is_empty()
             && item.explicit_mods.is_empty()
@@ -2504,6 +2538,28 @@ pub fn parse_pob_weapon_sets(spec: roxmltree::Node<'_, '_>) -> BTreeMap<u32, u8>
         }
     }
     weapon_sets
+}
+
+pub fn parse_pob_variant_overrides(spec: roxmltree::Node<'_, '_>) -> BTreeMap<u32, u32> {
+    let mut overrides = BTreeMap::new();
+    for overrides_node in spec.children().filter(|n| n.has_tag_name("Overrides")) {
+        for entry in overrides_node
+            .children()
+            .filter(|n| n.has_tag_name("VariantOverride"))
+        {
+            if let (Some(node_id), Some(effect_id)) = (
+                entry
+                    .attribute("nodeId")
+                    .and_then(|v| v.parse::<u32>().ok()),
+                entry
+                    .attribute("effectId")
+                    .and_then(|v| v.parse::<u32>().ok()),
+            ) {
+                overrides.insert(node_id, effect_id);
+            }
+        }
+    }
+    overrides
 }
 
 fn normalize_pob_slot_name(slot: &str) -> &str {
@@ -2579,6 +2635,9 @@ pub fn parse_poeninja_character_snapshot(
         .filter(|id| seen_nodes.insert(*id))
         .collect();
     let passive_weapon_sets = active_spec.map(parse_pob_weapon_sets).unwrap_or_default();
+    let passive_variant_overrides = active_spec
+        .map(parse_pob_variant_overrides)
+        .unwrap_or_default();
     for &graph_id in passive_weapon_sets.keys() {
         if seen_nodes.insert(graph_id) {
             passive_graph_ids.push(graph_id);
@@ -2733,6 +2792,7 @@ pub fn parse_poeninja_character_snapshot(
         fetched_ts_ms: meta.fetched_ts_ms,
         passive_graph_ids,
         passive_weapon_sets,
+        passive_variant_overrides,
         equipped_items,
         equipped_skills,
     };

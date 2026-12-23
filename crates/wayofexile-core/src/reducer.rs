@@ -1,13 +1,13 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
 
 use crate::game_data::{GameData, Stop, safe_band, xp_penalty_pct};
 use crate::import::{self, ImportSource};
 use crate::model::{
     ActSplit, AreaDeathSummary, AscensionTrial, CampaignBonus, CampaignBonusStatus,
-    CharacterProfile, ChatChannel, ChatCommandKind, ChatMessage, LevelSource, LevelTime, LogEvent,
-    LogEventKind, MapRun, PartyMember, ProgressState, RecentLogLine, RunState, RunStats,
-    UnmatchedLine, VettingReport, VettingSignal,
+    CharacterProfile, ChatChannel, ChatCommandKind, ChatMessage, LevelSource, LevelTime,
+    LinkedCharacter, LogEvent, LogEventKind, MapRun, PartyMember, ProgressState, RecentLogLine,
+    RunState, RunStats, UnmatchedLine, VettingReport, VettingSignal,
 };
 
 const STALE_TAIL_MS: i64 = 30 * 60 * 1000;
@@ -314,6 +314,7 @@ struct PendingSessionCharStats {
     played_text: Option<String>,
     completed_maps: Vec<(u32, MapRun)>,
     visited_map_tiers: HashSet<u8>,
+    auto_atlas_counts: BTreeMap<String, u32>,
 }
 
 #[derive(Default)]
@@ -327,6 +328,7 @@ struct CharStats {
     act_active_ms: HashMap<String, i64>,
     completed_map_summaries: Vec<CompletedMapSummary>,
     visited_map_tiers: HashSet<u8>,
+    auto_atlas_counts: BTreeMap<String, u32>,
 }
 
 struct LevelRecord {
@@ -958,7 +960,21 @@ impl<'a> Machine<'a> {
 
     fn record_points_bonus(&mut self, count: u32, points: &str) {
         let lower = points.to_ascii_lowercase();
-        if count < 2 || lower.contains("atlas") || !lower.contains("weapon set") {
+        if lower.contains("atlas") {
+            if !self.active_is_foreign && count > 0 {
+                let tree_id = atlas_tree_id_for_points(&lower);
+                let counts = if self.pending_stats_active() {
+                    &mut self.pending_char_stats.auto_atlas_counts
+                } else {
+                    &mut self.char_stats.auto_atlas_counts
+                };
+                let entry = counts.entry(tree_id.to_owned()).or_insert(0);
+                *entry = entry.saturating_add(count);
+                self.count_session();
+            }
+            return;
+        }
+        if count < 2 || !lower.contains("weapon set") {
             return;
         }
         let candidates: Vec<&Stop> = self
@@ -1123,7 +1139,7 @@ impl<'a> Machine<'a> {
         }
     }
 
-    fn flush_pending_char_stats(&mut self) {
+    fn flush_pending_char_stats(&mut self, commit_atlas: bool) {
         let pending = std::mem::take(&mut self.pending_char_stats);
         self.char_stats.total_active_ms += pending.active_ms;
         for (part, ms) in pending.act_active_ms {
@@ -1148,12 +1164,22 @@ impl<'a> Machine<'a> {
         self.char_stats
             .visited_map_tiers
             .extend(pending.visited_map_tiers);
+        if commit_atlas {
+            for (tree_id, count) in pending.auto_atlas_counts {
+                let entry = self
+                    .char_stats
+                    .auto_atlas_counts
+                    .entry(tree_id)
+                    .or_insert(0);
+                *entry = entry.saturating_add(count);
+            }
+        }
     }
 
     fn confirm_pinned_session(&mut self) {
         self.session_own = true;
         self.keep_session_visits();
-        self.flush_pending_char_stats();
+        self.flush_pending_char_stats(true);
     }
 
     fn settle_session_visits(&mut self) {
@@ -1163,7 +1189,7 @@ impl<'a> Machine<'a> {
             self.active_map = None;
         } else {
             self.keep_session_visits();
-            self.flush_pending_char_stats();
+            self.flush_pending_char_stats(self.session_own);
         }
         self.session_own = false;
         self.session_foreign = false;
@@ -1338,6 +1364,13 @@ impl<'a> Machine<'a> {
     ) -> bool {
         if let Some(pinned) = &self.pinned {
             if name != pinned {
+                if !self.session_own && self.matches_current_area(area) {
+                    if !self.identified {
+                        self.foreign_seen = true;
+                    }
+                    self.active_is_foreign = true;
+                    self.session_foreign = true;
+                }
                 return false;
             }
             self.character = Some(pinned.clone());
@@ -1712,6 +1745,20 @@ pub fn reduce(
         .clone()
         .or_else(|| (!game.patch.is_empty()).then(|| game.patch.clone()));
 
+    let auto_atlas_counts: BTreeMap<String, u32> = game
+        .atlas
+        .iter()
+        .filter_map(|tree| {
+            let raw = machine
+                .char_stats
+                .auto_atlas_counts
+                .get(&tree.id)
+                .copied()
+                .unwrap_or(0);
+            let clamped = raw.min(tree.notables);
+            (clamped > 0).then(|| (tree.id.clone(), clamped))
+        })
+        .collect();
     let campaign_bonuses = build_campaign_bonuses(game, &machine, progress, area_part.as_deref());
     let ascension_trials = build_ascension_trials(game, &machine);
 
@@ -1812,6 +1859,7 @@ pub fn reduce(
         filter_loaded_id: machine.filter_id.clone(),
         filter_loaded_ok: machine.filter_ok,
         rewards_earned: machine.rewards.clone(),
+        auto_atlas_counts,
         campaign_bonuses,
         ascension_trials,
         map_runs,
@@ -2019,13 +2067,27 @@ fn build_ascension_trials(game: &GameData, machine: &Machine) -> Vec<AscensionTr
         .collect()
 }
 
-pub fn bonus_character_key(pinned: Option<&str>, character: Option<&str>) -> String {
-    pinned
-        .or(character)
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .unwrap_or("_default")
-        .to_owned()
+pub fn resolve_loaded_character(
+    pinned: Option<&str>,
+    selected_character_session_ms: Option<i64>,
+    detected_in_session: bool,
+    character: Option<&str>,
+    latest_session_ts_ms: i64,
+) -> (String, bool) {
+    let user_picked = pinned.is_some()
+        && selected_character_session_ms.is_some_and(|ts| ts >= latest_session_ts_ms);
+    let in_game_detected = detected_in_session && character.is_some();
+    if in_game_detected || user_picked {
+        let key = pinned
+            .or(character)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("_default")
+            .to_owned();
+        (key, true)
+    } else {
+        ("_default".to_owned(), false)
+    }
 }
 
 pub fn discovered_characters(events: &[LogEvent], game: &GameData) -> Vec<CharacterProfile> {
@@ -2063,17 +2125,175 @@ pub fn discovered_characters(events: &[LogEvent], game: &GameData) -> Vec<Charac
     found.into_values().collect()
 }
 
+fn atlas_tree_id_for_points(lower: &str) -> &'static str {
+    if lower.contains("boss") {
+        "Boss"
+    } else if lower.contains("breach") {
+        "Breach"
+    } else if lower.contains("expedition") {
+        "Expedition"
+    } else if lower.contains("delirium") {
+        "Delirium"
+    } else if lower.contains("ritual") {
+        "Ritual"
+    } else if lower.contains("abyss") {
+        "Abyss"
+    } else if lower.contains("incursion") || lower.contains("atziri") || lower.contains("temple") {
+        "Incursion"
+    } else {
+        "Generic"
+    }
+}
+
+const SIMPLE_QUEST_REWARD_NODES: [(u32, &str); 7] = [
+    (34570, "G1_2"),
+    (14354, "G1_12"),
+    (17386, "G1_15"),
+    (49308, "G2_9_2"),
+    (49123, "G3_6_1"),
+    (46213, "G3_7"),
+    (9654, "G4_4_1"),
+];
+
+type VariantChoice = (u32, &'static str);
+
+const CHOICE_QUEST_REWARD_NODES: [(u32, &str, &[VariantChoice]); 3] = [
+    (
+        22820,
+        "G2_6",
+        &[
+            (
+                59392,
+                "Kabala Clan Relic: 30% increased Charm Charges gained, +1 Charm Slot",
+            ),
+            (
+                53229,
+                "Sun Clan Relic: 30% increased Charm Effect Duration, +1 Charm Slot",
+            ),
+        ],
+    ),
+    (
+        52660,
+        "G3_4",
+        &[
+            (
+                51539,
+                "Venom Draught of Stone: 25% increased Stun Threshold",
+            ),
+            (
+                1322,
+                "Venom Draught of the Veil: 30% increased Elemental Ailment Threshold",
+            ),
+            (
+                23584,
+                "Venom Draught of Clarity: 25% increased Mana Regeneration Rate",
+            ),
+        ],
+    ),
+    (
+        64768,
+        "G4_5_1",
+        &[
+            (37114, "30% increased Life Recovery from Flasks"),
+            (57480, "30% increased Mana Recovery from Flasks"),
+        ],
+    ),
+];
+
+const TATTOO_QUEST_REWARD_NODES: [(u32, &[VariantChoice]); 3] = [
+    (
+        7855,
+        &[
+            (28411, "+5 Strength (Ngamahu)"),
+            (47471, "+5% Fire Res (Ngamahu)"),
+        ],
+    ),
+    (
+        30762,
+        &[
+            (27836, "+5 Dexterity (Tawhoa)"),
+            (24890, "+5% Lightning Res (Tawhoa)"),
+        ],
+    ),
+    (
+        61559,
+        &[
+            (29191, "+5 Intelligence (Tasalio)"),
+            (37405, "+5% Cold Res (Tasalio)"),
+        ],
+    ),
+];
+
+fn variant_label(
+    overrides: &BTreeMap<u32, u32>,
+    node_id: u32,
+    choices: &[(u32, &'static str)],
+) -> Option<&'static str> {
+    let effect_id = overrides.get(&node_id).copied()?;
+    choices
+        .iter()
+        .find_map(|&(id, label)| (id == effect_id).then_some(label))
+}
+
+fn detect_linked_campaign_bonuses(
+    linked: &LinkedCharacter,
+) -> (HashSet<&'static str>, HashMap<&'static str, String>) {
+    let nodes: HashSet<u32> = linked.passive_graph_ids.iter().copied().collect();
+    let mut earned = HashSet::new();
+    let mut chosen = HashMap::new();
+    for (node_id, stop_id) in SIMPLE_QUEST_REWARD_NODES {
+        if nodes.contains(&node_id) {
+            earned.insert(stop_id);
+        }
+    }
+    for (node_id, stop_id, variants) in CHOICE_QUEST_REWARD_NODES {
+        if nodes.contains(&node_id) {
+            earned.insert(stop_id);
+            if let Some(label) = variant_label(&linked.passive_variant_overrides, node_id, variants)
+            {
+                chosen.insert(stop_id, label.to_owned());
+            }
+        }
+    }
+    let mut tattoo_count = 0_usize;
+    let mut tattoo_labels = Vec::new();
+    for (node_id, variants) in TATTOO_QUEST_REWARD_NODES {
+        if nodes.contains(&node_id) {
+            tattoo_count += 1;
+            if let Some(label) = variant_label(&linked.passive_variant_overrides, node_id, variants)
+            {
+                tattoo_labels.push(label);
+            }
+        }
+    }
+    if tattoo_count == TATTOO_QUEST_REWARD_NODES.len() {
+        earned.insert("G4_4_2");
+    }
+    if !tattoo_labels.is_empty() {
+        chosen.insert("G4_4_2", tattoo_labels.join(" · "));
+    }
+    (earned, chosen)
+}
+
 fn build_campaign_bonuses(
     game: &GameData,
     machine: &Machine<'_>,
     progress: &ProgressState,
     area_part: Option<&str>,
 ) -> Vec<CampaignBonus> {
-    let char_key = bonus_character_key(
+    let (char_key, _) = resolve_loaded_character(
         progress.pinned_character.as_deref(),
+        progress.selected_character_session_ms,
+        machine.detected_in_session,
         machine.character.as_deref(),
+        machine.latest_session_ts_ms,
     );
     let overrides = progress.claimed_bonuses.get(&char_key);
+    let (linked_earned, linked_chosen) = progress
+        .linked_characters
+        .get(&char_key)
+        .map(detect_linked_campaign_bonuses)
+        .unwrap_or_default();
     let visited_set: HashSet<&str> = machine.visited.iter().map(String::as_str).collect();
     let mut progress_rank = area_part.map_or(0, |part| game.group_rank(part));
     let mut earliest_rank: u8 = 0;
@@ -2120,7 +2340,8 @@ fn build_campaign_bonuses(
         .iter()
         .filter_map(|stop| {
             let reward = stop.reward.as_ref()?;
-            let auto_detected = machine.auto_bonuses.contains(&stop.id);
+            let auto_detected =
+                machine.auto_bonuses.contains(&stop.id) || linked_earned.contains(stop.id.as_str());
             let earned = match overrides.and_then(|map| map.get(&stop.id).copied()) {
                 Some(explicit) => explicit,
                 None => auto_detected,
@@ -2145,6 +2366,7 @@ fn build_campaign_bonuses(
             } else {
                 CampaignBonusStatus::Upcoming
             };
+            let chosen = linked_chosen.get(stop.id.as_str()).cloned();
             Some(CampaignBonus {
                 stop_id: stop.id.clone(),
                 group: stop.group.clone(),
@@ -2154,6 +2376,7 @@ fn build_campaign_bonuses(
                 boss: stop.boss.clone(),
                 status,
                 auto_detected: auto_detected && earned,
+                chosen,
             })
         })
         .collect()

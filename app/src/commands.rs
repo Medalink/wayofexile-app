@@ -208,7 +208,7 @@ pub fn ingest_now(app: AppHandle, state: State<'_, Workspace>) -> Result<AppSnap
     if context_changed {
         pob_engine::trigger_background_calc(&app);
     }
-    if snapshot.active_build.is_some() {
+    if snapshot.active_build.is_some() || snapshot.linked_character.is_some() {
         art::trigger();
     }
     Ok(snapshot)

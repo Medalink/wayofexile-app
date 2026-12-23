@@ -154,14 +154,41 @@ function loadArt(key, meta) {
   return artCache.get(key);
 }
 
+const isFlaskSpritesheet = (url) => typeof url === "string" && url.includes("art/icons/flasks-basetypes-") && url.endsWith(".webp");
+
+function makeArtEl(cls, url, key, isFallback) {
+  const dataset = { artKey: key, ...(isFallback ? { artFallback: "true" } : {}) };
+  if (isFlaskSpritesheet(url)) {
+    return h("span", { class: `${cls} eq-flask-sprite`, dataset },
+      h("img", { class: "eq-flask-liquid", alt: "", src: url }),
+      h("img", { class: "eq-flask-frame", alt: "", src: url }),
+    );
+  }
+  return h("img", { class: cls, alt: "", src: url, dataset });
+}
+
 function fillTile(tile) {
   const info = tileInfo.get(tile);
   if (!info) return;
-  loadArt(info.key, info.meta).then((url) => {
+  const targetKey = info.key;
+  loadArt(targetKey, info.meta).then(async (primaryUrl) => {
+    if (!tile.isConnected) return;
+    let url = primaryUrl;
+    let isFallback = false;
+    if (!url && info.meta?.fallbackKey && info.meta.fallbackKey !== targetKey) {
+      url = await loadArt(info.meta.fallbackKey, null);
+      isFallback = Boolean(url);
+    }
     if (!url || !tile.isConnected) return;
-    const img = h("img", { class: info.cls, alt: "", src: url, dataset: { artKey: info.key } });
-    img.addEventListener("error", () => img.replaceWith(tile), { once: true });
-    tile.replaceWith(img);
+    const el = makeArtEl(info.cls, url, targetKey, isFallback);
+    tileInfo.set(el, info);
+    const imgs = el.tagName === "IMG" ? [el] : [...el.querySelectorAll("img")];
+    for (const img of imgs) {
+      img.addEventListener("error", () => {
+        if (el.isConnected) el.replaceWith(tile);
+      }, { once: true });
+    }
+    tile.replaceWith(el);
   });
 }
 
@@ -178,7 +205,10 @@ function artTile(key, glyph, cls, meta) {
 function onArtReady(event) {
   if (event?.kind === "item" && event.key) {
     artCache.delete(event.key);
-    for (const tile of document.querySelectorAll(`.jx-noart[data-art-key="${CSS.escape(event.key)}"]`)) fillTile(tile);
+    const esc = CSS.escape(event.key);
+    for (const tile of document.querySelectorAll(`.jx-noart[data-art-key="${esc}"], [data-art-key="${esc}"][data-art-fallback="true"]`)) {
+      fillTile(tile);
+    }
   }
 }
 
@@ -899,7 +929,7 @@ function renderBonuses(run) {
     setText(none, earned === total && total > 0 ? "All campaign bonuses earned" : "No missed campaign bonuses");
   }
 
-  const sig = JSON.stringify([showAllBonuses, visible.map((b) => [b.stopId, b.status, b.autoDetected])]);
+  const sig = JSON.stringify([showAllBonuses, visible.map((b) => [b.stopId, b.status, b.autoDetected, b.chosen ?? null])]);
   renderIf("bonuses", sig, () => {
     const focusedInput = document.activeElement?.closest?.("#jx-bonuses-list li");
     const focusedStop = focusedInput?.dataset?.stopId ?? null;
@@ -930,6 +960,16 @@ function renderBonuses(run) {
       const subParts = [bonus.areaName, bonus.group];
       if (bonus.boss) subParts.push(bonus.boss);
       const choices = game?.stopById?.get(bonus.stopId)?.choices ?? [];
+      const choiceNode = bonus.status === "earned" && bonus.chosen
+        ? h("span", { class: "jx-bonus-choices", title: bonus.chosen }, h("span", null, bonus.chosen))
+        : choices.length
+          ? h(
+              "span",
+              { class: "jx-bonus-choices", title: choices.join("\n") },
+              ...(bonus.chosen ? [h("span", null, `Picked: ${bonus.chosen}`)] : []),
+              ...choices.map((choice) => h("span", null, choice)),
+            )
+          : null;
       const tag = bonus.autoDetected
         ? h("span", { class: "sd-badge", dataset: { tone: "success" } }, "Auto")
         : bonus.status === "missed"
@@ -942,7 +982,7 @@ function renderBonuses(run) {
           "span",
           { class: "jx-txt" },
           h("b", null, bonus.reward),
-          choices.length ? h("span", { class: "jx-bonus-choices", title: choices.join("\n") }, ...choices.map((choice) => h("span", null, choice))) : null,
+          choiceNode,
           h("span", null, subParts.join(" · ")),
         ),
         tag,
@@ -2339,6 +2379,20 @@ function hideEqTooltip(force = false, scope = null) {
   eqTooltip.hidden = true;
 }
 
+function equippedMatchLabel(verdict) {
+  if (verdict === "Upgrade") return "Matched";
+  if (verdict === "Sidegrade") return "Partial";
+  if (verdict === "Keep") return "Weak";
+  if (verdict === "Low match") return "Replace";
+  return verdict || "";
+}
+
+function itemArtTile(item) {
+  const key = item.artKey || item.baseArtKey || null;
+  const meta = item.baseArtKey && item.baseArtKey !== key ? { fallbackKey: item.baseArtKey } : undefined;
+  return artTile(key, "bag", "eq-art", meta);
+}
+
 function fillEqTooltip(spec) {
   if (!eqTooltip) return;
   if (spec.kind === "empty") {
@@ -2381,7 +2435,7 @@ function fillEqTooltip(spec) {
         h("div", { class: "eq-tip-guide-head" },
           h("b", null, item.guideSlotTarget ? `Guide target · ${item.guideSlotTarget}` : "Active guide match"),
           item.verdict && finite(item.gradePct)
-            ? h("span", { class: "sd-badge", dataset: { tone: gradeTone } }, `${item.verdict} ${item.gradePct}%`)
+            ? h("span", { class: "sd-badge", dataset: { tone: gradeTone } }, `${equippedMatchLabel(item.verdict)} ${item.gradePct}%`)
             : null),
         (item.matchedMods ?? []).length
           ? h("ul", { class: "pw-tip-mods" }, item.matchedMods.slice(0, 6).map((mod) =>
@@ -2452,7 +2506,7 @@ function eqSlotButton({ slot, shortLabel, posClass, size = "wide", item = null, 
   const isEquipped = Boolean(item);
   const gradeTone = item?.verdict === "Upgrade" ? "success" : item?.verdict === "Low match" ? "danger" : "pending";
   const hasGrade = isEquipped && item.verdict && finite(item.gradePct);
-  const fullBadge = isEquipped ? (hasGrade ? `${item.verdict} ${item.gradePct}%` : item.rarity) : "";
+  const fullBadge = isEquipped ? (hasGrade ? `${equippedMatchLabel(item.verdict)} ${item.gradePct}%` : item.rarity) : "";
   const spec = isEquipped ? { kind: "item", item } : { kind: "empty", slot, guideStep };
   const classes = ["eq-slot", posClass, isEquipped ? "gr-card" : null].filter(Boolean).join(" ");
   const label = isEquipped ? `${item.slot}: ${item.name || item.base}` : guideStep ? `${slot} (Empty, guide: ${guideStep.title})` : `${slot} (Empty)`;
@@ -2496,7 +2550,7 @@ function eqSlotButton({ slot, shortLabel, posClass, size = "wide", item = null, 
   if (altWs != null) {
     return h("button", props,
       h("div", { class: "eq-alt-body" },
-        artTile(item.artKey, "bag", "eq-art"),
+        itemArtTile(item),
         h("div", { class: "eq-alt-text" },
           h("span", { class: "gr-slot eq-slot-label" }, item.slot),
           h("span", { class: "eq-item-name" }, item.name || item.base),
@@ -2508,7 +2562,7 @@ function eqSlotButton({ slot, shortLabel, posClass, size = "wide", item = null, 
     return h("button", props,
       h("span", { class: "gr-slot sd-sr-only" }, item.slot),
       h("span", { class: "sd-badge sd-sr-only", dataset: { tone: hasGrade ? gradeTone : "neutral" } }, fullBadge),
-      artTile(item.artKey, "bag", "eq-art"),
+      itemArtTile(item),
       hasGrade ? h("span", { class: "eq-pct", dataset: { tone: gradeTone }, "aria-hidden": "true" }, `${item.gradePct}%`) : null,
       modsHidden);
   }
@@ -2516,7 +2570,7 @@ function eqSlotButton({ slot, shortLabel, posClass, size = "wide", item = null, 
   if (posClass === "eq-pos-belt") {
     return h("button", props,
       h("span", { class: "sd-badge sd-sr-only", dataset: { tone: hasGrade ? gradeTone : "neutral" } }, fullBadge),
-      artTile(item.artKey, "bag", "eq-art"),
+      itemArtTile(item),
       h("div", { class: "eq-slot-foot" },
         h("span", { class: "gr-slot eq-slot-label" }, item.slot),
         h("span", { class: "eq-item-name" }, item.name || item.base)),
@@ -2527,7 +2581,7 @@ function eqSlotButton({ slot, shortLabel, posClass, size = "wide", item = null, 
   return h("button", props,
     h("span", { class: "eq-slot-top" },
       h("span", { class: "sd-badge", dataset: { tone: hasGrade ? gradeTone : "neutral" } }, fullBadge)),
-    artTile(item.artKey, "bag", "eq-art"),
+    itemArtTile(item),
     h("div", { class: "eq-slot-foot" },
       h("span", { class: "gr-slot eq-slot-label" }, item.slot),
       h("span", { class: "eq-item-name" }, item.name || item.base)),

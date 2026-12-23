@@ -436,6 +436,16 @@ fn finish_grade(item: &ParsedItem, best: Option<(&BuildStep, StepScore)>) -> Ite
     }
 }
 
+fn is_specific_unique_step(step: &BuildStep) -> bool {
+    step.sub.eq_ignore_ascii_case("Unique")
+        && !step.title.trim().is_empty()
+        && !step.title.trim().starts_with("Unique ")
+}
+
+fn step_is_gradable(step: &BuildStep) -> bool {
+    !step.mods.is_empty() || is_specific_unique_step(step)
+}
+
 fn best_class_match<'a>(
     item: &ParsedItem,
     active: &'a ActiveBuild,
@@ -463,11 +473,18 @@ pub(crate) fn grade_equipped_with_target(
             .filter(|step| {
                 step.kind == StepKind::Item
                     && targets.contains(&normalize_label(&step.label).as_str())
+                    && step_is_gradable(step)
             })
             .map(|step| (step, score_step(item, step)))
             .max_by_key(|(_, score)| score.percent)?
     } else {
-        best_class_match(item, active)?
+        let prefixes = slot_prefixes(&item.item_class);
+        active
+            .steps
+            .iter()
+            .filter(|step| step_fits_slot(step, prefixes) && step_is_gradable(step))
+            .map(|step| (step, score_step(item, step)))
+            .max_by_key(|(_, score)| score.percent)?
     };
     let target_title = Some(step.title.clone());
     Some((finish_grade(item, Some((step, score))), target_title))
@@ -581,6 +598,21 @@ pub fn item_step_match(
                 ItemStepMatch {
                     score_pct: 100,
                     exact_unique: true,
+                }
+            } else {
+                continue;
+            }
+        } else if step.mods.is_empty() {
+            let title = step.title.trim();
+            let lower = title.to_ascii_lowercase();
+            let is_generic = lower.is_empty()
+                || lower.starts_with("rare ")
+                || lower.starts_with("magic ")
+                || lower.starts_with("normal ");
+            if !is_generic && item.base.eq_ignore_ascii_case(title) {
+                ItemStepMatch {
+                    score_pct: 100,
+                    exact_unique: false,
                 }
             } else {
                 continue;

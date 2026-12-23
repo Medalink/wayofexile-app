@@ -703,6 +703,11 @@ impl Workspace {
         if let Some(ref mut linked) = linked_character {
             import::regrade_linked_character(self.game, linked, active_build.as_ref());
         }
+        for friend in &mut progress.friends {
+            if let Some(ref mut friend_linked) = friend.linked_character {
+                import::normalize_linked_character_art(self.game, friend_linked);
+            }
+        }
         let active_filter_hints: Vec<&str> = [
             run.filter_loaded_id.as_deref(),
             health.config_filter_id.as_deref(),
@@ -723,7 +728,8 @@ impl Workspace {
             )
         };
         for tree in &self.game.atlas {
-            progress.atlas_counts.entry(tree.id.clone()).or_insert(0);
+            let count = effective_atlas_count(&progress, &run, &tree.id).min(tree.notables);
+            progress.atlas_counts.insert(tree.id.clone(), count);
         }
         let gem_progression = active_build.as_ref().and_then(|active| {
             self.catalog
@@ -1323,10 +1329,7 @@ impl Workspace {
         let mut progress = self.load_progress()?;
         let events = self.load_events()?;
         let run = reducer::reduce(&events, self.game, &progress, self.log_now_ms());
-        let char_key = reducer::bonus_character_key(
-            progress.pinned_character.as_deref(),
-            run.character_name.as_deref(),
-        );
+        let char_key = loaded_character_key(&progress, &run);
         progress
             .claimed_bonuses
             .entry(char_key)
@@ -1342,11 +1345,13 @@ impl Workspace {
             return Err(Error::message(format!("unknown atlas tree {tree_id}")));
         };
         let mut progress = self.load_progress()?;
-        let current = i64::from(progress.atlas_counts.get(tree_id).copied().unwrap_or(0));
-        let next = (current + i64::from(delta)).clamp(0, i64::from(tree.notables));
-        progress
-            .atlas_counts
-            .insert(tree_id.to_owned(), u32::try_from(next).unwrap_or(0));
+        let events = self.load_events()?;
+        let run = reducer::reduce(&events, self.game, &progress, self.log_now_ms());
+        let current = i64::from(effective_atlas_count(&progress, &run, tree_id));
+        let next = u32::try_from((current + i64::from(delta)).clamp(0, i64::from(tree.notables)))
+            .unwrap_or(0);
+        progress.atlas_overrides.insert(tree_id.to_owned(), next);
+        progress.atlas_counts.insert(tree_id.to_owned(), next);
         if let Some(active) = progress.pinned_character.clone() {
             sync_active_profile(&mut progress, &active);
         }
@@ -1454,6 +1459,7 @@ impl Workspace {
             progress.selected_build_id = None;
             progress.ticked_step_ids.clear();
             progress.atlas_counts.clear();
+            progress.atlas_overrides.clear();
             progress.manual_level_override = None;
             progress.manual_level_set_ms = None;
         }
@@ -2211,21 +2217,13 @@ fn insert_unticked_step(
 }
 
 fn loaded_character_state(progress: &ProgressState, run: &RunState) -> (String, bool) {
-    let user_picked = progress.pinned_character.is_some()
-        && progress
-            .selected_character_session_ms
-            .is_some_and(|ts| ts >= run.latest_session_ts_ms);
-    let in_game_detected = run.detected_in_session && run.character_name.is_some();
-    if in_game_detected || user_picked {
-        let key = progress
-            .pinned_character
-            .clone()
-            .or_else(|| run.character_name.clone())
-            .unwrap_or_else(|| "_default".to_owned());
-        (key, true)
-    } else {
-        ("_default".to_owned(), false)
-    }
+    reducer::resolve_loaded_character(
+        progress.pinned_character.as_deref(),
+        progress.selected_character_session_ms,
+        run.detected_in_session,
+        run.character_name.as_deref(),
+        run.latest_session_ts_ms,
+    )
 }
 
 fn loaded_character_key(progress: &ProgressState, run: &RunState) -> String {
@@ -2320,6 +2318,16 @@ fn advance_variant_for_level(
     true
 }
 
+fn effective_atlas_count(progress: &ProgressState, run: &RunState, tree_id: &str) -> u32 {
+    if let Some(&override_val) = progress.atlas_overrides.get(tree_id) {
+        return override_val;
+    }
+    if let Some(&saved) = progress.atlas_counts.get(tree_id).filter(|&&v| v > 0) {
+        return saved;
+    }
+    run.auto_atlas_counts.get(tree_id).copied().unwrap_or(0)
+}
+
 fn sync_active_profile(progress: &mut ProgressState, name: &str) {
     let entry = progress
         .characters
@@ -2333,6 +2341,7 @@ fn sync_active_profile(progress: &mut ProgressState, name: &str) {
         .clone_from(&progress.selected_build_id);
     entry.ticked_step_ids.clone_from(&progress.ticked_step_ids);
     entry.atlas_counts.clone_from(&progress.atlas_counts);
+    entry.atlas_overrides.clone_from(&progress.atlas_overrides);
     entry.manual_level_override = progress.manual_level_override;
     entry.manual_level_set_ms = progress.manual_level_set_ms;
 }
@@ -2341,6 +2350,7 @@ fn profile_has_saved_state(profile: &CharacterProfile) -> bool {
     profile.selected_build_id.is_some()
         || !profile.ticked_step_ids.is_empty()
         || profile.atlas_counts.values().any(|&v| v > 0)
+        || !profile.atlas_overrides.is_empty()
         || profile.manual_level_override.is_some()
 }
 
@@ -2376,6 +2386,7 @@ fn activate_character_profile(
         progress.selected_build_id = profile.selected_build_id;
         progress.ticked_step_ids = profile.ticked_step_ids;
         progress.atlas_counts = profile.atlas_counts;
+        progress.atlas_overrides = profile.atlas_overrides;
         progress.manual_level_override = profile.manual_level_override;
         progress.manual_level_set_ms = profile.manual_level_set_ms;
     } else {

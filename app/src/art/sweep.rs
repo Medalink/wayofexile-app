@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 use tauri::{AppHandle, Emitter, Manager};
-use wayofexile_core::model::{ActiveBuild, StepKind};
+use wayofexile_core::model::{ActiveBuild, FriendProfile, ItemRarity, LinkedCharacter, StepKind};
 use wayofexile_core::{Workspace, store};
 
 use super::net::{self, Endpoints, IMAGE_CAP, JSON_CAP, Kind, REQUEST_TIMEOUT, Reply};
@@ -212,27 +212,102 @@ fn ensure_trade(ctx: &Ctx<'_>, force: bool, sync: &mut SyncState) -> Step<()> {
     Ok(())
 }
 
-fn candidates(build: &ActiveBuild, art_dir: &Path) -> Vec<(String, String)> {
+fn push_candidate(
+    seen: &mut BTreeSet<String>,
+    found: &mut Vec<(String, String)>,
+    art_dir: &Path,
+    key: Option<&str>,
+    title: &str,
+) {
+    let Some(key) = key.filter(|key| safe_name(key)) else {
+        return;
+    };
+    let cached = art_dir.join(key).is_file() || art_dir.join("items").join(key).is_file();
+    if !cached && seen.insert(key.to_owned()) {
+        found.push((key.to_owned(), title.to_owned()));
+    }
+}
+
+fn push_character_candidates(
+    seen: &mut BTreeSet<String>,
+    found: &mut Vec<(String, String)>,
+    art_dir: &Path,
+    linked: &LinkedCharacter,
+    include_skills: bool,
+) {
+    for item in &linked.equipped_items {
+        let is_distinct_unique = item.rarity == ItemRarity::Unique
+            && !item.name.is_empty()
+            && !item.name.eq_ignore_ascii_case(&item.base);
+        if is_distinct_unique {
+            let base_slug = wayofexile_core::builds::art_slug("item", &item.base, "png");
+            let Some(unique_key) = wayofexile_core::builds::art_slug("item", &item.name, "png")
+                .filter(|key| {
+                    item.base_art_key.as_deref() != Some(key.as_str())
+                        && base_slug.as_deref() != Some(key.as_str())
+                })
+            else {
+                continue;
+            };
+            push_candidate(seen, found, art_dir, Some(&unique_key), &item.name);
+        } else {
+            push_candidate(seen, found, art_dir, item.art_key.as_deref(), &item.base);
+        }
+    }
+    if include_skills {
+        for skill in &linked.equipped_skills {
+            push_candidate(
+                seen,
+                found,
+                art_dir,
+                skill.art_key.as_deref(),
+                &skill.main_skill,
+            );
+            for (support, key) in skill.supports.iter().zip(skill.support_art_keys.iter()) {
+                push_candidate(seen, found, art_dir, key.as_deref(), support);
+            }
+        }
+    }
+}
+
+fn candidates(
+    build: Option<&ActiveBuild>,
+    linked: Option<&LinkedCharacter>,
+    friends: &[FriendProfile],
+    art_dir: &Path,
+) -> Vec<(String, String)> {
     let mut seen = BTreeSet::new();
     let mut found = Vec::new();
-    let named = build
-        .steps
-        .iter()
-        .filter(|step| step.kind != StepKind::Passive)
-        .flat_map(|step| {
-            std::iter::once((step.art_key.as_deref(), step.title.as_str())).chain(
-                step.supports
-                    .iter()
-                    .map(|support| (support.art_key.as_deref(), support.name.as_str())),
-            )
-        });
-    for (key, title) in named {
-        let Some(key) = key.filter(|key| safe_name(key)) else {
-            continue;
-        };
-        let cached = art_dir.join(key).is_file() || art_dir.join("items").join(key).is_file();
-        if !cached && seen.insert(key.to_owned()) {
-            found.push((key.to_owned(), title.to_owned()));
+    if let Some(build) = build {
+        for step in build
+            .steps
+            .iter()
+            .filter(|step| step.kind != StepKind::Passive)
+        {
+            push_candidate(
+                &mut seen,
+                &mut found,
+                art_dir,
+                step.art_key.as_deref(),
+                &step.title,
+            );
+            for support in &step.supports {
+                push_candidate(
+                    &mut seen,
+                    &mut found,
+                    art_dir,
+                    support.art_key.as_deref(),
+                    &support.name,
+                );
+            }
+        }
+    }
+    if let Some(linked) = linked {
+        push_character_candidates(&mut seen, &mut found, art_dir, linked, true);
+    }
+    for friend in friends {
+        if let Some(friend_linked) = friend.linked_character.as_ref() {
+            push_character_candidates(&mut seen, &mut found, art_dir, friend_linked, false);
         }
     }
     found
@@ -363,11 +438,14 @@ fn fetch_item(ctx: &Ctx<'_>, pending: &mut Pending, key: &str, title: &str) -> S
     Ok(())
 }
 
-fn ensure_items(ctx: &Ctx<'_>, active: Option<&ActiveBuild>, changed: &mut bool) -> Step<()> {
-    let Some(build) = active else {
-        return Ok(());
-    };
-    let wanted = candidates(build, &ctx.art_dir);
+fn ensure_items(
+    ctx: &Ctx<'_>,
+    active: Option<&ActiveBuild>,
+    linked: Option<&LinkedCharacter>,
+    friends: &[FriendProfile],
+    changed: &mut bool,
+) -> Step<()> {
+    let wanted = candidates(active, linked, friends, &ctx.art_dir);
     if wanted.is_empty() {
         return Ok(());
     }
@@ -387,7 +465,13 @@ fn ensure_items(ctx: &Ctx<'_>, active: Option<&ActiveBuild>, changed: &mut bool)
     Ok(())
 }
 
-fn phases(ctx: &Ctx<'_>, active: Option<&ActiveBuild>, changed: &mut bool) -> Step<()> {
+fn phases(
+    ctx: &Ctx<'_>,
+    active: Option<&ActiveBuild>,
+    linked: Option<&LinkedCharacter>,
+    friends: &[FriendProfile],
+    changed: &mut bool,
+) -> Step<()> {
     ctx.alive()?;
     let pending_patch = patch_stale(ctx);
     let force = pending_patch.is_some();
@@ -399,7 +483,7 @@ fn phases(ctx: &Ctx<'_>, active: Option<&ActiveBuild>, changed: &mut bool) -> St
             let _ = store::write_atomic(&ggg.join("patch.txt"), patch.as_bytes());
         }
     }
-    ensure_items(ctx, active, changed)
+    ensure_items(ctx, active, linked, friends, changed)
 }
 
 fn sweep(app: &AppHandle, gen_id: u64) {
@@ -418,8 +502,29 @@ fn sweep(app: &AppHandle, gen_id: u64) {
         art_dir: workspace.paths().art_dir(),
     };
     let active = workspace.active_build().ok().flatten();
+    let progress = workspace.load_progress().ok();
+    let char_key = workspace.active_character_key().ok();
+    let mut linked = progress
+        .as_ref()
+        .zip(char_key.as_deref())
+        .and_then(|(p, key)| p.linked_characters.get(key).cloned());
+    if let Some(ref mut ch) = linked {
+        wayofexile_core::import::regrade_linked_character(workspace.game(), ch, active.as_ref());
+    }
+    let mut friends = progress.map(|p| p.friends).unwrap_or_default();
+    for friend in &mut friends {
+        if let Some(ref mut ch) = friend.linked_character {
+            wayofexile_core::import::normalize_linked_character_art(workspace.game(), ch);
+        }
+    }
     let mut changed = false;
-    while let Err(Halt::Limited(wait)) = phases(&ctx, active.as_ref(), &mut changed) {
+    while let Err(Halt::Limited(wait)) = phases(
+        &ctx,
+        active.as_ref(),
+        linked.as_ref(),
+        &friends,
+        &mut changed,
+    ) {
         if changed {
             let _ = state::publish(app);
             changed = false;

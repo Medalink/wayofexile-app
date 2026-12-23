@@ -13,7 +13,7 @@ Each actor owns its own file (no mixed writes):
 - `journal.jsonl`: Append-only newline-delimited `LogEvent` records (privacy-clean: never stores global `#` or trade `$` chat or server IPs). Local party (`%`), guild (`&`), and whisper (`@From` / `@To`) chat messages stay strictly on this machine, are excluded from `vetting.jsonl` and `vetting-report.json`, and are never uploaded. Other players' names appear only in level-up, death, `/whois`, joined/left-the-area, and local chat records, stay on this machine, and are never uploaded.
 - `vetting.jsonl`: Append-only `VettingEntry` records (matched gameplay signal categories + unmatched `: ` system lines for beta testing on new patches; all chat channels and instance server lines are excluded).
 - `upload-state.json`: `UploadState` (`server`, `installId`, `token`, `linked`, `accountName`, `lastPayloadHash`, `lastSyncMs`, `totalUploads`, `log`; credentials clear automatically when switching servers and `token` is never returned over IPC).
-- `progress.json`: `ProgressState` (`selectedBuildId`, `pinnedCharacter`, `tickedStepIds`, `untickedSteps`, `claimedBonuses`, `atlasCounts`, `manualLevelOverride`, `recentKeys`, `friends`, `guilds`).
+- `progress.json`: `ProgressState` (`selectedBuildId`, `pinnedCharacter`, `tickedStepIds`, `untickedSteps`, `claimedBonuses`, `atlasCounts`, `atlasOverrides`, `manualLevelOverride`, `recentKeys`, `friends`, `guilds`).
 - `overlay.json`: `OverlayConfig` (`visible`, `editMode`, `opacity`, `snapGrid`, `widgets` map of `id -> { enabled, x, y, width, ignoreClicks }`, `layout`, `fittedHeight`). `x`/`y` are screen percentages of each widget's anchor: top-left for most, bottom-centre for `xp` and `xprisk`, bottom-left for `gems`, bottom-right for `gear`, top-right for `vendor` and `passive`. No default position sits in the middle of the screen (25–75% across, 15–85% down). `xprisk` (`x: 50, y: 99.6, width: 36`) aligns over PoE2's bottom-center 10-segment XP bar and shows only during endgame combat or in edit mode. `passive` (the next passive after a level-up: the last three nodes on your path and the next one, held 10 s after it lands) `bonus` (the campaign bonus when you enter its zone, held 20 s) and `trial` (open Trials of Ascendancy when an unascended character enters town, held 20 s) show only during their moment, or in edit mode. A level-up also animates the newly due gems and gear into the `gems` and `gear` strips. `gems`, `gear`, `item` and `vendor` take clicks by default; the `vendor` widget is a Copy Regex button shown in town. When `layout` is below the current layout (4), loading resets every widget's position to the defaults (preserving default `width` values such as `xprisk`'s `36`), keeps its on/off and click settings, and drops widgets that no longer exist. The first time the overlay is shown and `fittedHeight` is null, the app sets `fontScale` from the screen height (1440 logical px = 100%, rounded to 5, clamped to 75–150) and records that height in `fittedHeight`; it never refits after that. The height comes from `[DISPLAY] resolution_height` in `poe2_production_Config.ini` (divided by the Windows display scale) when the game is not in borderless windowed mode, otherwise from the primary monitor. A `fontScale` other than 100 counts as the player's own choice and is kept.
 - `art/`: Cached official PoE2 icons (`ggg/` trade data and signed URL index, `items/` cached `web.poecdn.com` PNGs) plus optional local overrides. Dark-masked zone banners live in `app/ui/art/zones/`; passive tree data and art are bundled in `app/ui/art/tree/` (`data.json`, `atlas.json`, WebP sheets) and read by the UI directly.
 - `builds/`: Imported builds (`.xml` PoB2 exports, `.build` Build Planner files, `.maxroll.json` Maxroll profiles) plus `cache/` (24h local cache for fetched Maxroll guides/planners, `poe.ninja` characters/PoBs, and `pobb.in` pastes).
@@ -105,8 +105,9 @@ Each actor owns its own file (no mixed writes):
     "filterLoadedId": "string | null",
     "filterLoadedOk": true,
     "rewardsEarned": ["+10% Cold Resistance"],
+    "autoAtlasCounts": { "Generic": 2 },
     "campaignBonuses": [
-      { "stopId": "G1_2", "group": "Act 1", "areaName": "Clearfell", "level": 2, "reward": "+10% Cold Resistance", "boss": "Beira of the Rotten Pack", "status": "earned | missed | upcoming", "autoDetected": true }
+      { "stopId": "G1_2", "group": "Act 1", "areaName": "Clearfell", "level": 2, "reward": "+10% Cold Resistance", "boss": "Beira of the Rotten Pack", "status": "earned | missed | upcoming", "autoDetected": true, "chosen": "string | undefined" }
     ],
     "ascensionTrials": [
       { "stopId": "G2_13", "areaName": "Trial of the Sekhemas", "group": "Act 2", "level": 22 }
@@ -195,6 +196,7 @@ Each actor owns its own file (no mixed writes):
     "untickedSteps": { "CharacterName": { "build-id": ["string"] } },
     "claimedBonuses": { "CharacterName": { "G1_11": true } },
     "atlasCounts": { "Generic": 0 },
+    "atlasOverrides": { "Generic": 4 },
     "manualLevelOverride": null,
     "recentKeys": ["string"],
     "customVendorRegexes": { "build-id": "\"movement speed|spirit\"" },
@@ -294,6 +296,7 @@ Each actor owns its own file (no mixed writes):
     "fetchedTsMs": 0,
     "passiveGraphIds": [44871],
     "passiveWeaponSets": { "44871": 1 },
+    "passiveVariantOverrides": { "52660": 51539 },
     "equippedItems": [
       {
         "slot": "Body Armours",
@@ -306,6 +309,7 @@ Each actor owns its own file (no mixed writes):
         "gradePct": 85,
         "verdict": "Upgrade",
         "artKey": "string | null",
+        "baseArtKey": "string | undefined",
         "quality": 20,
         "sockets": "S S",
         "properties": ["Armour: 450"],
@@ -375,6 +379,8 @@ A `suggested` vendor regex has two quoted groups, and the game shows only items 
 
 `activeBuild.steps[].autoTickReason` is an optional string omitted when `autoTicked` is `false` and present when `autoTicked` is `true` (for example `"Allocated"`, `"Equipped"`, `"Equipped · 1/2 supports"`, `"Equipped · 100%"`, or `"Close match · 60%"`). `progress.untickedSteps` maps each character key (or `"_default"` in waiting mode) to a map of build ID to step IDs manually unticked while auto-ticked.
 
+`linkedCharacter.equippedItems[].verdict` keeps the `ItemVerdict` enum (`Upgrade`, `Sidegrade`, `Keep`, `Low match`) over IPC; the Equipment paper doll and Equipment tooltip label equipped matches as `Matched`, `Partial`, `Weak`, and `Replace`. Modless non-unique guide steps are skipped when grading equipped items so base-only steps do not produce false `100%`/`0%` grades. `campaignBonuses[].chosen` is an optional label resolved from PoB2 `<Overrides><VariantOverride>` selections when available.
+
 `xpLost*`, `levelTimes[].xpLost*`, and `mapRuns[].xpLost*` represent the nominal 10% endgame death penalty per death (0% in campaign, safe areas, and at level 100). `Client.txt` does not log exact XP bar progress or Omen of Amelioration triggers, so in-game loss floors at 0% and excludes unlogged reductions. `projectedXpInLevel` floors at 0 on each death. Website upload payloads use dedicated `UploadMapRun` and `UploadLevelTime` structs that omit `xpLost` and `xpLostPct`.
 
 ## Tauri Commands
@@ -394,7 +400,7 @@ A `suggested` vendor regex has two quoted groups, and the game shows only items 
 - `tick_step(step_id: String, on: bool) -> AppSnapshot`
 - `tick_all_due() -> AppSnapshot`
 - `toggle_campaign_bonus(stop_id: String, claimed: bool) -> AppSnapshot` (marks or unmarks a campaign permanent bonus manually in `progress.json`)
-- `set_atlas(tree_id: String, delta: i32) -> AppSnapshot`
+- `set_atlas(tree_id: String, delta: i32) -> AppSnapshot` (starts from the effective count: `atlasOverrides[id]`, else non-zero saved `atlasCounts[id]`, else `run.autoAtlasCounts[id]`; saves the clamped result to both `atlasOverrides` and `atlasCounts`)
 - `set_manual_level(level: Option<u8>) -> AppSnapshot`
 - `set_pinned_character(name: Option<String>) -> AppSnapshot`
 - `select_character(name: String) -> AppSnapshot` (loads or creates a per-character profile with its own build, ticked steps, atlas counts, bonuses, `poe.ninja` link, passives, and manual level)

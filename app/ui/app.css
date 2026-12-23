@@ -360,14 +360,18 @@ body { margin: 0; background: var(--sd-canvas); overflow: hidden; }
 
 .jx-bonuses, .jx-maps { flex: none; }
 .jx-bonuses .jx-scrollrows, .jx-maps .jx-scrollrows { max-block-size: 240px; }
-.jx-bonus { display: grid; grid-template-columns: 44px minmax(0, 1fr); align-items: center; min-block-size: 48px; background: var(--sd-tone-1); }
+.jx-bonuses .jx-rows { display: flex; flex-direction: column; gap: 4px; }
+.jx-bonus { flex: none; display: flex; align-items: stretch; min-block-size: 48px; background: var(--sd-tone-1); }
+.jx-bonus .jx-cb { flex: none; align-self: center; }
 .jx-bonus[data-status="missed"] { box-shadow: inset 2px 0 0 var(--sd-pending); }
 .jx-bonus[data-status="earned"] .jx-txt b { color: var(--sd-fg-muted); }
-.jx-bonus .jx-hit { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 10px; align-items: center; padding: 6px 10px 6px 0; min-block-size: 48px; }
+.jx-bonus .jx-hit { flex: 1 1 auto; display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 6px 10px 6px 0; min-block-size: 48px; }
+.jx-bonus .jx-txt { flex: 1 1 auto; display: flex; flex-direction: column; gap: 2px; min-inline-size: 0; }
 .jx-bonus .jx-txt b, .jx-bonus .jx-txt > span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.jx-bonus .jx-txt > .jx-bonus-choices { display: grid; gap: 2px; white-space: normal; color: #ffcf6b; }
+.jx-bonus .jx-txt > .jx-bonus-choices { display: flex; flex-direction: column; gap: 2px; white-space: normal; overflow: visible; color: #ffcf6b; }
 .jx-bonus-choices > span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .jx-bonus[data-status="earned"] .jx-bonus-choices { color: var(--sd-fg-muted); }
+.jx-bonus .jx-hit > .sd-badge, .jx-bonus-meta { flex: none; }
 .jx-bonus-meta { display: inline-flex; align-items: center; gap: 6px; font-family: var(--sd-font-mono); font-size: var(--text-sm); color: var(--sd-fg-muted); white-space: nowrap; }
 .jx-maprun { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 10px; padding: 8px 10px; min-block-size: 48px; background: var(--sd-tone-1); }
 .jx-maprun[data-active="true"] { box-shadow: inset 2px 0 0 var(--sd-accent); }
@@ -1225,6 +1229,27 @@ span.pw-socket-art { inline-size: 80%; block-size: 80%; border-radius: 50%; back
 .eq-pos-belt .eq-slot-foot { position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .eq-pos-helmet .eq-art, .eq-pos-gloves .eq-art, .eq-pos-boots .eq-art { max-block-size: 56px; }
 .eq-flasks .eq-art { max-block-size: 46px; }
+.eq-flask-sprite {
+  position: relative;
+  display: inline-block;
+  overflow: hidden;
+  aspect-ratio: 128 / 258;
+  inline-size: auto;
+  block-size: 100%;
+  flex: 1 1 auto;
+  min-block-size: 0;
+  pointer-events: none;
+}
+.eq-flask-sprite img {
+  position: absolute;
+  inset-block: 0;
+  inline-size: 300%;
+  block-size: 100%;
+  max-inline-size: none;
+  pointer-events: none;
+}
+.eq-flask-liquid { inset-inline-start: -200%; }
+.eq-flask-frame { inset-inline-start: 0; }
 .eq-alt-ws .eq-art { max-inline-size: 48px; max-block-size: 48px; flex: none; }
 
 .eq-alt-body { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 10px; inline-size: 100%; text-align: start; }

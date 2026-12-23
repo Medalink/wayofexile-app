@@ -472,7 +472,7 @@ fn passive_plan_level(index: usize, total: usize, cap: u32) -> u8 {
     clamp_level(u32::try_from(level).unwrap_or(cap))
 }
 
-fn art_slug(prefix: &str, name: &str, ext: &str) -> Option<String> {
+pub fn art_slug(prefix: &str, name: &str, ext: &str) -> Option<String> {
     let mut slug = String::new();
     let mut dash = false;
     for ch in name.chars() {

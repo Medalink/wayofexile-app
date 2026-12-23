@@ -18,7 +18,28 @@ struct LogMark {
     len: u64,
 }
 
-fn sync(app: &AppHandle, mark: &mut Option<LogMark>, force: bool) {
+#[derive(Default, PartialEq, Eq)]
+struct ArtMark {
+    char_key: Option<String>,
+    build_id: Option<String>,
+    linked_ts_ms: Option<i64>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+enum Source {
+    Log,
+    Builds,
+    State,
+}
+
+fn sync(
+    app: &AppHandle,
+    mark: &mut Option<LogMark>,
+    art_mark: &mut Option<ArtMark>,
+    source: Source,
+    force: bool,
+) {
     let workspace = app.state::<Workspace>();
     let Ok(settings) = workspace.load_settings() else {
         return;
@@ -53,11 +74,27 @@ fn sync(app: &AppHandle, mark: &mut Option<LogMark>, force: bool) {
         if context_changed {
             pob_engine::trigger_background_calc(app);
         }
-        if let Ok(snapshot) = published
-            && let Some(level) = snapshot.run.level
-            && snapshot.linked_poeninja_url.is_some()
-        {
-            build_import::maybe_refresh_linked_on_level_up(app, level);
+        if let Ok(snapshot) = published {
+            let next_art = ArtMark {
+                char_key: after_char,
+                build_id: after_build,
+                linked_ts_ms: snapshot.linked_character.as_ref().map(|c| c.fetched_ts_ms),
+            };
+            let art_changed = art_mark.as_ref() != Some(&next_art);
+            if art_changed || source == Source::Builds {
+                let has_art_target = snapshot.active_build.is_some()
+                    || snapshot.linked_character.is_some()
+                    || !snapshot.progress.friends.is_empty();
+                *art_mark = Some(next_art);
+                if has_art_target {
+                    crate::art::trigger();
+                }
+            }
+            if let Some(level) = snapshot.run.level
+                && snapshot.linked_poeninja_url.is_some()
+            {
+                build_import::maybe_refresh_linked_on_level_up(app, level);
+            }
         }
     }
 }
@@ -92,7 +129,7 @@ mod windows_loop {
         CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects,
     };
 
-    use super::{ACTIVE, LogMark, sync};
+    use super::{ACTIVE, ArtMark, LogMark, Source, sync};
 
     const SETTLE: Duration = Duration::from_millis(250);
     const POLL_MS: u32 = 1_500;
@@ -101,12 +138,6 @@ mod windows_loop {
     const FAILED_WAIT: Duration = Duration::from_secs(1);
 
     static WAKE: OnceLock<usize> = OnceLock::new();
-
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Source {
-        Log,
-        Builds,
-    }
 
     fn watched_dirs(settings: &Settings) -> Vec<(Source, PathBuf)> {
         let mut dirs = Vec::new();
@@ -157,6 +188,7 @@ mod windows_loop {
 
     pub fn run(app: &AppHandle) {
         let mut mark: Option<LogMark> = None;
+        let mut art_mark: Option<ArtMark> = None;
         loop {
             let settings = app.state::<Workspace>().load_settings().unwrap_or_default();
             let mut notes: Vec<(Source, HANDLE)> = Vec::new();
@@ -172,7 +204,13 @@ mod windows_loop {
             let armed = notes.iter().any(|(source, _)| *source == Source::Log);
             let was_armed = ACTIVE.swap(armed, Ordering::AcqRel);
             let armed_at = Instant::now();
-            sync(app, &mut mark, was_armed != armed);
+            sync(
+                app,
+                &mut mark,
+                &mut art_mark,
+                Source::State,
+                was_armed != armed,
+            );
 
             let polling = armed && client_log_path(&settings).is_some_and(|log| log.is_file());
             let timeout = if polling {
@@ -191,7 +229,7 @@ mod windows_loop {
                 };
                 let index = result.wrapping_sub(WAIT_OBJECT_0) as usize;
                 if result == WAIT_TIMEOUT {
-                    sync(app, &mut mark, false);
+                    sync(app, &mut mark, &mut art_mark, Source::Log, false);
                     if missing && armed_at.elapsed() >= RECHECK {
                         break;
                     }
@@ -207,7 +245,13 @@ mod windows_loop {
                 std::thread::sleep(SETTLE);
                 // SAFETY: `note` is an open change notification from `notes`.
                 unsafe { FindNextChangeNotification(note) };
-                sync(app, &mut mark, source == Source::Builds);
+                sync(
+                    app,
+                    &mut mark,
+                    &mut art_mark,
+                    source,
+                    source == Source::Builds,
+                );
             }
             for (_, note) in notes {
                 // SAFETY: each notification was opened by watch_dir and is closed once, here.
@@ -228,6 +272,7 @@ fn run(app: &AppHandle) {
     const POLL: Duration = Duration::from_secs(2);
 
     let mut mark: Option<LogMark> = None;
+    let mut art_mark: Option<ArtMark> = None;
     loop {
         let armed = app
             .state::<Workspace>()
@@ -236,7 +281,13 @@ fn run(app: &AppHandle) {
                 settings.watch && client_log_path(&settings).is_some_and(|log| log.is_file())
             });
         let was_armed = ACTIVE.swap(armed, Ordering::AcqRel);
-        sync(app, &mut mark, was_armed != armed);
+        sync(
+            app,
+            &mut mark,
+            &mut art_mark,
+            Source::State,
+            was_armed != armed,
+        );
         std::thread::sleep(POLL);
     }
 }

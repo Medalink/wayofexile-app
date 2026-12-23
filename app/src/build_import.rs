@@ -664,6 +664,7 @@ fn save_poeninja_snapshot(
         .save_linked_character(char_key, linked, Some(xml), only_if_url_matches)
         .map_err(text)?;
     if saved {
+        art::trigger();
         crate::pob_engine::invalidate_state(app);
         let snap = publish(app)?;
         crate::pob_engine::trigger_background_calc(app);
