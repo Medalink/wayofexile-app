@@ -7,7 +7,7 @@ use std::time::UNIX_EPOCH;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{Error, Result};
-use crate::model::{LogEvent, UnmatchedLine, VettingEntry};
+use crate::model::{LogEvent, LogEventKind, UnmatchedLine, VettingEntry};
 use crate::parser::{self, ParsedLine};
 use crate::reducer;
 use crate::store::{self, Paths};
@@ -144,6 +144,9 @@ fn vetting_additions(
     }
     let mut additions = Vec::new();
     for event in events {
+        if matches!(event.kind, LogEventKind::ChatMessage { .. }) {
+            continue;
+        }
         let (key, sample) = reducer::signal_of(&event.kind);
         if seen_signals.insert((key.to_owned(), sample.clone())) {
             additions.push(VettingEntry::Signal {
@@ -203,10 +206,17 @@ pub(crate) fn ingest_with_events(
     state.log_path = Some(path_text);
     state.byte_offset = batch.new_offset;
     state.file_len = meta.len();
-    if let Some(last) = batch.events.last() {
+    if let Some(last) = batch
+        .events
+        .iter()
+        .rev()
+        .find(|event| !matches!(event.kind, LogEventKind::ChatMessage { .. }))
+    {
         state.last_line_ts = last.ts_ms;
         let (kind, text) = reducer::describe(&last.kind);
         state.last_line_text = format!("{} {kind} {text}", last.ts);
+    } else if let Some(last) = batch.events.last() {
+        state.last_line_ts = state.last_line_ts.max(last.ts_ms);
     }
     if let Some(offset) = batch
         .last_stamped_ts

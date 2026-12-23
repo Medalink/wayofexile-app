@@ -20,6 +20,7 @@ pub struct UploadGroups {
     pub deaths: bool,
     pub rewards: bool,
     pub builds: bool,
+    pub gear: bool,
 }
 
 impl Default for UploadGroups {
@@ -31,6 +32,7 @@ impl Default for UploadGroups {
             deaths: true,
             rewards: true,
             builds: false,
+            gear: false,
         }
     }
 }
@@ -161,6 +163,29 @@ pub enum ChatCommandKind {
     Remaining,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ChatChannel {
+    Party,
+    Guild,
+    Whisper,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatMessage {
+    pub ts_ms: i64,
+    pub ts: String,
+    pub channel: ChatChannel,
+    pub sender: String,
+    #[serde(default)]
+    pub guild_tag: Option<String>,
+    pub text: String,
+    pub outgoing: bool,
+    #[serde(default)]
+    pub links: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(
     tag = "type",
@@ -237,6 +262,14 @@ pub enum LogEventKind {
     PlayerPresence {
         name: String,
         joined: bool,
+    },
+    ChatMessage {
+        channel: ChatChannel,
+        sender: String,
+        #[serde(default)]
+        guild_tag: Option<String>,
+        text: String,
+        outgoing: bool,
     },
 }
 
@@ -343,6 +376,8 @@ pub struct PartyMember {
     pub deaths: u32,
     pub in_area: bool,
     pub last_seen_ts: String,
+    #[serde(default)]
+    pub guild_tag: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -474,6 +509,8 @@ pub struct RunState {
     pub map_runs: Vec<MapRun>,
     #[serde(default)]
     pub party: Vec<PartyMember>,
+    #[serde(default)]
+    pub chat_messages: Vec<ChatMessage>,
     #[serde(default)]
     pub maps_completed: u32,
     #[serde(default)]
@@ -786,6 +823,85 @@ pub struct CharacterSummary {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
+pub struct FriendWebStats {
+    pub slug: String,
+    pub account_name: Option<String>,
+    pub class_name: Option<String>,
+    pub ascendancy: Option<String>,
+    pub level: Option<u8>,
+    pub patch: Option<String>,
+    pub area_name: Option<String>,
+    pub xp_per_hour: Option<u64>,
+    pub deaths: Option<u32>,
+    pub maps_completed: Option<u32>,
+    pub map_avg_secs: Option<u64>,
+    pub bonuses_earned: Option<u32>,
+    pub bonuses_total: Option<u32>,
+    pub build_name: Option<String>,
+    pub build_source_url: Option<String>,
+    pub shared_groups: Vec<String>,
+    pub last_synced_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct FriendProfile {
+    pub id: String,
+    pub name: String,
+    pub aliases: Vec<String>,
+    pub note: Option<String>,
+    pub guild_tag: Option<String>,
+    pub web_slug: Option<String>,
+    pub source_url: Option<String>,
+    pub web_stats: Option<FriendWebStats>,
+    pub linked_character: Option<LinkedCharacter>,
+    pub pob_summary: Option<PobCalcSummary>,
+    #[serde(default)]
+    pub gear_from_web: bool,
+    pub added_ts_ms: i64,
+    pub last_synced_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct GuildMemberSummary {
+    pub member_id: Option<u64>,
+    pub account_name: Option<String>,
+    pub role: String,
+    pub joined_at: Option<String>,
+    pub character_name: Option<String>,
+    pub character_slug: Option<String>,
+    pub class_name: Option<String>,
+    pub ascendancy: Option<String>,
+    pub level: Option<u8>,
+    pub area_name: Option<String>,
+    pub maps_completed: Option<u32>,
+    pub deaths: Option<u32>,
+    pub build_name: Option<String>,
+    pub dps: Option<f64>,
+    pub dps_label: Option<String>,
+    pub ehp: Option<f64>,
+    pub last_synced_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct GuildSummary {
+    pub slug: String,
+    pub name: String,
+    pub tag: Option<String>,
+    pub description: Option<String>,
+    pub role: Option<String>,
+    pub remote: bool,
+    pub member_count: u32,
+    pub character_count: u32,
+    pub invite_code: Option<String>,
+    pub members: Vec<GuildMemberSummary>,
+    pub synced_ts_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct ProgressState {
     #[serde(alias = "selectedBuildPath")]
     pub selected_build_id: Option<String>,
@@ -806,6 +922,10 @@ pub struct ProgressState {
     pub poeninja_links: BTreeMap<String, String>,
     pub linked_characters: BTreeMap<String, LinkedCharacter>,
     pub manual_passive_nodes: BTreeMap<String, BTreeMap<u32, bool>>,
+    #[serde(default)]
+    pub friends: Vec<FriendProfile>,
+    #[serde(default)]
+    pub guilds: Vec<GuildSummary>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

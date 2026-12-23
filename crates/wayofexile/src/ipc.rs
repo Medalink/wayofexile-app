@@ -262,6 +262,42 @@ commands! {
     }
     Snapshot "clear_manual_passives" (host, _args) { done(host.ws.clear_manual_passives()) }
     Snapshot "unlink_poeninja_character" (host, _args) { done(host.ws.unlink_poeninja_character()) }
+    Snapshot "upsert_friend" (host, args) {
+        done(host.ws.upsert_friend(
+            &arg!(args, "name", String),
+            arg!(args, "note", Option<String>),
+            arg!(args, "webSlug", Option<String>),
+            arg!(args, "sourceUrl", Option<String>),
+            arg!(args, "guildTag", Option<String>),
+        ))
+    }
+    Snapshot "remove_friend" (host, args) {
+        done(host.ws.remove_friend(&arg!(args, "id", String)))
+    }
+    Snapshot "add_local_guild_member" (host, args) {
+        done(host.ws.add_local_guild_member(
+            &arg!(args, "slug", String),
+            &arg!(args, "charName", String),
+            arg!(args, "role", Option<String>),
+        ))
+    }
+    Snapshot "remove_guild_member" (host, args) {
+        let slug = arg!(args, "slug", String);
+        let is_remote = host
+            .ws
+            .load_progress()
+            .map_err(text)?
+            .guilds
+            .iter()
+            .find(|entry| entry.slug.eq_ignore_ascii_case(slug.trim()))
+            .is_some_and(|entry| entry.remote);
+        if is_remote {
+            return desktop_only("Removing a synced guild member");
+        }
+        let char_name = arg!(args, "charName", Option<String>)
+            .ok_or_else(|| "argument charName is missing or invalid".to_owned())?;
+        done(host.ws.remove_local_guild_member(&slug, &char_name))
+    }
     Desktop "discover_paths" (_host, _args) { val!(DiscoveredPaths::default()) }
     Desktop "grade_clipboard" (_host, _args) { Ok(Value::Null) }
     Desktop "copy_text" (_host, _args) { Ok(Value::Null) }
@@ -280,6 +316,14 @@ commands! {
     Desktop "pob_calc" (_host, _args) { desktop_only("PoB2 calculation engine") }
     Desktop "pob_compare_item" (_host, _args) { desktop_only("PoB2 item comparison") }
     Desktop "install_pob_runtime" (_host, _args) { desktop_only("Installing PoB2 runtime") }
+    Desktop "refresh_friend" (_host, _args) { desktop_only("Refreshing a friend profile") }
+    Desktop "import_friend_source" (_host, _args) { desktop_only("Importing a friend build") }
+    Desktop "sync_guilds" (_host, _args) { desktop_only("Syncing guilds") }
+    Desktop "create_guild" (_host, _args) { desktop_only("Creating a guild") }
+    Desktop "join_guild" (_host, _args) { desktop_only("Joining a guild") }
+    Desktop "rotate_guild_invite" (_host, _args) { desktop_only("Rotating a guild invite code") }
+    Desktop "leave_guild" (_host, _args) { desktop_only("Leaving a guild") }
+    Desktop "fetch_guild_roster" (_host, _args) { desktop_only("Fetching a guild roster") }
     Desktop "runtime_stats" (_host, _args) { desktop_only("Process statistics") }
 }
 

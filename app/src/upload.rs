@@ -9,12 +9,12 @@ use serde::de::DeserializeOwned;
 use serde_json::json;
 use tauri::{AppHandle, Emitter, Manager};
 use wayofexile_core::upload::{
-    UploadLogEntry, UploadState, UploadStatusView, build_payload, enabled_group_keys,
-    normalized_server, payload_hash, validate_server,
+    DEFAULT_SERVER, UploadLogEntry, UploadState, UploadStatusView, build_payload_with_pob,
+    enabled_group_keys, normalized_server, payload_hash, validate_server,
 };
 use wayofexile_core::{Workspace, store};
 
-use crate::state;
+use crate::{pob_engine, state};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_RESPONSE_BYTES: usize = 256 * 1024;
@@ -110,6 +110,40 @@ fn client_for(url: &str) -> Option<&'static Client> {
     } else {
         REMOTE.get_or_init(|| build_client(false)).as_ref()
     }
+}
+
+pub(crate) fn api_client_for(url: &str) -> Option<&'static Client> {
+    client_for(url)
+}
+
+pub(crate) fn server_and_creds_optional(
+    workspace: &Workspace,
+) -> (String, Option<(String, String)>) {
+    let cfg = workspace
+        .load_settings()
+        .map(|settings| settings.upload)
+        .unwrap_or_default();
+    let server = validate_server(&cfg.server).unwrap_or_else(|_| DEFAULT_SERVER.to_owned());
+    let creds = if cfg.enabled {
+        let mut disk = load_state(workspace);
+        disk.reset_for_server(&server);
+        match (disk.install_id, disk.token) {
+            (Some(id), Some(token)) if !id.is_empty() && !token.is_empty() => Some((id, token)),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    (server, creds)
+}
+
+pub(crate) async fn ensure_registered_creds(
+    workspace: &Workspace,
+    server: &str,
+) -> Result<(String, String), String> {
+    let _op = op_lock().lock().await;
+    let (_, id, token) = ensure_registered(workspace, server).await?;
+    Ok((id, token))
 }
 
 fn load_state(workspace: &Workspace) -> UploadState {
@@ -580,7 +614,8 @@ async fn sync_internal(app: &AppHandle, force: bool) -> Result<(), String> {
             return Err(err);
         }
     };
-    let payload = build_payload(&snapshot, &cfg.groups);
+    let pob_calc = pob_engine::current_calc_summary(app);
+    let payload = build_payload_with_pob(&snapshot, &cfg.groups, pob_calc.as_ref());
     let body = match serde_json::to_string(&payload) {
         Ok(json) => json,
         Err(err) => {

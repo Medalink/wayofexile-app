@@ -9,6 +9,7 @@ import { createGemJourney } from "./journey.js";
 import { createTreeController } from "./tree.js";
 import { loadTreeModel, treeSpriteUrl } from "./tree-loader.js";
 import { ascendancyIdFor } from "./tree-model.js";
+import { createGroupController, findFriendByName, primaryDpsOf, dpsLabelOf } from "./group.js";
 
 const PITCH = 124;
 const LANES = [
@@ -28,8 +29,9 @@ const GROUPS = [
   ["deaths", "Deaths"],
   ["rewards", "Rewards & bonuses"],
   ["builds", "Builds"],
+  ["gear", "Gear, passives and PoB2 stats"],
 ];
-const VIEWS = ["journey", "stats", "tree", "gear", "filter", "overlay", "vetting", "settings"];
+const VIEWS = ["journey", "stats", "tree", "gear", "group", "filter", "overlay", "vetting", "settings"];
 const SUBVIEWS = {
   vetting: ["signals", "grader", "log"],
   settings: ["general", "sync", "updates"],
@@ -77,6 +79,7 @@ let pobOptions = { skillGroup: null, weaponSet: null, bossMode: null };
 let eqWs = 1;
 let eqTooltipPinned = false;
 let eqTooltipAnchor = null;
+let eqHoverAnchor = null;
 let eqHoverTimer = 0;
 
 const journey = $("journey");
@@ -87,6 +90,16 @@ const detail = $("jx-detail");
 const hovertip = $("jx-hovertip");
 const eqTooltip = $("eq-tooltip");
 const treeCtrl = createTreeController({ call, applySnapshot, toast });
+const groupCtrl = createGroupController({
+  call,
+  applySnapshot,
+  toast,
+  renderPaperDoll,
+  renderSkillsDpsInto,
+  pobResChip,
+  treeCtrl,
+  hideEqTooltip,
+});
 let hoverTimer = 0;
 
 const OVERLAY_THEMES = [
@@ -365,6 +378,7 @@ function fillDetail() {
         type: "button",
         onclick: () => {
           if (detail.matches(":popover-open")) detail.hidePopover();
+          treeCtrl.setInspectTarget(null);
           location.hash = "#tree";
           treeCtrl.focusNode(step.passiveGraphId);
         },
@@ -1878,28 +1892,53 @@ function renderStats() {
 
   const party = run.party ?? [];
   setText($("rs-party-meta"), `${party.length} ${party.length === 1 ? "member" : "members"}`);
-  const partySig = JSON.stringify(party);
+  const partySig = JSON.stringify(party.map((member) => {
+    const f = findFriendByName(snap, member.name);
+    return [member, f?.id, f?.guildTag, f?.webStats?.level, f?.webStats?.areaName, f?.webStats?.xpPerHour, primaryDpsOf(f?.pobSummary), f?.pobSummary?.ehp];
+  }));
   renderIf("stats-party", partySig, () => {
     $("rs-party-table").replaceChildren(statTable(
       [
-        { label: "Name" },
-        { label: "Class" },
-        { label: "Level", num: true },
-        { label: "Deaths", num: true },
+        { label: "Player" },
+        { label: "Class / Level" },
+        { label: "PoB2 / Web" },
         { label: "Presence" },
+        { label: "Deaths", num: true },
         { label: "Last seen", num: true },
+        { label: "Actions" },
       ],
-      party.map((member) => ({
-        active: member.inArea,
-        cols: [
-          member.name,
-          member.class ?? "-",
-          finite(member.level) ? String(member.level) : "-",
-          member.deaths > 0 ? h("span", { class: "st-danger" }, String(member.deaths)) : "0",
-          h("span", { class: "sd-badge", dataset: { tone: member.inArea ? "success" : "neutral" } }, member.inArea ? "In area" : "Away"),
-          member.lastSeenTs || "-",
-        ],
-      })),
+      party.map((member) => {
+        const friend = findFriendByName(snap, member.name);
+        const ws = friend?.webStats;
+        const pob = friend?.pobSummary;
+        const tag = member.guildTag || friend?.guildTag || null;
+        const cls = ws?.ascendancy || ws?.className || member.class || "-";
+        const lvl = ws?.level ?? (finite(member.level) ? member.level : null);
+        const clsLvl = lvl != null ? `${cls} · Lv ${lvl}` : cls;
+        const pobText = pob ? `${compact(primaryDpsOf(pob))} ${dpsLabelOf(pob)}${finite(pob.ehp) && pob.ehp > 0 ? ` · ${compact(pob.ehp)} EHP` : ""}` : "";
+        const webText = ws ? [ws.areaName, finite(ws.xpPerHour) ? `${compact(ws.xpPerHour)} XP/h` : null].filter(Boolean).join(" · ") : "";
+        const hasInspect = Boolean(friend && (friend.linkedCharacter || friend.webStats || friend.pobSummary));
+        return {
+          active: member.inArea,
+          cols: [
+            h("span", { class: "st-party-player" },
+              h("b", null, member.name),
+              tag ? h("span", { class: "gp-guild-tag" }, `<${tag}>`) : null,
+              friend ? h("span", { class: "sd-badge", dataset: { tone: "accent" } }, "Friend") : null),
+            clsLvl,
+            pobText || webText || "-",
+            h("span", { class: "sd-badge", dataset: { tone: member.inArea ? "success" : "neutral" } }, member.inArea ? "In area" : "Away"),
+            member.deaths > 0 ? h("span", { class: "st-danger" }, String(member.deaths)) : "0",
+            member.lastSeenTs || "-",
+            h("div", { class: "gp-table-actions" },
+              hasInspect
+                ? h("button", { class: "sd-btn sd-btn-primary sd-btn-sm", type: "button", onclick: () => groupCtrl.inspectFriend(friend.id) }, "Inspect")
+                : !friend
+                  ? h("button", { class: "sd-btn sd-btn-sm", type: "button", onclick: () => groupCtrl.addFriendQuick({ name: member.name, guildTag: tag }) }, "Add friend")
+                  : h("button", { class: "sd-btn sd-btn-sm", type: "button", onclick: () => groupCtrl.inspectFriend(friend.id) }, "Open")),
+          ],
+        };
+      }),
       "No party members seen this session",
     ));
   });
@@ -2284,9 +2323,11 @@ function renderJourneyPobBar() {
   });
 }
 
-function hideEqTooltip(force = false) {
+function hideEqTooltip(force = false, scope = null) {
+  if (scope && ((eqTooltipAnchor && !scope.contains(eqTooltipAnchor)) || (!eqTooltipAnchor && eqHoverAnchor && !scope.contains(eqHoverAnchor)))) return;
   clearTimeout(eqHoverTimer);
   eqHoverTimer = 0;
+  eqHoverAnchor = null;
   if (!eqTooltip) return;
   if (eqTooltipPinned && !force) return;
   eqTooltipPinned = false;
@@ -2385,9 +2426,14 @@ function showEqTooltip(spec, anchor, pin = false) {
       hideEqTooltip(true);
       return;
     }
+    eqHoverAnchor = null;
     open();
   } else {
-    eqHoverTimer = setTimeout(open, 70);
+    eqHoverAnchor = anchor;
+    eqHoverTimer = setTimeout(() => {
+      eqHoverAnchor = null;
+      open();
+    }, 70);
   }
 }
 
@@ -2402,7 +2448,7 @@ function switchEquipmentWeaponSet(ws) {
   }
 }
 
-function eqSlotButton({ slot, shortLabel, posClass, size = "wide", item = null, guideStep = null, altWs = null }) {
+function eqSlotButton({ slot, shortLabel, posClass, size = "wide", item = null, guideStep = null, altWs = null, onSwitchWs = switchEquipmentWeaponSet }) {
   const isEquipped = Boolean(item);
   const gradeTone = item?.verdict === "Upgrade" ? "success" : item?.verdict === "Low match" ? "danger" : "pending";
   const hasGrade = isEquipped && item.verdict && finite(item.gradePct);
@@ -2428,7 +2474,7 @@ function eqSlotButton({ slot, shortLabel, posClass, size = "wide", item = null, 
     onblur: () => hideEqTooltip(false),
     onclick: (event) => {
       if (altWs != null) {
-        switchEquipmentWeaponSet(altWs);
+        onSwitchWs(altWs);
         return;
       }
       if (!isEquipped && !guideStep) return;
@@ -2721,6 +2767,7 @@ async function refreshPobStatus() {
     renderJourneyPobBar();
     if (snap && game) gemJourney.update(snap, game, pobStatus?.calc ?? null);
     if (snap) {
+      groupCtrl.update(snap, pobStatus?.calc ?? null);
       renderGear();
       renderSettings();
     } else {
@@ -2751,6 +2798,7 @@ async function runPobCalc(patch = {}) {
     renderJourneyPobBar();
     if (snap && game) gemJourney.update(snap, game, pobStatus?.calc ?? null);
     if (snap) {
+      groupCtrl.update(snap, pobStatus?.calc ?? null);
       renderGear();
       renderSettings();
     } else {
@@ -2760,9 +2808,16 @@ async function runPobCalc(patch = {}) {
 }
 
 function renderSkillsDps(linked, calc, activeBuild, level) {
-  const totalsEl = $("gr-skills-totals");
-  const skillsEl = $("gr-skills");
-  const missingEl = $("gr-skills-missing");
+  renderSkillsDpsInto({
+    totalsEl: $("gr-skills-totals"),
+    skillsEl: $("gr-skills"),
+    missingEl: $("gr-skills-missing"),
+    metaEl: $("gr-skills-meta"),
+  }, linked, calc, activeBuild, level, { interactive: true, sigPrefix: "gear" });
+}
+
+function renderSkillsDpsInto({ totalsEl, skillsEl, missingEl, metaEl }, linked, calc, activeBuild, level, { interactive = true, sigPrefix = "gear" } = {}) {
+  if (!skillsEl) return;
   const skillsDps = calc?.skillsDps ?? [];
   const equippedSkills = linked?.equippedSkills ?? [];
   const compareToGuide = Boolean(linked && activeBuild);
@@ -2845,15 +2900,17 @@ function renderSkillsDps(linked, calc, activeBuild, level) {
   }
 
   const inGuideCount = merged.filter((s) => s.inGuide).length;
-  setText($("gr-skills-meta"), merged.length
-    ? (compareToGuide ? `${inGuideCount} of ${merged.length} match guide` : `${merged.length} skill groups`)
-    : "");
+  if (metaEl) {
+    setText(metaEl, merged.length
+      ? (compareToGuide ? `${inGuideCount} of ${merged.length} match guide` : `${merged.length} skill groups`)
+      : "");
+  }
 
   const showTotals = Boolean(calc && (skillsDps.length > 0 || (calc.combinedDps ?? 0) > 0 || (calc.fullDps ?? 0) > 0));
-  totalsEl.hidden = !showTotals;
-  if (showTotals) {
+  if (totalsEl) totalsEl.hidden = !showTotals;
+  if (totalsEl && showTotals) {
     const totalsSig = JSON.stringify([calc.fullDps, calc.totalGemDps, Boolean(calc.totalGemDpsIncomplete), calc.activeSkillName, calc.combinedDps, inGuideCount, merged.length, compareToGuide]);
-    renderIf("gear-skills-totals", totalsSig, () => {
+    renderIf(`${sigPrefix}-skills-totals`, totalsSig, () => {
       const cells = [];
       if (finite(calc.fullDps) && calc.fullDps > 0) {
         cells.push(h("div", { class: "gr-total-item" }, h("span", null, "Full DPS"), h("b", null, compact(calc.fullDps))));
@@ -2872,7 +2929,7 @@ function renderSkillsDps(linked, calc, activeBuild, level) {
     });
   }
 
-  renderIf("gear-skills", JSON.stringify([merged, compareToGuide]), () => {
+  const drawSkills = () => {
     skillsEl.replaceChildren(...(merged.length
       ? merged.map((row) => {
           const metaParts = [row.level ? `Lv ${row.level}` : null, row.quality ? `${row.quality}% Q` : null].filter(Boolean).join(" · ");
@@ -2931,7 +2988,7 @@ function renderSkillsDps(linked, calc, activeBuild, level) {
               guideBadge),
             supportChips.length ? h("div", { class: "gr-supports" }, ...supportChips) : h("span", { class: "gr-item-sub" }, "No linked supports"));
 
-          if (row.hasPob && finite(row.pobIndex) && row.pobIndex > 0) {
+          if (interactive && row.hasPob && finite(row.pobIndex) && row.pobIndex > 0) {
             return h("button", {
               type: "button",
               class: "gr-skill",
@@ -2942,24 +2999,28 @@ function renderSkillsDps(linked, calc, activeBuild, level) {
           return h("article", { class: "gr-skill", dataset: { active: String(row.active) } }, main, dpsCell);
         })
       : [h("p", { class: "pw-empty" }, "No active skill groups found in character snapshot.")]));
-  });
+  };
+  if (interactive) renderIf(`${sigPrefix}-skills`, JSON.stringify([merged, compareToGuide]), drawSkills);
+  else drawSkills();
 
-  const currentLevel = finite(level) ? level : null;
-  const missingSteps = (activeBuild?.steps ?? []).filter((step) =>
-    step.kind === "skill"
-    && (currentLevel == null || step.level <= currentLevel)
-    && !matchedNames.has(normKey(step.title)));
-  missingEl.hidden = missingSteps.length === 0 || !compareToGuide;
-  if (!missingEl.hidden) {
-    renderIf("gear-skills-missing", JSON.stringify(missingSteps.map((s) => [s.id, s.title, s.level])), () => {
-      missingEl.replaceChildren(
-        h("h4", null, `Missing from guide (${missingSteps.length})`),
-        h("div", { class: "gr-missing-list" }, ...missingSteps.map((step) => h("div", { class: "gr-missing-card" },
-          artTile(step.artKey, "bolt", "gr-gem-ico"),
-          h("div", null,
-            h("b", null, step.title),
-            h("span", null, `Lv ${step.level}${(step.supports ?? []).length ? ` · ${step.supports.map((s) => s.name).join(", ")}` : ""}`))))));
-    });
+  if (missingEl) {
+    const currentLevel = finite(level) ? level : null;
+    const missingSteps = (activeBuild?.steps ?? []).filter((step) =>
+      step.kind === "skill"
+      && (currentLevel == null || step.level <= currentLevel)
+      && !matchedNames.has(normKey(step.title)));
+    missingEl.hidden = missingSteps.length === 0 || !compareToGuide;
+    if (!missingEl.hidden) {
+      renderIf(`${sigPrefix}-skills-missing`, JSON.stringify(missingSteps.map((s) => [s.id, s.title, s.level])), () => {
+        missingEl.replaceChildren(
+          h("h4", null, `Missing from guide (${missingSteps.length})`),
+          h("div", { class: "gr-missing-list" }, ...missingSteps.map((step) => h("div", { class: "gr-missing-card" },
+            artTile(step.artKey, "bolt", "gr-gem-ico"),
+            h("div", null,
+              h("b", null, step.title),
+              h("span", null, `Lv ${step.level}${(step.supports ?? []).length ? ` · ${step.supports.map((s) => s.name).join(", ")}` : ""}`))))));
+      });
+    }
   }
 }
 
@@ -3000,7 +3061,7 @@ function renderGear() {
   }
 
   if (!linked) {
-    hideEqTooltip(true);
+    hideEqTooltip(true, $("gr-items"));
     setText(badge, "Not loaded");
     setData(badge, "tone", "neutral");
     summary.hidden = true;
@@ -3047,95 +3108,106 @@ function renderGear() {
   const charLevel = finite(linked.level) ? linked.level : (finite(snap.run?.level) ? snap.run.level : null);
   const itemsSig = JSON.stringify([eqWs, hasSet3, items, activeBuild?.id ?? null, charLevel]);
   renderIf("gear-items", itemsSig, () => {
-    hideEqTooltip(true);
-    const byKey = new Map();
-    const jewels = [];
-    const altWeapons = [];
-    const extraItems = [];
-    const weapon1ByWs = new Map();
-    const weapon2ByWs = new Map();
-    const dollKeys = new Set(["helmet", "amulet", "ring1", "bodyarmour", "ring2", "ring3", "gloves", "belt", "boots", "flask1", "flask2", "charm1", "charm2", "charm3"]);
-
-    for (const item of items) {
-      const key = baseSlotKey(item.slot);
-      if (/^jewel/i.test(item.slot)) {
-        jewels.push(item);
-        continue;
-      }
-      const ws = weaponSetOfSlot(item.slot);
-      if (ws != null && (key === "weapon1" || key === "weapon2")) {
-        const map = key === "weapon1" ? weapon1ByWs : weapon2ByWs;
-        if (!map.has(ws)) {
-          map.set(ws, item);
-          if (ws !== eqWs) altWeapons.push({ item, ws });
-          continue;
-        }
-      }
-      if (dollKeys.has(key) && !byKey.has(key)) {
-        byKey.set(key, item);
-        continue;
-      }
-      extraItems.push(item);
-    }
-
-    const w1Item = weapon1ByWs.get(eqWs) ?? null;
-    const w2Item = weapon2ByWs.get(eqWs) ?? null;
-    const ring3Item = byKey.get("ring3") ?? null;
-    const ring3Guide = guideStepForSlot("Ring 3", activeBuild, charLevel);
-    const showRing3 = Boolean(ring3Item || ring3Guide);
-
-    const w1Label = eqWs === 1 ? "Weapon 1" : `Weapon 1 (Set ${eqWs})`;
-    const w2Label = eqWs === 1 ? "Weapon 2" : `Weapon 2 (Set ${eqWs})`;
-
-    const dollNodes = [
-      eqSlotButton({ slot: w1Label, shortLabel: eqWs === 1 ? "Weapon 1" : `W1 (Set ${eqWs})`, posClass: "eq-pos-weapon1", item: w1Item, guideStep: w1Item ? null : guideStepForSlot(w1Label, activeBuild, charLevel) }),
-      eqSlotButton({ slot: "Helmet", posClass: "eq-pos-helmet", item: byKey.get("helmet") ?? null, guideStep: byKey.has("helmet") ? null : guideStepForSlot("Helmet", activeBuild, charLevel) }),
-      eqSlotButton({ slot: w2Label, shortLabel: eqWs === 1 ? "Weapon 2" : `W2 (Set ${eqWs})`, posClass: "eq-pos-weapon2", item: w2Item, guideStep: w2Item ? null : guideStepForSlot(w2Label, activeBuild, charLevel) }),
-      eqSlotButton({ slot: "Amulet", shortLabel: "Amulet", posClass: "eq-pos-amulet", size: "1x1", item: byKey.get("amulet") ?? null, guideStep: byKey.has("amulet") ? null : guideStepForSlot("Amulet", activeBuild, charLevel) }),
-      eqSlotButton({ slot: "Ring 1", shortLabel: "Ring 1", posClass: "eq-pos-ring1", size: "1x1", item: byKey.get("ring1") ?? null, guideStep: byKey.has("ring1") ? null : guideStepForSlot("Ring 1", activeBuild, charLevel) }),
-      eqSlotButton({ slot: "Body Armour", posClass: "eq-pos-body", item: byKey.get("bodyarmour") ?? null, guideStep: byKey.has("bodyarmour") ? null : guideStepForSlot("Body Armour", activeBuild, charLevel) }),
-      eqSlotButton({ slot: "Ring 2", shortLabel: "Ring 2", posClass: "eq-pos-ring2", size: "1x1", item: byKey.get("ring2") ?? null, guideStep: byKey.has("ring2") ? null : guideStepForSlot("Ring 2", activeBuild, charLevel) }),
-      showRing3 ? eqSlotButton({ slot: "Ring 3", shortLabel: "Ring 3", posClass: "eq-pos-ring3", size: "1x1", item: ring3Item, guideStep: ring3Item ? null : ring3Guide }) : null,
-      eqSlotButton({ slot: "Gloves", posClass: "eq-pos-gloves", item: byKey.get("gloves") ?? null, guideStep: byKey.has("gloves") ? null : guideStepForSlot("Gloves", activeBuild, charLevel) }),
-      eqSlotButton({ slot: "Belt", posClass: "eq-pos-belt", item: byKey.get("belt") ?? null, guideStep: byKey.has("belt") ? null : guideStepForSlot("Belt", activeBuild, charLevel) }),
-      eqSlotButton({ slot: "Boots", posClass: "eq-pos-boots", item: byKey.get("boots") ?? null, guideStep: byKey.has("boots") ? null : guideStepForSlot("Boots", activeBuild, charLevel) }),
-    ].filter(Boolean);
-
-    const flasksNodes = [
-      eqSlotButton({ slot: "Flask 1", shortLabel: "Life", posClass: "", size: "1x1", item: byKey.get("flask1") ?? null, guideStep: byKey.has("flask1") ? null : guideStepForSlot("Flask 1", activeBuild, charLevel) }),
-      eqSlotButton({ slot: "Charm 1", shortLabel: "Charm 1", posClass: "", size: "1x1", item: byKey.get("charm1") ?? null, guideStep: byKey.has("charm1") ? null : guideStepForSlot("Charm 1", activeBuild, charLevel) }),
-      eqSlotButton({ slot: "Charm 2", shortLabel: "Charm 2", posClass: "", size: "1x1", item: byKey.get("charm2") ?? null, guideStep: byKey.has("charm2") ? null : guideStepForSlot("Charm 2", activeBuild, charLevel) }),
-      eqSlotButton({ slot: "Charm 3", shortLabel: "Charm 3", posClass: "", size: "1x1", item: byKey.get("charm3") ?? null, guideStep: byKey.has("charm3") ? null : guideStepForSlot("Charm 3", activeBuild, charLevel) }),
-      eqSlotButton({ slot: "Flask 2", shortLabel: "Mana", posClass: "", size: "1x1", item: byKey.get("flask2") ?? null, guideStep: byKey.has("flask2") ? null : guideStepForSlot("Flask 2", activeBuild, charLevel) }),
-    ];
-
-    const sections = [
-      h("div", { class: "eq-doll", role: "group", "aria-label": "Equipped gear layout" }, ...dollNodes),
-      h("div", { class: "eq-flasks", role: "group", "aria-label": "Flasks and charms" }, ...flasksNodes),
-    ];
-
-    if (jewels.length) {
-      sections.push(h("div", { class: "eq-strip" },
-        h("h4", { class: "eq-strip-label" }, `Socketed jewels (${jewels.length})`),
-        h("div", { class: "eq-jewels" }, ...jewels.map((item) => eqSlotButton({ slot: item.slot, posClass: "", size: "1x1", item })))));
-    }
-
-    if (altWeapons.length) {
-      sections.push(h("div", { class: "eq-strip" },
-        h("h4", { class: "eq-strip-label" }, "Alternate weapon sets"),
-        h("div", { class: "eq-alt-ws" }, ...altWeapons.map(({ item, ws }) => eqSlotButton({ slot: item.slot, posClass: "", item, altWs: ws })))));
-    }
-
-    if (extraItems.length) {
-      sections.push(h("div", { class: "eq-strip" },
-        h("h4", { class: "eq-strip-label" }, `Additional equipment (${extraItems.length})`),
-        h("div", { class: "eq-extra" }, ...extraItems.map((item) => eqSlotButton({ slot: item.slot, posClass: "", size: "1x1", item })))));
-    }
-
-    $("gr-items").replaceChildren(...sections);
+    hideEqTooltip(true, $("gr-items"));
+    renderPaperDoll($("gr-items"), items, {
+      activeBuild,
+      charLevel,
+      ws: eqWs,
+      allowGuide: true,
+      onSwitchWs: switchEquipmentWeaponSet,
+    });
   });
 
   renderSkillsDps(linked, calc, activeBuild, charLevel);
+}
+
+function renderPaperDoll(container, items, { activeBuild = null, charLevel = null, ws = 1, allowGuide = true, onSwitchWs = switchEquipmentWeaponSet } = {}) {
+  const byKey = new Map();
+  const jewels = [];
+  const altWeapons = [];
+  const extraItems = [];
+  const weapon1ByWs = new Map();
+  const weapon2ByWs = new Map();
+  const dollKeys = new Set(["helmet", "amulet", "ring1", "bodyarmour", "ring2", "ring3", "gloves", "belt", "boots", "flask1", "flask2", "charm1", "charm2", "charm3"]);
+
+  for (const item of items ?? []) {
+    const key = baseSlotKey(item.slot);
+    if (/^jewel/i.test(item.slot)) {
+      jewels.push(item);
+      continue;
+    }
+    const slotWs = weaponSetOfSlot(item.slot);
+    if (slotWs != null && (key === "weapon1" || key === "weapon2")) {
+      const map = key === "weapon1" ? weapon1ByWs : weapon2ByWs;
+      if (!map.has(slotWs)) {
+        map.set(slotWs, item);
+        if (slotWs !== ws) altWeapons.push({ item, ws: slotWs });
+        continue;
+      }
+    }
+    if (dollKeys.has(key) && !byKey.has(key)) {
+      byKey.set(key, item);
+      continue;
+    }
+    extraItems.push(item);
+  }
+
+  const w1Item = weapon1ByWs.get(ws) ?? null;
+  const w2Item = weapon2ByWs.get(ws) ?? null;
+  const ring3Item = byKey.get("ring3") ?? null;
+  const guide = (slotName) => (allowGuide ? guideStepForSlot(slotName, activeBuild, charLevel) : null);
+  const ring3Guide = ring3Item ? null : guide("Ring 3");
+  const showRing3 = Boolean(ring3Item || ring3Guide);
+
+  const w1Label = ws === 1 ? "Weapon 1" : `Weapon 1 (Set ${ws})`;
+  const w2Label = ws === 1 ? "Weapon 2" : `Weapon 2 (Set ${ws})`;
+
+  const dollNodes = [
+    eqSlotButton({ slot: w1Label, shortLabel: ws === 1 ? "Weapon 1" : `W1 (Set ${ws})`, posClass: "eq-pos-weapon1", item: w1Item, guideStep: w1Item ? null : guide(w1Label), onSwitchWs }),
+    eqSlotButton({ slot: "Helmet", posClass: "eq-pos-helmet", item: byKey.get("helmet") ?? null, guideStep: byKey.has("helmet") ? null : guide("Helmet"), onSwitchWs }),
+    eqSlotButton({ slot: w2Label, shortLabel: ws === 1 ? "Weapon 2" : `W2 (Set ${ws})`, posClass: "eq-pos-weapon2", item: w2Item, guideStep: w2Item ? null : guide(w2Label), onSwitchWs }),
+    eqSlotButton({ slot: "Amulet", shortLabel: "Amulet", posClass: "eq-pos-amulet", size: "1x1", item: byKey.get("amulet") ?? null, guideStep: byKey.has("amulet") ? null : guide("Amulet"), onSwitchWs }),
+    eqSlotButton({ slot: "Ring 1", shortLabel: "Ring 1", posClass: "eq-pos-ring1", size: "1x1", item: byKey.get("ring1") ?? null, guideStep: byKey.has("ring1") ? null : guide("Ring 1"), onSwitchWs }),
+    eqSlotButton({ slot: "Body Armour", posClass: "eq-pos-body", item: byKey.get("bodyarmour") ?? null, guideStep: byKey.has("bodyarmour") ? null : guide("Body Armour"), onSwitchWs }),
+    eqSlotButton({ slot: "Ring 2", shortLabel: "Ring 2", posClass: "eq-pos-ring2", size: "1x1", item: byKey.get("ring2") ?? null, guideStep: byKey.has("ring2") ? null : guide("Ring 2"), onSwitchWs }),
+    showRing3 ? eqSlotButton({ slot: "Ring 3", shortLabel: "Ring 3", posClass: "eq-pos-ring3", size: "1x1", item: ring3Item, guideStep: ring3Guide, onSwitchWs }) : null,
+    eqSlotButton({ slot: "Gloves", posClass: "eq-pos-gloves", item: byKey.get("gloves") ?? null, guideStep: byKey.has("gloves") ? null : guide("Gloves"), onSwitchWs }),
+    eqSlotButton({ slot: "Belt", posClass: "eq-pos-belt", item: byKey.get("belt") ?? null, guideStep: byKey.has("belt") ? null : guide("Belt"), onSwitchWs }),
+    eqSlotButton({ slot: "Boots", posClass: "eq-pos-boots", item: byKey.get("boots") ?? null, guideStep: byKey.has("boots") ? null : guide("Boots"), onSwitchWs }),
+  ].filter(Boolean);
+
+  const flasksNodes = [
+    eqSlotButton({ slot: "Flask 1", shortLabel: "Life", posClass: "", size: "1x1", item: byKey.get("flask1") ?? null, guideStep: byKey.has("flask1") ? null : guide("Flask 1"), onSwitchWs }),
+    eqSlotButton({ slot: "Charm 1", shortLabel: "Charm 1", posClass: "", size: "1x1", item: byKey.get("charm1") ?? null, guideStep: byKey.has("charm1") ? null : guide("Charm 1"), onSwitchWs }),
+    eqSlotButton({ slot: "Charm 2", shortLabel: "Charm 2", posClass: "", size: "1x1", item: byKey.get("charm2") ?? null, guideStep: byKey.has("charm2") ? null : guide("Charm 2"), onSwitchWs }),
+    eqSlotButton({ slot: "Charm 3", shortLabel: "Charm 3", posClass: "", size: "1x1", item: byKey.get("charm3") ?? null, guideStep: byKey.has("charm3") ? null : guide("Charm 3"), onSwitchWs }),
+    eqSlotButton({ slot: "Flask 2", shortLabel: "Mana", posClass: "", size: "1x1", item: byKey.get("flask2") ?? null, guideStep: byKey.has("flask2") ? null : guide("Flask 2"), onSwitchWs }),
+  ];
+
+  const sections = [
+    h("div", { class: "eq-doll", role: "group", "aria-label": "Equipped gear layout" }, ...dollNodes),
+    h("div", { class: "eq-flasks", role: "group", "aria-label": "Flasks and charms" }, ...flasksNodes),
+  ];
+
+  if (jewels.length) {
+    sections.push(h("div", { class: "eq-strip" },
+      h("h4", { class: "eq-strip-label" }, `Socketed jewels (${jewels.length})`),
+      h("div", { class: "eq-jewels" }, ...jewels.map((item) => eqSlotButton({ slot: item.slot, posClass: "", size: "1x1", item, onSwitchWs })))));
+  }
+
+  if (altWeapons.length) {
+    sections.push(h("div", { class: "eq-strip" },
+      h("h4", { class: "eq-strip-label" }, "Alternate weapon sets"),
+      h("div", { class: "eq-alt-ws" }, ...altWeapons.map(({ item, ws: altWs }) => eqSlotButton({ slot: item.slot, posClass: "", item, altWs, onSwitchWs })))));
+  }
+
+  if (extraItems.length) {
+    sections.push(h("div", { class: "eq-strip" },
+      h("h4", { class: "eq-strip-label" }, `Additional equipment (${extraItems.length})`),
+      h("div", { class: "eq-extra" }, ...extraItems.map((item) => eqSlotButton({ slot: item.slot, posClass: "", size: "1x1", item, onSwitchWs })))));
+  }
+
+  container.replaceChildren(...sections);
 }
 
 function renderFilter() {
@@ -3265,7 +3337,10 @@ function renderCharacters() {
             type: "button",
             onclick: async () => {
               const next = await call("select_character", { name: entry.name });
-              if (next) applySnapshot(next);
+              if (next) {
+                treeCtrl.setInspectTarget(null);
+                applySnapshot(next);
+              }
             },
           },
           h("div", { class: "jx-char-pick-main" }, h("b", null, entry.name), meta ? h("span", null, meta) : null),
@@ -3302,6 +3377,7 @@ function renderCharacters() {
               onclick: async () => {
                 const next = await call("select_character", { name: entry.name });
                 if (next) {
+                  treeCtrl.setInspectTarget(null);
                   applySnapshot(next);
                   closeDialog("characters");
                 }
@@ -3313,6 +3389,7 @@ function renderCharacters() {
               onclick: async () => {
                 const next = await call("remove_character", { name: entry.name });
                 if (next) {
+                  treeCtrl.setInspectTarget(null);
                   applySnapshot(next);
                   toast(`Removed ${entry.name}`);
                 }
@@ -3369,6 +3446,7 @@ function onState(next) {
   treeCtrl.update(next);
   renderStats();
   renderGear();
+  groupCtrl.update(next, pobStatus?.calc ?? null);
   renderFilter();
   renderOverlay();
   renderVetting();
@@ -3419,8 +3497,10 @@ function route() {
     flushCenter();
     syncView();
   });
+  if (view !== "tree") treeCtrl.setInspectTarget(null);
   if (view === "tree") treeCtrl.activate();
   if (view === "gear") refreshPobStatus();
+  if (view === "group") groupCtrl.activate();
 }
 
 function bindJourney() {
@@ -3888,6 +3968,7 @@ function bindSettings() {
   $("sy-groups").append(...GROUPS.map(([key, label]) => h("label", { class: "sd-check" }, h("input", {
     type: "checkbox",
     role: "switch",
+    id: key === "gear" ? "set-up-gear" : undefined,
     dataset: { group: key },
     onchange: (event) => {
       const wanted = event.target.checked;
@@ -4151,6 +4232,7 @@ function bindCharacters() {
     if (!name) return;
     const next = await call("select_character", { name });
     if (next) {
+      treeCtrl.setInspectTarget(null);
       input.value = "";
       applySnapshot(next);
       if (closeModal) closeDialog("characters");
@@ -4168,6 +4250,7 @@ function bindCharacters() {
   $("char-wait-btn").addEventListener("click", async () => {
     const next = await call("clear_active_character");
     if (next) {
+      treeCtrl.setInspectTarget(null);
       applySnapshot(next);
       closeDialog("characters");
       toast("Waiting for character selection or in-game detection");
@@ -4180,6 +4263,7 @@ async function boot() {
   initTitlebar();
   initTelemetry();
   treeCtrl.mount();
+  groupCtrl.mount();
   bindChrome();
   bindCharacters();
   bindJourney();
@@ -4206,6 +4290,7 @@ async function boot() {
       renderJourneyPobBar();
       if (snap && game) gemJourney.update(snap, game, pobStatus?.calc ?? null);
       if (snap) {
+        groupCtrl.update(snap, pobStatus?.calc ?? null);
         renderGear();
         renderSettings();
       } else {

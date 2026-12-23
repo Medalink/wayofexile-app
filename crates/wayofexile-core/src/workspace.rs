@@ -14,8 +14,9 @@ use crate::grader;
 use crate::import::{self, ImportSource, ImportedMaxrollBuild};
 use crate::model::{
     ActiveBuild, AppSnapshot, BuildFormat, BuildSummary, CharacterProfile, CharacterSummary,
-    DiscoveredPaths, HealthInfo, ItemGrade, LinkedCharacter, LogEvent, LogEventKind, LootFilterRef,
-    LootFilterReport, OverlayConfig, ProgressState, RunState, Settings, SettingsPatch, StepKind,
+    DiscoveredPaths, FriendProfile, FriendWebStats, GuildMemberSummary, GuildSummary, HealthInfo,
+    ItemGrade, LinkedCharacter, LogEvent, LogEventKind, LootFilterRef, LootFilterReport,
+    OverlayConfig, PobCalcSummary, ProgressState, RunState, Settings, SettingsPatch, StepKind,
     UnmatchedLine, UpdaterStatus, VendorRegex, VettingEntry, VettingReport,
 };
 use crate::reducer;
@@ -26,6 +27,12 @@ const MAX_ART_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_ART_KEY_CHARS: usize = 128;
 const MAX_LEVEL: u8 = 100;
 const BASE64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+#[derive(Debug, Clone)]
+pub enum FieldUpdate<T> {
+    Keep,
+    Set(Option<T>),
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(untagged)]
@@ -288,6 +295,10 @@ impl Workspace {
                 "builds" if settings.upload.groups.builds => {
                     settings.upload.groups.builds = false;
                     turned_off.push("builds");
+                }
+                "gear" if settings.upload.groups.gear => {
+                    settings.upload.groups.gear = false;
+                    turned_off.push("gear");
                 }
                 _ => {}
             }
@@ -1455,11 +1466,324 @@ impl Workspace {
         let previous = self.load_progress()?;
         let progress = ProgressState {
             selected_build_id: previous.selected_build_id,
+            friends: previous.friends,
+            guilds: previous.guilds,
             ..ProgressState::default()
         };
         let _ = fs::remove_dir_all(self.paths.snapshots_dir());
         self.save_progress(&progress)?;
         Ok(progress)
+    }
+
+    pub fn upsert_friend(
+        &self,
+        raw_name: &str,
+        note: Option<String>,
+        web_slug: Option<String>,
+        source_url: Option<String>,
+        guild_tag: Option<String>,
+    ) -> Result<FriendProfile> {
+        let name = raw_name.trim();
+        if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) {
+            return Err(Error::message(
+                "Friend name must be 1 to 64 characters without control characters.",
+            ));
+        }
+        let id = name.to_ascii_lowercase();
+        let clean_opt = |value: Option<String>, limit: usize| -> Option<String> {
+            value
+                .map(|raw| raw.trim().to_owned())
+                .filter(|text| !text.is_empty() && !text.chars().any(char::is_control))
+                .map(|text| text.chars().take(limit).collect())
+        };
+        let _guard = self.guard();
+        let mut progress = self.load_progress()?;
+        let profile =
+            if let Some(existing) = progress.friends.iter_mut().find(|entry| entry.id == id) {
+                existing.name = name.to_owned();
+                if note.is_some() {
+                    existing.note = clean_opt(note, 240);
+                }
+                if web_slug.is_some() {
+                    existing.web_slug = clean_opt(web_slug, 80);
+                }
+                if source_url.is_some() {
+                    existing.source_url = clean_opt(source_url, 500);
+                }
+                if guild_tag.is_some() {
+                    existing.guild_tag = clean_opt(guild_tag, 16);
+                }
+                existing.clone()
+            } else {
+                let entry = FriendProfile {
+                    id,
+                    name: name.to_owned(),
+                    aliases: Vec::new(),
+                    note: clean_opt(note, 240),
+                    guild_tag: clean_opt(guild_tag, 16),
+                    web_slug: clean_opt(web_slug, 80),
+                    source_url: clean_opt(source_url, 500),
+                    web_stats: None,
+                    linked_character: None,
+                    pob_summary: None,
+                    gear_from_web: false,
+                    added_ts_ms: system_now_ms(),
+                    last_synced_ms: None,
+                };
+                progress.friends.push(entry.clone());
+                entry
+            };
+        self.save_progress(&progress)?;
+        Ok(profile)
+    }
+
+    pub fn remove_friend(&self, raw_id: &str) -> Result<()> {
+        let id = raw_id.trim().to_ascii_lowercase();
+        let _guard = self.guard();
+        let mut progress = self.load_progress()?;
+        progress.friends.retain(|entry| entry.id != id);
+        self.save_progress(&progress)?;
+        Ok(())
+    }
+
+    pub fn get_friend(&self, raw_id: &str) -> Result<Option<FriendProfile>> {
+        let id = raw_id.trim().to_ascii_lowercase();
+        let progress = self.load_progress()?;
+        Ok(progress.friends.into_iter().find(|entry| entry.id == id))
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "updates all optional friend snapshot sections atomically in one lock"
+    )]
+    pub fn update_friend_data(
+        &self,
+        raw_id: &str,
+        web_stats: FieldUpdate<FriendWebStats>,
+        linked: FieldUpdate<LinkedCharacter>,
+        pob: FieldUpdate<PobCalcSummary>,
+        source_url: FieldUpdate<String>,
+        web_slug: FieldUpdate<String>,
+        gear_from_web: FieldUpdate<bool>,
+    ) -> Result<Option<FriendProfile>> {
+        let id = raw_id.trim().to_ascii_lowercase();
+        let _guard = self.guard();
+        let mut progress = self.load_progress()?;
+        let Some(existing) = progress.friends.iter_mut().find(|entry| entry.id == id) else {
+            return Ok(None);
+        };
+        if let FieldUpdate::Set(next_stats) = web_stats {
+            if let Some(ref stats) = next_stats
+                && !stats.slug.trim().is_empty()
+            {
+                existing.web_slug = Some(stats.slug.trim().to_owned());
+            }
+            existing.web_stats = next_stats;
+        }
+        if let FieldUpdate::Set(next_linked) = linked {
+            existing.linked_character = next_linked;
+        }
+        if let FieldUpdate::Set(next_pob) = pob {
+            existing.pob_summary = next_pob;
+        }
+        if let FieldUpdate::Set(next_url) = source_url {
+            existing.source_url = next_url
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+        }
+        if let FieldUpdate::Set(next_slug) = web_slug {
+            existing.web_slug = next_slug
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+        }
+        if let FieldUpdate::Set(next_from_web) = gear_from_web {
+            existing.gear_from_web = next_from_web.unwrap_or(false);
+        }
+        existing.last_synced_ms = Some(system_now_ms());
+        let updated = existing.clone();
+        self.save_progress(&progress)?;
+        Ok(Some(updated))
+    }
+
+    pub fn save_guild(&self, mut guild: GuildSummary) -> Result<GuildSummary> {
+        let slug = guild.slug.trim().to_ascii_lowercase();
+        if slug.is_empty() {
+            return Err(Error::message("Guild slug cannot be empty."));
+        }
+        guild.slug = slug.clone();
+        let _guard = self.guard();
+        let mut progress = self.load_progress()?;
+        if let Some(existing) = progress.guilds.iter_mut().find(|entry| entry.slug == slug) {
+            if guild.invite_code.is_none() && existing.invite_code.is_some() {
+                guild.invite_code.clone_from(&existing.invite_code);
+            }
+            if guild.role.is_none() && existing.role.is_some() {
+                guild.role.clone_from(&existing.role);
+            }
+            if guild.members.is_empty() && !existing.members.is_empty() {
+                guild.members.clone_from(&existing.members);
+            }
+            if guild.member_count == 0 && !guild.members.is_empty() {
+                guild.member_count = guild.members.len() as u32;
+            }
+            *existing = guild.clone();
+        } else {
+            if guild.member_count == 0 && !guild.members.is_empty() {
+                guild.member_count = guild.members.len() as u32;
+            }
+            progress.guilds.push(guild.clone());
+        }
+        self.save_progress(&progress)?;
+        Ok(guild)
+    }
+
+    pub fn replace_remote_guilds(&self, remote: Vec<GuildSummary>) -> Result<()> {
+        let _guard = self.guard();
+        let mut progress = self.load_progress()?;
+        let previous: std::collections::HashMap<String, GuildSummary> = progress
+            .guilds
+            .iter()
+            .filter(|entry| entry.remote)
+            .map(|entry| (entry.slug.clone(), entry.clone()))
+            .collect();
+        let mut next: Vec<GuildSummary> = progress
+            .guilds
+            .into_iter()
+            .filter(|entry| !entry.remote)
+            .collect();
+        for mut guild in remote {
+            guild.slug = guild.slug.trim().to_ascii_lowercase();
+            if let Some(prev) = previous.get(&guild.slug) {
+                if guild.invite_code.is_none() {
+                    guild.invite_code.clone_from(&prev.invite_code);
+                }
+                if guild.members.is_empty() && !prev.members.is_empty() {
+                    guild.members.clone_from(&prev.members);
+                }
+            }
+            guild.remote = true;
+            next.push(guild);
+        }
+        progress.guilds = next;
+        self.save_progress(&progress)?;
+        Ok(())
+    }
+
+    pub fn update_guild_invite(
+        &self,
+        raw_slug: &str,
+        invite_code: String,
+    ) -> Result<Option<GuildSummary>> {
+        let slug = raw_slug.trim().to_ascii_lowercase();
+        let _guard = self.guard();
+        let mut progress = self.load_progress()?;
+        let Some(existing) = progress.guilds.iter_mut().find(|entry| entry.slug == slug) else {
+            return Ok(None);
+        };
+        existing.invite_code = Some(invite_code);
+        existing.synced_ts_ms = Some(system_now_ms());
+        let updated = existing.clone();
+        self.save_progress(&progress)?;
+        Ok(Some(updated))
+    }
+
+    pub fn remove_guild(&self, raw_slug: &str) -> Result<()> {
+        let slug = raw_slug.trim().to_ascii_lowercase();
+        let _guard = self.guard();
+        let mut progress = self.load_progress()?;
+        progress.guilds.retain(|entry| entry.slug != slug);
+        self.save_progress(&progress)?;
+        Ok(())
+    }
+
+    pub fn add_local_guild_member(
+        &self,
+        raw_slug: &str,
+        raw_char_name: &str,
+        role: Option<String>,
+    ) -> Result<GuildSummary> {
+        let slug = raw_slug.trim().to_ascii_lowercase();
+        let char_name = raw_char_name.trim();
+        if char_name.is_empty()
+            || char_name.chars().count() > 64
+            || char_name.chars().any(char::is_control)
+        {
+            return Err(Error::message(
+                "Member character name must be 1 to 64 characters without control characters.",
+            ));
+        }
+        let _guard = self.guard();
+        let mut progress = self.load_progress()?;
+        let Some(guild) = progress.guilds.iter_mut().find(|entry| entry.slug == slug) else {
+            return Err(Error::message(format!("Unknown guild {slug}.")));
+        };
+        if guild.remote {
+            return Err(Error::message(
+                "Members join synced guilds with an invite code.",
+            ));
+        }
+        let role_clean = role
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty() && !value.chars().any(char::is_control))
+            .unwrap_or_else(|| "member".to_owned());
+        if let Some(member) = guild.members.iter_mut().find(|entry| {
+            entry
+                .character_name
+                .as_deref()
+                .is_some_and(|name| name.eq_ignore_ascii_case(char_name))
+        }) {
+            member.character_name = Some(char_name.to_owned());
+            member.role = role_clean;
+        } else {
+            guild.members.push(GuildMemberSummary {
+                role: role_clean,
+                character_name: Some(char_name.to_owned()),
+                ..GuildMemberSummary::default()
+            });
+        }
+        guild.member_count = guild.members.len() as u32;
+        guild.character_count = guild
+            .members
+            .iter()
+            .filter(|entry| entry.character_name.is_some())
+            .count() as u32;
+        let updated = guild.clone();
+        self.save_progress(&progress)?;
+        Ok(updated)
+    }
+
+    pub fn remove_local_guild_member(
+        &self,
+        raw_slug: &str,
+        raw_char_name: &str,
+    ) -> Result<GuildSummary> {
+        let slug = raw_slug.trim().to_ascii_lowercase();
+        let char_name = raw_char_name.trim();
+        let _guard = self.guard();
+        let mut progress = self.load_progress()?;
+        let Some(guild) = progress.guilds.iter_mut().find(|entry| entry.slug == slug) else {
+            return Err(Error::message(format!("Unknown guild {slug}.")));
+        };
+        if guild.remote {
+            return Err(Error::message(
+                "Synced guild members must be removed through the server.",
+            ));
+        }
+        guild.members.retain(|entry| {
+            !entry
+                .character_name
+                .as_deref()
+                .is_some_and(|name| name.eq_ignore_ascii_case(char_name))
+        });
+        guild.member_count = guild.members.len() as u32;
+        guild.character_count = guild
+            .members
+            .iter()
+            .filter(|entry| entry.character_name.is_some())
+            .count() as u32;
+        let updated = guild.clone();
+        self.save_progress(&progress)?;
+        Ok(updated)
     }
 
     fn current_char_key(&self, progress: &ProgressState) -> Result<String> {

@@ -34,6 +34,8 @@ export function createTreeController({ call, applySnapshot, toast }) {
   let linkedRaw = new Map();
   let failed = false;
   let snap = null;
+  let lastActiveCharacter = undefined;
+  let inspectTarget = null;
   let scrubLevel = 1;
   let userScrubbed = false;
   let buildOnly = false;
@@ -87,10 +89,30 @@ export function createTreeController({ call, applySnapshot, toast }) {
   }
 
   function rebuildDerived() {
-    const build = snap?.activeBuild;
-    const levels = planLevels(build, (id) => Boolean(nodeOf(id)?.ascendancy));
     planLevelById = new Map();
     planRaw = new Map();
+    allocatedRaw = new Map();
+    linkedAllocatedSet = new Set();
+    linkedRaw = new Map();
+    planWeaponSetById = new Map();
+    allocWeaponSetById = new Map();
+    if (inspectTarget) {
+      for (const id of inspectTarget.passiveGraphIds ?? []) {
+        const key = canonicalId(id);
+        allocatedRaw.set(key, id);
+        linkedAllocatedSet.add(key);
+        if (!linkedRaw.has(key)) linkedRaw.set(key, id);
+      }
+      allocatedSet = new Set(allocatedRaw.keys());
+      for (const [rawId, ws] of Object.entries(inspectTarget.passiveWeaponSets ?? {})) {
+        const setNum = Number(ws);
+        if (setNum >= 1 && setNum <= 3) allocWeaponSetById.set(canonicalId(Number(rawId)), setNum);
+      }
+      attributeChoiceByIndex = new Map();
+      return;
+    }
+    const build = snap?.activeBuild;
+    const levels = planLevels(build, (id) => Boolean(nodeOf(id)?.ascendancy));
     for (const [id, level] of levels) {
       const key = canonicalId(id);
       if (!planLevelById.has(key)) {
@@ -98,22 +120,17 @@ export function createTreeController({ call, applySnapshot, toast }) {
         planRaw.set(key, id);
       }
     }
-    allocatedRaw = new Map();
     for (const id of snap?.allocatedPassiveGraphIds ?? []) allocatedRaw.set(canonicalId(id), id);
     allocatedSet = new Set(allocatedRaw.keys());
-    linkedAllocatedSet = new Set();
-    linkedRaw = new Map();
     for (const id of snap?.linkedCharacter?.passiveGraphIds ?? []) {
       const key = canonicalId(id);
       linkedAllocatedSet.add(key);
       if (!linkedRaw.has(key)) linkedRaw.set(key, id);
     }
-    planWeaponSetById = new Map();
     for (const [rawId, ws] of Object.entries(build?.passiveWeaponSets ?? {})) {
       const setNum = Number(ws);
       if (setNum >= 1 && setNum <= 3) planWeaponSetById.set(canonicalId(Number(rawId)), setNum);
     }
-    allocWeaponSetById = new Map();
     for (const [rawId, ws] of Object.entries(snap?.allocatedPassiveWeaponSets ?? {})) {
       const setNum = Number(ws);
       if (setNum >= 1 && setNum <= 3) allocWeaponSetById.set(canonicalId(Number(rawId)), setNum);
@@ -141,9 +158,11 @@ export function createTreeController({ call, applySnapshot, toast }) {
       else if (ws === 2) has2 = true;
       else if (ws === 3) has3 = true;
     }
-    const linkedAsc = model ? ascendancyIdFor(model, snap?.linkedCharacter?.ascendancy) : null;
+    const refAsc = inspectTarget ? inspectTarget.ascendancy : snap?.linkedCharacter?.ascendancy;
+    const refCls = inspectTarget ? inspectTarget.className : snap?.linkedCharacter?.className;
+    const linkedAsc = model ? ascendancyIdFor(model, refAsc) : null;
     const linkedClsIdx = model
-      ? (classIndexFor(model, snap?.linkedCharacter?.ascendancy) ?? classIndexFor(model, snap?.linkedCharacter?.className))
+      ? (classIndexFor(model, refAsc) ?? classIndexFor(model, refCls))
       : null;
     const linkedClsName = linkedClsIdx == null ? null : model.classes[linkedClsIdx].name;
     const isDuelist = buildAscendancy() === "Duelist1"
@@ -176,6 +195,7 @@ export function createTreeController({ call, applySnapshot, toast }) {
 
   function buildAscendancy() {
     if (!model) return null;
+    if (inspectTarget) return ascendancyIdFor(model, inspectTarget.ascendancy);
     return ascendancyIdFor(model, snap?.activeBuild?.ascendancy)
       ?? ascendancyIdFor(model, snap?.linkedCharacter?.ascendancy)
       ?? ascendancyIdFor(model, snap?.run?.characterClass);
@@ -183,6 +203,10 @@ export function createTreeController({ call, applySnapshot, toast }) {
 
   function buildClassName() {
     if (!model) return null;
+    if (inspectTarget) {
+      const index = classIndexFor(model, inspectTarget.ascendancy) ?? classIndexFor(model, inspectTarget.className);
+      return index == null ? null : model.classes[index].name;
+    }
     const index = classIndexFor(model, snap?.activeBuild?.ascendancy)
       ?? classIndexFor(model, snap?.linkedCharacter?.ascendancy)
       ?? classIndexFor(model, snap?.linkedCharacter?.className)
@@ -322,12 +346,12 @@ export function createTreeController({ call, applySnapshot, toast }) {
     const allocated = node ? allocatedSet.has(node.skill) : false;
     const planLevel = node ? (planLevelById.get(node.skill) ?? null) : null;
     const ws = node ? weaponSetOf(node.skill) : 0;
-    const nextSig = node ? `${node.skill}|${allocated}|${planLevel}|${ws}|${scrubLevel}` : "none";
+    const nextSig = node ? `${node.skill}|${allocated}|${planLevel}|${ws}|${scrubLevel}|${Boolean(inspectTarget)}` : "none";
     if (nextSig === inspSig) return;
     inspSig = nextSig;
 
     if (!node) {
-      box.replaceChildren(h("p", { class: "pw-empty" }, "Click any passive node on the tree to inspect stats or mark it allocated."));
+      box.replaceChildren(h("p", { class: "pw-empty" }, inspectTarget ? "Click any passive node on the tree to inspect stats." : "Click any passive node on the tree to inspect stats or mark it allocated."));
       return;
     }
     const badges = [
@@ -359,7 +383,7 @@ export function createTreeController({ call, applySnapshot, toast }) {
       h("div", { class: "tr-badges" }, ...badges),
       ...stats,
       ...choices,
-      h("div", { class: "sd-actions" },
+      inspectTarget ? null : h("div", { class: "sd-actions" },
         h("button", {
           class: allocated ? "sd-btn" : "sd-btn sd-btn-primary",
           type: "button",
@@ -371,6 +395,7 @@ export function createTreeController({ call, applySnapshot, toast }) {
   }
 
   async function toggleNode(skill, allocated) {
+    if (inspectTarget) return;
     const graphId = allocatedRaw.get(skill) ?? linkedRaw.get(skill) ?? planRaw.get(skill) ?? skill;
     const next = await call("toggle_passive_node", { graphId, allocated });
     if (next) {
@@ -441,7 +466,17 @@ export function createTreeController({ call, applySnapshot, toast }) {
     if (statPlan) statPlan.textContent = `${totalPlan}`;
 
     const clearBtn = $("tr-clear-manual");
-    if (clearBtn) clearBtn.hidden = !(snap?.manualPassiveCount > 0);
+    if (clearBtn) clearBtn.hidden = Boolean(inspectTarget) || !(snap?.manualPassiveCount > 0);
+
+    const banner = $("tr-inspect-banner");
+    const bannerText = $("tr-inspect-text");
+    if (banner && bannerText) {
+      banner.hidden = !inspectTarget;
+      if (inspectTarget) {
+        const count = allocatedSet.size || (inspectTarget.passiveGraphIds?.length ?? 0);
+        bannerText.textContent = `Viewing ${inspectTarget.name}'s passive tree (${count} nodes)`;
+      }
+    }
 
     const presence = weaponSetPresence();
     const wsGroup = $("tr-ws-group");
@@ -471,7 +506,7 @@ export function createTreeController({ call, applySnapshot, toast }) {
     if (dueList && nextDueSig !== dueSig) {
       dueSig = nextDueSig;
       if (!totalPlan) {
-        dueList.replaceChildren(h("li", { class: "pw-empty" }, "Select or import a build to track passive progression."));
+        dueList.replaceChildren(h("li", { class: "pw-empty" }, inspectTarget ? "Read-only friend passive tree." : "Select or import a build to track passive progression."));
       } else if (!dueMissing.length) {
         dueList.replaceChildren(h("li", { class: "pw-empty" }, `Every planned node through Lv ${scrubLevel} is allocated.`));
       } else {
@@ -535,7 +570,7 @@ export function createTreeController({ call, applySnapshot, toast }) {
       focusNode(id);
       return;
     }
-    const buildId = snap?.activeBuild?.id ?? "";
+    const buildId = inspectTarget ? `inspect:${inspectTarget.name}:${(inspectTarget.passiveGraphIds ?? []).length}` : (snap?.activeBuild?.id ?? "");
     if (fitDoneForBuild !== buildId && fitBuildOrAll()) fitDoneForBuild = buildId;
     renderer.requestDraw();
   }
@@ -633,6 +668,7 @@ export function createTreeController({ call, applySnapshot, toast }) {
     canvas.addEventListener("pointerleave", () => setHover(null));
 
     canvas.addEventListener("dblclick", (event) => {
+      if (inspectTarget) return;
       const id = hitSkill(event);
       if (id != null) toggleNode(id, !allocatedSet.has(id));
     });
@@ -680,11 +716,15 @@ export function createTreeController({ call, applySnapshot, toast }) {
       applyRendererState();
     });
     $("tr-clear-manual").addEventListener("click", async () => {
+      if (inspectTarget) return;
       const next = await call("clear_manual_passives");
       if (next) {
         applySnapshot(next);
         toast("Cleared manual passive overrides", { tone: "success" });
       }
+    });
+    $("tr-inspect-exit")?.addEventListener("click", () => {
+      setInspectTarget(null);
     });
     $("tr-reload").addEventListener("click", () => ensureLoaded());
 
@@ -698,8 +738,15 @@ export function createTreeController({ call, applySnapshot, toast }) {
   }
 
   function update(nextSnap) {
+    const nextActive = nextSnap?.activeCharacter ?? null;
+    const activeChanged = lastActiveCharacter !== undefined && nextActive !== lastActiveCharacter;
+    lastActiveCharacter = nextActive;
     snap = nextSnap;
     if (!userScrubbed && finite(nextSnap?.run?.level)) scrubLevel = clamp(nextSnap.run.level, 1, 100);
+    if (activeChanged && inspectTarget) {
+      setInspectTarget(null);
+      return;
+    }
     rebuildDerived();
     applyRendererState();
     if (isVisible()) {
@@ -719,9 +766,31 @@ export function createTreeController({ call, applySnapshot, toast }) {
     return nodeOf(id);
   }
 
+  function setInspectTarget(target) {
+    inspectTarget = target && typeof target === "object" ? target : null;
+    selectedId = null;
+    hoveredId = null;
+    rendererSig = "";
+    inspSig = "";
+    dueSig = "";
+    extraSig = "";
+    fitDoneForBuild = null;
+    rebuildDerived();
+    updateSearch();
+    applyRendererState();
+    if (isVisible()) {
+      syncUi();
+      settleCamera();
+    }
+  }
+
+  function getInspectTarget() {
+    return inspectTarget;
+  }
+
   function preload() {
     ensureLoaded();
   }
 
-  return { mount, update, activate, getNode, focusNode, preload };
+  return { mount, update, activate, getNode, focusNode, preload, setInspectTarget, getInspectTarget };
 }

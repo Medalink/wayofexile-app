@@ -50,6 +50,7 @@
       <a href="#stats" data-nav="stats"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 13V8M8 13V3M13 13V6M1.5 13h13"/></svg><span>Stats</span></a>
       <a href="#tree" data-nav="tree"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="3.5" r="1.8"/><circle cx="3.8" cy="12" r="1.8"/><circle cx="12.2" cy="12" r="1.8"/><path d="M7.2 5.1 4.6 10.4M8.8 5.1l2.6 5.3M5.6 12h4.8"/></svg><span>Tree</span></a>
       <a href="#gear" data-nav="gear"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.2 13 4.2v3.6c0 3-2.1 5.1-5 6-2.9-.9-5-3-5-6V4.2L8 2.2Z"/></svg><span>Equipment</span></a>
+      <a href="#group" data-nav="group"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="6" cy="5.5" r="2.1"/><path d="M2.2 13c0-2.1 1.7-3.6 3.8-3.6s3.8 1.5 3.8 3.6"/><circle cx="11.2" cy="6.2" r="1.7"/><path d="M10.4 9.6c1.9.1 3.4 1.5 3.4 3.4"/></svg><span>Group</span></a>
       <a href="#filter" data-nav="filter"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 3.5h11L9.5 8.2v4.3l-3-1.5V8.2L2.5 3.5Z"/></svg><span>Filter</span></a>
       <a href="#overlay" data-nav="overlay"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="2" y="3" width="12" height="10" rx="1"/><rect x="9" y="5.5" width="3" height="2.5" fill="currentColor" stroke="none"/></svg><span>Overlay</span></a>
       <a href="#vetting" data-nav="vetting"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 8.5 6 12l7.5-8"/></svg><span>Vetting</span></a>
@@ -276,6 +277,10 @@
     </section>
 
     <section class="tr-page" data-page="tree" id="tree" aria-label="Passive tree progression" hidden>
+      <div class="tr-inspect-banner" id="tr-inspect-banner" role="status" hidden>
+        <span id="tr-inspect-text"></span>
+        <button class="sd-btn sd-btn-primary sd-btn-sm" type="button" id="tr-inspect-exit">Return to my tree</button>
+      </div>
       <div class="tr-bar" role="toolbar" aria-label="Passive tree controls">
         <div class="tr-scrub">
           <span class="tr-lvl-badge jx-mono" id="tr-lvl-val">Lv 1</span>
@@ -489,6 +494,175 @@
           </form>
           <div id="gr-compare-result" aria-live="polite"></div>
         </section>
+      </section>
+
+      <section class="pw-page gp-page" data-page="group" id="group" aria-label="Group play, friends, and guilds" hidden>
+        <div class="gp-head">
+          <h2 class="pw-pagetitle">Group</h2>
+          <div class="sd-btn-group gp-subtabs" id="gp-subtabs" role="group" aria-label="Group sections">
+            <button class="sd-btn sd-btn-sm" type="button" data-gp-tab="party" aria-pressed="true" id="gp-tab-party">Active party (1)</button>
+            <button class="sd-btn sd-btn-sm" type="button" data-gp-tab="friends" aria-pressed="false" id="gp-tab-friends">Friends (0)</button>
+            <button class="sd-btn sd-btn-sm" type="button" data-gp-tab="guilds" aria-pressed="false" id="gp-tab-guilds">Guilds (0)</button>
+          </div>
+          <button class="sd-btn sd-btn-sm" type="button" id="gp-refresh-all">Refresh friends &amp; guilds</button>
+        </div>
+
+        <section class="pw-panel gp-inspector" id="gp-inspector" aria-labelledby="gp-insp-name" hidden>
+          <header class="pw-panel-head gp-insp-head">
+            <div class="gp-insp-title">
+              <h3 id="gp-insp-name">Friend</h3>
+              <span class="gp-guild-tag" id="gp-insp-tag" hidden></span>
+              <span class="gp-insp-meta" id="gp-insp-meta"></span>
+              <span class="sd-badge" id="gp-insp-source" data-tone="neutral" hidden></span>
+            </div>
+            <div class="sd-actions">
+              <button class="sd-btn sd-btn-sm" type="button" id="gp-insp-tree" hidden>View passive tree</button>
+              <button class="sd-btn sd-btn-sm" type="button" id="gp-insp-refresh">Refresh</button>
+              <button class="sd-btn sd-btn-ghost sd-btn-sm" type="button" id="gp-insp-close">Close</button>
+            </div>
+          </header>
+          <div class="gp-insp-kpis" id="gp-insp-kpis"></div>
+          <div class="gp-insp-body">
+            <div class="gp-insp-col">
+              <div class="gp-insp-eq-head">
+                <h4>Equipment</h4>
+                <div class="sd-btn-group eq-ws-switch" id="gp-insp-ws" role="group" aria-label="Inspected friend weapon set" hidden>
+                  <button class="sd-btn sd-btn-sm" type="button" data-ws="1" aria-pressed="true">Set I</button>
+                  <button class="sd-btn sd-btn-sm" type="button" data-ws="2" aria-pressed="false">Set II</button>
+                  <button class="sd-btn sd-btn-sm" type="button" id="gp-insp-ws-3" data-ws="3" aria-pressed="false" hidden>Set III</button>
+                </div>
+              </div>
+              <div class="eq-items" id="gp-insp-items"></div>
+            </div>
+            <div class="gp-insp-col">
+              <h4>Skills &amp; Gem DPS</h4>
+              <div class="gr-skills-totals" id="gp-insp-skills-totals" hidden></div>
+              <div class="gr-skills" id="gp-insp-skills"></div>
+              <div class="gp-insp-import">
+                <h4>Load or update build</h4>
+                <form class="gp-inline-form" id="gp-insp-import-form">
+                  <input class="sd-input" id="gp-insp-import-input" type="text" autocomplete="off" spellcheck="false" placeholder="wayofexile.com/characters/..., poe.ninja, pobb.in, or PoB2 code" aria-label="Friend build or profile source">
+                  <button class="sd-btn sd-btn-primary sd-btn-sm" type="submit" id="gp-insp-import-btn">Load source</button>
+                </form>
+              </div>
+              <div class="gp-insp-chat-box">
+                <h4>Linked chat</h4>
+                <div class="gp-chat-list" id="gp-insp-chat"></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <div class="gp-view" id="gp-party" data-gp-view="party">
+          <section class="pw-panel" aria-labelledby="gp-party-kpis-h">
+            <header class="pw-panel-head">
+              <h3 id="gp-party-kpis-h">Party summary</h3>
+              <span class="pw-panel-meta" id="gp-party-meta"></span>
+            </header>
+            <div class="gp-kpis" id="gp-party-kpis"></div>
+          </section>
+          <section class="pw-panel" aria-labelledby="gp-party-list-h">
+            <header class="pw-panel-head">
+              <h3 id="gp-party-list-h">Party roster</h3>
+              <span class="pw-panel-meta">Matched with friends and guilds</span>
+            </header>
+            <div class="gp-roster" id="gp-party-list"></div>
+          </section>
+          <section class="pw-panel" aria-labelledby="gp-party-chat-h">
+            <header class="pw-panel-head">
+              <h3 id="gp-party-chat-h">Party chat (%)</h3>
+              <span class="pw-panel-meta">Local only, never uploaded</span>
+            </header>
+            <div class="gp-chat-list" id="gp-party-chat"></div>
+          </section>
+        </div>
+
+        <div class="gp-view" id="gp-friends" data-gp-view="friends" hidden>
+          <section class="pw-panel" aria-labelledby="gp-friend-form-h">
+            <header class="pw-panel-head">
+              <h3 id="gp-friend-form-h">Add friend</h3>
+              <span class="pw-panel-meta">Look up on wayofexile.com or import a build link</span>
+            </header>
+            <form class="gp-friend-form" id="gp-friend-form">
+              <div class="sd-field">
+                <label class="sd-field-label" for="gp-friend-name">Character name</label>
+                <input class="sd-input" id="gp-friend-name" type="text" maxlength="64" autocomplete="off" spellcheck="false" required placeholder="Character name">
+              </div>
+              <div class="sd-field">
+                <label class="sd-field-label" for="gp-friend-source">Build / profile URL or PoB2 code</label>
+                <input class="sd-input" id="gp-friend-source" type="text" autocomplete="off" spellcheck="false" placeholder="Optional">
+              </div>
+              <div class="sd-field">
+                <label class="sd-field-label" for="gp-friend-note">Note</label>
+                <input class="sd-input" id="gp-friend-note" type="text" maxlength="160" autocomplete="off" placeholder="Optional">
+              </div>
+              <div class="gp-form-actions">
+                <button class="sd-btn sd-btn-primary" type="submit" id="gp-friend-submit">Add friend</button>
+              </div>
+            </form>
+          </section>
+          <section class="pw-panel" aria-labelledby="gp-friends-list-h">
+            <header class="pw-panel-head">
+              <h3 id="gp-friends-list-h">Friends</h3>
+              <span class="pw-panel-meta" id="gp-friends-meta"></span>
+            </header>
+            <div class="gp-friends-grid" id="gp-friends-list"></div>
+          </section>
+        </div>
+
+        <div class="gp-view" id="gp-guilds" data-gp-view="guilds" hidden>
+          <section class="pw-panel" aria-labelledby="gp-guild-manage-h">
+            <header class="pw-panel-head">
+              <h3 id="gp-guild-manage-h">Create or join guild</h3>
+              <button class="sd-btn sd-btn-sm" type="button" id="gp-guild-sync">Sync guilds</button>
+            </header>
+            <div class="gp-guild-forms">
+              <form class="gp-guild-form" id="gp-guild-create-form" novalidate>
+                <div class="gp-guild-form-row">
+                  <div class="sd-field">
+                    <label class="sd-field-label" for="gp-guild-name">Guild name</label>
+                    <input class="sd-input" id="gp-guild-name" type="text" minlength="2" maxlength="64" autocomplete="off" placeholder="Guild name">
+                  </div>
+                  <div class="sd-field gp-field-tag">
+                    <label class="sd-field-label" for="gp-guild-tag">Tag</label>
+                    <input class="sd-input" id="gp-guild-tag" type="text" maxlength="12" autocomplete="off" placeholder="TAG">
+                  </div>
+                </div>
+                <div class="sd-field">
+                  <label class="sd-field-label" for="gp-guild-desc">Description</label>
+                  <input class="sd-input" id="gp-guild-desc" type="text" maxlength="280" autocomplete="off" placeholder="Optional">
+                </div>
+                <div class="gp-guild-form-foot">
+                  <label class="sd-check"><input type="checkbox" role="switch" id="gp-guild-local"> Local roster only</label>
+                  <button class="sd-btn sd-btn-primary sd-btn-sm" type="submit" id="gp-guild-create-btn">Create guild</button>
+                </div>
+              </form>
+              <form class="gp-guild-join" id="gp-guild-join-form" novalidate>
+                <div class="sd-field">
+                  <label class="sd-field-label" for="gp-guild-invite-input">Invite code</label>
+                  <div class="gp-inline-form">
+                    <input class="sd-input" id="gp-guild-invite-input" type="text" maxlength="64" autocomplete="off" spellcheck="false" placeholder="Paste invite code">
+                    <button class="sd-btn sd-btn-sm" type="submit" id="gp-guild-join-btn">Join guild</button>
+                  </div>
+                </div>
+              </form>
+            </div>
+          </section>
+          <section class="pw-panel" aria-labelledby="gp-guilds-list-h">
+            <header class="pw-panel-head">
+              <h3 id="gp-guilds-list-h">Guild rosters</h3>
+              <span class="pw-panel-meta" id="gp-guilds-meta"></span>
+            </header>
+            <div class="gp-guilds-list" id="gp-guilds-list"></div>
+          </section>
+          <section class="pw-panel" aria-labelledby="gp-guild-chat-h">
+            <header class="pw-panel-head">
+              <h3 id="gp-guild-chat-h">Guild chat (&amp;)</h3>
+              <span class="pw-panel-meta">Local only, never uploaded</span>
+            </header>
+            <div class="gp-chat-list" id="gp-guild-chat"></div>
+          </section>
+        </div>
       </section>
 
       <section class="pw-page" data-page="filter" id="filter" aria-label="Loot filter helper" hidden>

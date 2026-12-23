@@ -12,6 +12,7 @@ mod overlay;
 mod platform;
 mod pob_engine;
 mod runtime;
+mod social;
 mod state;
 mod tls;
 mod updater;
@@ -186,6 +187,18 @@ fn main() {
             commands::pob_calc,
             commands::pob_compare_item,
             commands::install_pob_runtime,
+            commands::upsert_friend,
+            commands::remove_friend,
+            commands::refresh_friend,
+            commands::import_friend_source,
+            commands::sync_guilds,
+            commands::create_guild,
+            commands::join_guild,
+            commands::rotate_guild_invite,
+            commands::leave_guild,
+            commands::remove_guild_member,
+            commands::add_local_guild_member,
+            commands::fetch_guild_roster,
             runtime::runtime_stats,
         ])
         .on_window_event(on_window_event)

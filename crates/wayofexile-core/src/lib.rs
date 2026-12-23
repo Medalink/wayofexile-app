@@ -17,6 +17,6 @@ mod workspace;
 
 pub use error::{Error, Result};
 pub use game_data::GameData;
-pub use workspace::{Workspace, client_log_path};
+pub use workspace::{FieldUpdate, Workspace, client_log_path};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

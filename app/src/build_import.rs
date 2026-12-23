@@ -257,7 +257,11 @@ async fn load_maxroll_planner(
     Ok(guide)
 }
 
-async fn load_pobbin_xml(workspace: &Workspace, id: &str, force: bool) -> Result<String, String> {
+pub(crate) async fn load_pobbin_xml(
+    workspace: &Workspace,
+    id: &str,
+    force: bool,
+) -> Result<String, String> {
     let dir = cache_dir(workspace);
     let cache_path = dir.join(format!("pobbin-{}.xml", builds::short_hash(id)));
     if !force
@@ -275,7 +279,7 @@ async fn load_pobbin_xml(workspace: &Workspace, id: &str, force: bool) -> Result
     Ok(xml)
 }
 
-async fn load_poeninja_character_xml(
+pub(crate) async fn load_poeninja_character_xml(
     workspace: &Workspace,
     league: &str,
     account: &str,
@@ -333,7 +337,7 @@ async fn load_poeninja_character_xml(
     Ok(xml)
 }
 
-async fn load_poeninja_pob_xml(
+pub(crate) async fn load_poeninja_pob_xml(
     workspace: &Workspace,
     id: &str,
     force: bool,

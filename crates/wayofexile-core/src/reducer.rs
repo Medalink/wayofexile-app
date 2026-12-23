@@ -2,20 +2,33 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 
 use crate::game_data::{GameData, Stop, safe_band, xp_penalty_pct};
+use crate::import::{self, ImportSource};
 use crate::model::{
     ActSplit, AreaDeathSummary, AscensionTrial, CampaignBonus, CampaignBonusStatus,
-    CharacterProfile, ChatCommandKind, LevelSource, LevelTime, LogEvent, LogEventKind, MapRun,
-    PartyMember, ProgressState, RecentLogLine, RunState, RunStats, UnmatchedLine, VettingReport,
-    VettingSignal,
+    CharacterProfile, ChatChannel, ChatCommandKind, ChatMessage, LevelSource, LevelTime, LogEvent,
+    LogEventKind, MapRun, PartyMember, ProgressState, RecentLogLine, RunState, RunStats,
+    UnmatchedLine, VettingReport, VettingSignal,
 };
 
 const STALE_TAIL_MS: i64 = 30 * 60 * 1000;
 const MAX_RECENT_LINES: usize = 60;
+const MAX_CHAT_MESSAGES: usize = 200;
+const MAX_CHAT_LINKS: usize = 3;
 const MAX_MAP_RUNS: usize = 50;
 const RATE_WINDOW_LEVELS: usize = 3;
 const MAX_REPORT_UNMATCHED: usize = 200;
 const MAX_LEVEL: u8 = 100;
 const CHARACTER_SELECT_AREA: &str = "CharacterSelect";
+const BARE_CHAT_LINK_PREFIXES: [&str; 8] = [
+    "pobb.in/",
+    "www.pobb.in/",
+    "poe.ninja/poe2/",
+    "www.poe.ninja/poe2/",
+    "poe2.ninja/poe2/",
+    "www.poe2.ninja/poe2/",
+    "wayofexile.com/characters/",
+    "www.wayofexile.com/characters/",
+];
 
 pub const SIGNAL_TABLE: [(&str, &str); 16] = [
     ("session_start", "Log file opening"),
@@ -77,7 +90,71 @@ pub fn signal_of(kind: &LogEventKind) -> (&'static str, Option<String>) {
             "window_focus",
             Some(if *focused { "focused" } else { "unfocused" }.to_owned()),
         ),
+        LogEventKind::ChatMessage { .. } => ("chat_message", None),
     }
+}
+
+fn channel_label(channel: ChatChannel) -> &'static str {
+    match channel {
+        ChatChannel::Party => "party",
+        ChatChannel::Guild => "guild",
+        ChatChannel::Whisper => "whisper",
+    }
+}
+
+fn is_wayofexile_character_link(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    let rest = lower
+        .strip_prefix("https://wayofexile.com/characters/")
+        .or_else(|| lower.strip_prefix("https://www.wayofexile.com/characters/"));
+    let Some(rest) = rest else {
+        return false;
+    };
+    let path_only = rest.split(['?', '#']).next().unwrap_or_default();
+    let slug = path_only.strip_suffix('/').unwrap_or(path_only);
+    !slug.is_empty()
+        && slug
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+}
+
+fn extract_chat_links(text: &str) -> Vec<String> {
+    let mut links = Vec::new();
+    for raw in text.split_whitespace() {
+        if links.len() >= MAX_CHAT_LINKS {
+            break;
+        }
+        let cleaned = raw
+            .trim_start_matches(['(', '[', '<', '"', '\''])
+            .trim_end_matches(['.', ',', '!', '?', ')', '>', ']', '"', '\'']);
+        let lower = cleaned.to_ascii_lowercase();
+        let normalized = if let Some(rest) = cleaned
+            .strip_prefix("https://")
+            .or_else(|| lower.starts_with("https://").then(|| &cleaned[8..]))
+        {
+            format!("https://{rest}")
+        } else if BARE_CHAT_LINK_PREFIXES
+            .iter()
+            .any(|prefix| lower.starts_with(prefix))
+        {
+            format!("https://{cleaned}")
+        } else {
+            continue;
+        };
+        let supported = matches!(
+            import::classify_source(&normalized),
+            Ok(ImportSource::PobbinUrl { .. }
+                | ImportSource::PoeNinjaPobUrl { .. }
+                | ImportSource::PoeNinjaCharacterUrl { .. })
+        ) || is_wayofexile_character_link(&normalized);
+        if supported
+            && !normalized.chars().any(char::is_control)
+            && !links.iter().any(|existing| existing == &normalized)
+        {
+            links.push(normalized);
+        }
+    }
+    links
 }
 
 fn command_label(command: ChatCommandKind) -> &'static str {
@@ -139,6 +216,9 @@ pub fn describe(kind: &LogEventKind) -> (&'static str, String) {
                 if *joined { "joined" } else { "left" }
             ),
         ),
+        LogEventKind::ChatMessage {
+            channel, sender, ..
+        } => ("chat", format!("[{}] {sender}", channel_label(*channel))),
     }
 }
 
@@ -368,6 +448,7 @@ struct Machine<'a> {
     session_own: bool,
     session_foreign: bool,
     party: Vec<PartyMember>,
+    chat_messages: VecDeque<ChatMessage>,
     load_secs: f64,
     deaths: u32,
     deaths_confirmed: bool,
@@ -429,6 +510,7 @@ impl<'a> Machine<'a> {
             session_own: false,
             session_foreign: false,
             party: Vec::new(),
+            chat_messages: VecDeque::new(),
             load_secs: 0.0,
             deaths: 0,
             deaths_confirmed: false,
@@ -646,6 +728,37 @@ impl<'a> Machine<'a> {
             }
             LogEventKind::PlayerPresence { name, joined } => {
                 self.party_member(name, &event.ts).in_area = *joined;
+            }
+            LogEventKind::ChatMessage {
+                channel,
+                sender,
+                guild_tag,
+                text,
+                outgoing,
+            } => {
+                show_recent = false;
+                if *channel == ChatChannel::Party && !*outgoing {
+                    let own = self.pinned.as_deref().or(self.character.as_deref());
+                    if own != Some(sender.as_str()) {
+                        let member = self.party_member(sender, &event.ts);
+                        if guild_tag.is_some() {
+                            member.guild_tag.clone_from(guild_tag);
+                        }
+                    }
+                }
+                if self.chat_messages.len() == MAX_CHAT_MESSAGES {
+                    self.chat_messages.pop_front();
+                }
+                self.chat_messages.push_back(ChatMessage {
+                    ts_ms: event.ts_ms,
+                    ts: event.ts.clone(),
+                    channel: *channel,
+                    sender: sender.clone(),
+                    guild_tag: guild_tag.clone(),
+                    text: text.clone(),
+                    outgoing: *outgoing,
+                    links: extract_chat_links(text),
+                });
             }
             LogEventKind::PassiveAllocated { id, .. } => {
                 if !self.passives.contains(id) {
@@ -874,6 +987,7 @@ impl<'a> Machine<'a> {
                     deaths: 0,
                     in_area: false,
                     last_seen_ts: String::new(),
+                    guild_tag: None,
                 });
                 self.party.len() - 1
             }
@@ -891,6 +1005,7 @@ impl<'a> Machine<'a> {
         }
         self.settle_session_visits();
         self.party.clear();
+        self.chat_messages.clear();
         self.session_id = self.session_id.saturating_add(1);
         self.session_active_ms = 0;
         self.marker_active_ms = 0;
@@ -1701,6 +1816,7 @@ pub fn reduce(
         ascension_trials,
         map_runs,
         party: machine.party.clone(),
+        chat_messages: machine.chat_messages.iter().cloned().collect(),
         maps_completed,
         map_avg_secs,
         stats,

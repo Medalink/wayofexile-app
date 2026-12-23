@@ -10,10 +10,10 @@ Each actor owns its own file (no mixed writes):
 
 - `settings.json`: `Settings` (game dir, docs dir, pob2 dir, `pobRuntimeDir`, data dir, watch on/off, clipboard grading on/off, update track, window placement, `upload` config).
 - `tail-state.json`: `TailState` (`logPath`, `byteOffset`, `fileLen`, `lastLineTs`, `lastLineText`).
-- `journal.jsonl`: Append-only newline-delimited `LogEvent` records (privacy-clean: never stores global/trade/whisper/guild/party chat or server IPs). Other players' names appear only in level-up, death, `/whois` and joined/left-the-area records, stay on this machine, and are never uploaded.
-- `vetting.jsonl`: Append-only `VettingEntry` records (matched gameplay signal categories + unmatched `: ` system lines for beta testing on new patches; chat channels and instance server lines are excluded).
+- `journal.jsonl`: Append-only newline-delimited `LogEvent` records (privacy-clean: never stores global `#` or trade `$` chat or server IPs). Local party (`%`), guild (`&`), and whisper (`@From` / `@To`) chat messages stay strictly on this machine, are excluded from `vetting.jsonl` and `vetting-report.json`, and are never uploaded. Other players' names appear only in level-up, death, `/whois`, joined/left-the-area, and local chat records, stay on this machine, and are never uploaded.
+- `vetting.jsonl`: Append-only `VettingEntry` records (matched gameplay signal categories + unmatched `: ` system lines for beta testing on new patches; all chat channels and instance server lines are excluded).
 - `upload-state.json`: `UploadState` (`server`, `installId`, `token`, `linked`, `accountName`, `lastPayloadHash`, `lastSyncMs`, `totalUploads`, `log`; credentials clear automatically when switching servers and `token` is never returned over IPC).
-- `progress.json`: `ProgressState` (`selectedBuildId`, `pinnedCharacter`, `tickedStepIds`, `untickedSteps`, `claimedBonuses`, `atlasCounts`, `manualLevelOverride`, `recentKeys`).
+- `progress.json`: `ProgressState` (`selectedBuildId`, `pinnedCharacter`, `tickedStepIds`, `untickedSteps`, `claimedBonuses`, `atlasCounts`, `manualLevelOverride`, `recentKeys`, `friends`, `guilds`).
 - `overlay.json`: `OverlayConfig` (`visible`, `editMode`, `opacity`, `snapGrid`, `widgets` map of `id -> { enabled, x, y, width, ignoreClicks }`, `layout`, `fittedHeight`). `x`/`y` are screen percentages of each widget's anchor: top-left for most, bottom-centre for `xp` and `xprisk`, bottom-left for `gems`, bottom-right for `gear`, top-right for `vendor` and `passive`. No default position sits in the middle of the screen (25–75% across, 15–85% down). `xprisk` (`x: 50, y: 99.6, width: 36`) aligns over PoE2's bottom-center 10-segment XP bar and shows only during endgame combat or in edit mode. `passive` (the next passive after a level-up: the last three nodes on your path and the next one, held 10 s after it lands) `bonus` (the campaign bonus when you enter its zone, held 20 s) and `trial` (open Trials of Ascendancy when an unascended character enters town, held 20 s) show only during their moment, or in edit mode. A level-up also animates the newly due gems and gear into the `gems` and `gear` strips. `gems`, `gear`, `item` and `vendor` take clicks by default; the `vendor` widget is a Copy Regex button shown in town. When `layout` is below the current layout (4), loading resets every widget's position to the defaults (preserving default `width` values such as `xprisk`'s `36`), keeps its on/off and click settings, and drops widgets that no longer exist. The first time the overlay is shown and `fittedHeight` is null, the app sets `fontScale` from the screen height (1440 logical px = 100%, rounded to 5, clamped to 75–150) and records that height in `fittedHeight`; it never refits after that. The height comes from `[DISPLAY] resolution_height` in `poe2_production_Config.ini` (divided by the Windows display scale) when the game is not in borderless windowed mode, otherwise from the primary monitor. A `fontScale` other than 100 counts as the player's own choice and is kept.
 - `art/`: Cached official PoE2 icons (`ggg/` trade data and signed URL index, `items/` cached `web.poecdn.com` PNGs) plus optional local overrides. Dark-masked zone banners live in `app/ui/art/zones/`; passive tree data and art are bundled in `app/ui/art/tree/` (`data.json`, `atlas.json`, WebP sheets) and read by the UI directly.
 - `builds/`: Imported builds (`.xml` PoB2 exports, `.build` Build Planner files, `.maxroll.json` Maxroll profiles) plus `cache/` (24h local cache for fetched Maxroll guides/planners, `poe.ninja` characters/PoBs, and `pobb.in` pastes).
@@ -50,7 +50,7 @@ Each actor owns its own file (no mixed writes):
     "upload": {
       "enabled": false,
       "server": "",
-      "groups": { "sessions": true, "areas": true, "levels": true, "deaths": true, "rewards": true, "builds": false }
+      "groups": { "sessions": true, "areas": true, "levels": true, "deaths": true, "rewards": true, "builds": false, "gear": false }
     }
   },
   "health": {
@@ -112,7 +112,10 @@ Each actor owns its own file (no mixed writes):
       { "stopId": "G2_13", "areaName": "Trial of the Sekhemas", "group": "Act 2", "level": 22 }
     ],
     "party": [
-      { "name": "string", "class": "string | null", "level": "number | null", "deaths": 0, "inArea": true, "lastSeenTs": "19:06:02" }
+      { "name": "string", "class": "string | null", "level": "number | null", "deaths": 0, "inArea": true, "lastSeenTs": "19:06:02", "guildTag": "string | null" }
+    ],
+    "chatMessages": [
+      { "tsMs": 0, "ts": "19:06:05", "channel": "party | guild | whisper", "sender": "string", "guildTag": "string | null", "text": "string", "outgoing": false, "links": ["https://pobb.in/..."] }
     ],
     "mapRuns": [
       { "areaId": "MapRustbowl", "areaName": "Rustbowl", "areaLevel": 75, "tier": 11, "startedTs": "19:10:00", "secs": 184, "deaths": 0, "xpLost": 0, "xpLostPct": 0, "portals": 2, "active": true }
@@ -195,7 +198,13 @@ Each actor owns its own file (no mixed writes):
     "manualLevelOverride": null,
     "recentKeys": ["string"],
     "customVendorRegexes": { "build-id": "\"movement speed|spirit\"" },
-    "customLootFilters": { "build-id": "https://www.filterblade.xyz/..." }
+    "customLootFilters": { "build-id": "https://www.filterblade.xyz/..." },
+    "friends": [
+      { "id": "lowercase-name", "name": "string", "aliases": [], "note": "string | null", "guildTag": "string | null", "webSlug": "string | null", "sourceUrl": "string | null", "webStats": "FriendWebStats | null", "linkedCharacter": "LinkedCharacter | null", "pobSummary": "PobCalcSummary | null", "addedTsMs": 0, "lastSyncedMs": "number | null" }
+    ],
+    "guilds": [
+      { "slug": "string", "name": "string", "tag": "string | null", "description": "string | null", "role": "string | null", "remote": true, "memberCount": 1, "characterCount": 1, "inviteCode": "string | null", "members": [], "syncedTsMs": "number | null" }
+    ]
   },
   "overlay": {
     "visible": false,
@@ -406,7 +415,7 @@ A `suggested` vendor regex has two quoted groups, and the game shows only items 
 - `update_install() -> Result<(), String>`
 - `upload_status() -> UploadStatusView` (`{ enabled, server, serverError, registered, connected, linked, accountName, linkCode, busy, lastSyncMs, totalUploads, lastError, note, log: [{ atMs, ok, groups, bytes, message }] }`; never exposes `token` or `installId`)
 - `upload_check() -> Result<UploadStatusView, String>` (registers via `POST /api/v1/installs` if needed and calls `GET /api/v1/installs/me` with `Authorization: Bearer <token>` and `x-install-id: <installId>`)
-- `upload_sync_now() -> Result<UploadStatusView, String>` (uploads privacy-filtered `UploadPayload` `{ schemaVersion, appVersion, groups, character, sessions?, areas?, levels?, deaths?, rewards?, build? }` via `POST /api/v1/upload/sync`; switches off any groups returned in `refused` locally without modifying `enabled` or `server`; background auto-sync enforces a 30s minimum interval, exponential backoff on failure/429, and pauses on HTTP 401 until a manual check/sync)
+- `upload_sync_now() -> Result<UploadStatusView, String>` (uploads privacy-filtered `UploadPayload` `{ schemaVersion, appVersion, groups, character, sessions?, areas?, levels?, deaths?, rewards?, build?, gear? }` via `POST /api/v1/upload/sync`; `gear` is opt-in and default `false`, includes capped equipped items, skills, passive nodes, weapon sets, and optional PoB2 summary when available, and never includes `chatMessages`; switches off any groups returned in `refused` locally without modifying `enabled` or `server`; background auto-sync enforces a 30s minimum interval, exponential backoff on failure/429, and pauses on HTTP 401 until a manual check/sync)
 - `upload_link_code() -> Result<UploadStatusView, String>` (requests a one-time link code via `POST /api/v1/installs/link-code`)
 - `upload_unlink() -> Result<UploadStatusView, String>` (unlinks this install via `DELETE /api/v1/installs/me/link`)
 - `toggle_passive_node(graph_id: u32, allocated: bool) -> AppSnapshot` (sets a manual passive allocation override for the active character)
@@ -420,6 +429,18 @@ A `suggested` vendor regex has two quoted groups, and the game shows only items 
 - `pob_calc(options: Option<PobCalcOptions>) -> Result<PobEngineStatus, String>` (runs the persistent PoB2 worker process with optional `{ skillGroup, weaponSet, bossMode }`, caches the summary, emits `wayofexile:pob-calc`, and returns status)
 - `pob_compare_item(raw: String) -> Result<Option<PobItemImpact>, String>` (ensures the active build XML is loaded on the warm PoB2 worker and returns real DPS, EHP, defense, resist, attribute deltas, verdict, and tips)
 - `install_pob_runtime() -> Result<PobEngineStatus, String>` (downloads the latest PoB2 portable release ZIP from GitHub Releases or `WAYOFEXILE_POB_RELEASE_BASE` loopback override, extracts only headless runtime files into `<data>/pob-runtime/`, saves `settings.pobRuntimeDir`, and returns status)
+- `upsert_friend(name: String, note: Option<String>, web_slug: Option<String>, source_url: Option<String>, guild_tag: Option<String>) -> AppSnapshot` (adds or updates a local friend entry in `progress.friends`)
+- `remove_friend(id: String) -> AppSnapshot` (removes a friend entry by normalized lowercase ID)
+- `refresh_friend(friend_id: String) -> Result<AppSnapshot, String>` (looks up the friend on `{server}/api/v1/public/characters/{slug}` or `?q={name}` and stores `webStats` plus `linkedCharacter`, `pobSummary`, and `gearFromWeb: true` when the server shares `gear`; clears stale web gear only when `gearFromWeb` is `true`, preserving manual PoB2/pobb.in/poe.ninja imports)
+- `import_friend_source(friend_id: String, source: String) -> Result<AppSnapshot, String>` (validates and fetches/parses `source` before creating or mutating the friend entry; imports gear, passives, and optional isolated PoB2 calculation from a `wayofexile.com/characters/{slug}` link, `poe.ninja`, `pobb.in`, PoB2 share code, or PoB2 XML, setting `gearFromWeb: true` for web gear and `gearFromWeb: false` for non-web imports)
+- `sync_guilds() -> Result<AppSnapshot, String>` (fetches `GET /api/v1/guilds` and public rosters `GET /api/v1/public/guilds/{slug}` for synced guilds, merging while keeping local-only guilds)
+- `create_guild(name: String, tag: Option<String>, description: Option<String>, local_only: Option<bool>) -> Result<AppSnapshot, String>` (creates a local guild when offline or `localOnly` is true, or calls `POST /api/v1/guilds` when website sync is enabled)
+- `join_guild(invite_code: String) -> Result<AppSnapshot, String>` (joins a synced guild via `POST /api/v1/guilds/join` and refreshes its roster)
+- `rotate_guild_invite(slug: String) -> Result<AppSnapshot, String>` (rotates a synced guild's invite code via `POST /api/v1/guilds/{slug}/invite`)
+- `leave_guild(slug: String) -> Result<AppSnapshot, String>` (calls `DELETE /api/v1/guilds/{slug}/leave` for synced guilds and removes the guild from `progress.guilds`)
+- `remove_guild_member(slug: String, member_id: Option<u64>, char_name: Option<String>) -> Result<AppSnapshot, String>` (calls `DELETE /api/v1/guilds/{slug}/members/{memberId}` for synced guilds or removes a local member by `charName`)
+- `add_local_guild_member(slug: String, char_name: String, role: Option<String>) -> AppSnapshot` (adds or updates a member in a local-only guild)
+- `fetch_guild_roster(slug: String) -> Result<AppSnapshot, String>` (fetches a public guild roster via `GET /api/v1/public/guilds/{slug}` and merges it into `progress.guilds`)
 - `runtime_stats() -> RuntimeStats` (`cpuPercent` core-normalized 0..100, `residentBytes`, `virtualBytes`, `threads`, `uptimeSecs`, `readBytes`, `writeBytes` summed across the host and WebView2 descendant process tree)
 
 ## Tauri Events

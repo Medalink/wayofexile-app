@@ -428,6 +428,51 @@ pub fn status(app: &AppHandle) -> PobEngineStatus {
     status_from_workspace(app)
 }
 
+pub fn current_calc_summary(app: &AppHandle) -> Option<PobCalcSummary> {
+    status_from_workspace(app).calc
+}
+
+pub fn calc_external_xml(
+    app: &AppHandle,
+    xml: &str,
+    source: &str,
+) -> Result<PobCalcSummary, String> {
+    let engine = app.state::<PobEngine>();
+    if engine.shutting_down.load(Ordering::Acquire) {
+        return Err("PoB2 engine is shutting down".to_owned());
+    }
+    let workspace = app.state::<Workspace>();
+    let runtime_dir = workspace.resolved_pob_runtime().ok_or_else(|| {
+        "PoB2 runtime not found. Install it or set the folder in Settings.".to_owned()
+    })?;
+    let mut worker = WorkerHandle::spawn(&runtime_dir)?;
+    let req = serde_json::json!({
+        "cmd": "load",
+        "xml": xml,
+        "source": source,
+        "weaponSet": serde_json::Value::Null,
+        "skillGroup": serde_json::Value::Null,
+        "bossMode": normalize_boss_mode("pinnacle"),
+    });
+    match worker.send(&req, LOAD_TIMEOUT) {
+        Ok(resp) if resp.ok => {
+            worker.shutdown(true);
+            resp.calc
+                .ok_or_else(|| "PoB2 worker returned no calculation summary".to_owned())
+        }
+        Ok(resp) => {
+            worker.shutdown(false);
+            Err(resp
+                .error
+                .unwrap_or_else(|| "PoB2 calculation failed".to_owned()))
+        }
+        Err(err) => {
+            worker.shutdown(false);
+            Err(err)
+        }
+    }
+}
+
 pub fn is_ready_for_compare(app: &AppHandle) -> bool {
     let engine = app.state::<PobEngine>();
     if engine.shutting_down.load(Ordering::Acquire) {

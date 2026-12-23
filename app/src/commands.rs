@@ -15,7 +15,7 @@ use wayofexile_core::{GameData, Workspace};
 
 use crate::build_import::{self, ImportBuildResult};
 use crate::state::{apply_overlay_now, publish, snapshot, text};
-use crate::{art, clipboard, hotkey, overlay, pob_engine, updater, upload, watch};
+use crate::{art, clipboard, hotkey, overlay, pob_engine, social, updater, upload, watch};
 
 static GRADE_SEQ: AtomicU64 = AtomicU64::new(0);
 static GRADE_COMMIT_LOCK: Mutex<()> = Mutex::new(());
@@ -606,4 +606,100 @@ pub fn write_level_loot_filter(
         written_path: path.to_string_lossy().into_owned(),
         snapshot: Box::new(snapshot),
     })
+}
+
+#[tauri::command(async)]
+pub fn upsert_friend(
+    app: AppHandle,
+    state: State<'_, Workspace>,
+    name: String,
+    note: Option<String>,
+    web_slug: Option<String>,
+    source_url: Option<String>,
+    guild_tag: Option<String>,
+) -> Result<AppSnapshot, String> {
+    publish_after(
+        &app,
+        state.upsert_friend(&name, note, web_slug, source_url, guild_tag),
+    )
+}
+
+#[tauri::command(async)]
+pub fn remove_friend(
+    app: AppHandle,
+    state: State<'_, Workspace>,
+    id: String,
+) -> Result<AppSnapshot, String> {
+    publish_after(&app, state.remove_friend(&id))
+}
+
+#[tauri::command]
+pub async fn refresh_friend(app: AppHandle, friend_id: String) -> Result<AppSnapshot, String> {
+    social::refresh_friend(&app, friend_id).await
+}
+
+#[tauri::command]
+pub async fn import_friend_source(
+    app: AppHandle,
+    friend_id: String,
+    source: String,
+) -> Result<AppSnapshot, String> {
+    social::import_friend_source(&app, friend_id, source).await
+}
+
+#[tauri::command]
+pub async fn sync_guilds(app: AppHandle) -> Result<AppSnapshot, String> {
+    social::sync_guilds(&app).await
+}
+
+#[tauri::command]
+pub async fn create_guild(
+    app: AppHandle,
+    name: String,
+    tag: Option<String>,
+    description: Option<String>,
+    local_only: Option<bool>,
+) -> Result<AppSnapshot, String> {
+    social::create_guild(&app, name, tag, description, local_only.unwrap_or(false)).await
+}
+
+#[tauri::command]
+pub async fn join_guild(app: AppHandle, invite_code: String) -> Result<AppSnapshot, String> {
+    social::join_guild(&app, invite_code).await
+}
+
+#[tauri::command]
+pub async fn rotate_guild_invite(app: AppHandle, slug: String) -> Result<AppSnapshot, String> {
+    social::rotate_guild_invite(&app, slug).await
+}
+
+#[tauri::command]
+pub async fn leave_guild(app: AppHandle, slug: String) -> Result<AppSnapshot, String> {
+    social::leave_guild(&app, slug).await
+}
+
+#[tauri::command]
+pub async fn remove_guild_member(
+    app: AppHandle,
+    slug: String,
+    member_id: Option<u64>,
+    char_name: Option<String>,
+) -> Result<AppSnapshot, String> {
+    social::remove_guild_member(&app, slug, member_id, char_name).await
+}
+
+#[tauri::command(async)]
+pub fn add_local_guild_member(
+    app: AppHandle,
+    state: State<'_, Workspace>,
+    slug: String,
+    char_name: String,
+    role: Option<String>,
+) -> Result<AppSnapshot, String> {
+    publish_after(&app, state.add_local_guild_member(&slug, &char_name, role))
+}
+
+#[tauri::command]
+pub async fn fetch_guild_roster(app: AppHandle, slug: String) -> Result<AppSnapshot, String> {
+    social::fetch_guild_roster(&app, slug).await
 }

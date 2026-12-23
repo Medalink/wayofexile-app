@@ -1,7 +1,9 @@
-use crate::model::{ChatCommandKind, LogEvent, LogEventKind};
+use crate::model::{ChatChannel, ChatCommandKind, LogEvent, LogEventKind};
 
 const SNIPPET_MAX_CHARS: usize = 120;
 const UNMATCHED_MAX_CHARS: usize = 200;
+const CHAT_TEXT_MAX_CHARS: usize = 400;
+const CHAT_TAG_MAX_CHARS: usize = 16;
 const CHAT_PREFIXES: [char; 5] = ['#', '$', '@', '&', '%'];
 const NPC_CONNECTORS: [&str; 9] = ["of", "the", "in", "and", "de", "von", "van", "la", "du"];
 const KNOWN_SINGLE_NAME_NPCS: [&str; 16] = [
@@ -149,8 +151,11 @@ fn classify(stamp: &Stamp, level: Option<&str>, body: &str) -> ParsedLine {
     let Some(first) = body.chars().next() else {
         return ParsedLine::Ignored;
     };
-    if CHAT_PREFIXES.contains(&first) || body.contains("instance server") {
+    if body.contains("instance server") {
         return ParsedLine::Ignored;
+    }
+    if CHAT_PREFIXES.contains(&first) {
+        return parse_chat(body).map_or(ParsedLine::Ignored, |kind| stamp.event(kind));
     }
     if let Some(kind) = parse_tagged(body).or_else(|| parse_passive(body)) {
         return stamp.event(kind);
@@ -162,6 +167,47 @@ fn classify(stamp: &Stamp, level: Option<&str>, body: &str) -> ParsedLine {
         return stamp.event(kind);
     }
     ParsedLine::Ignored
+}
+
+fn parse_chat(body: &str) -> Option<LogEventKind> {
+    let (channel, outgoing, rest) = if let Some(rest) = body.strip_prefix('%') {
+        (ChatChannel::Party, false, rest)
+    } else if let Some(rest) = body.strip_prefix('&') {
+        (ChatChannel::Guild, false, rest)
+    } else if let Some(rest) = body.strip_prefix("@From ") {
+        (ChatChannel::Whisper, false, rest)
+    } else {
+        let rest = body.strip_prefix("@To ")?;
+        (ChatChannel::Whisper, true, rest)
+    };
+    let (head, raw_text) = rest.trim_start().split_once(": ")?;
+    let head = head.trim();
+    let (guild_tag, sender) = if let Some(after_open) = head.strip_prefix('<') {
+        let (raw_tag, after_close) = after_open.split_once('>')?;
+        let tag = raw_tag.trim();
+        let tag_len = tag.chars().count();
+        if tag_len == 0 || tag_len > CHAT_TAG_MAX_CHARS || tag.chars().any(char::is_control) {
+            return None;
+        }
+        (Some(tag.to_owned()), after_close.trim())
+    } else {
+        (None, head)
+    };
+    if !is_character_name(sender) {
+        return None;
+    }
+    let trimmed = raw_text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let text: String = trimmed.chars().take(CHAT_TEXT_MAX_CHARS).collect();
+    Some(LogEventKind::ChatMessage {
+        channel,
+        sender: sender.to_owned(),
+        guild_tag,
+        text,
+        outgoing,
+    })
 }
 
 fn parse_tagged(body: &str) -> Option<LogEventKind> {

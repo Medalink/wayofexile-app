@@ -169,10 +169,10 @@ async function cliLane(ctx) {
     expectTrue(`the session clock runs up to now (sessionSecs ${snap.run.sessionSecs})`, snap.run.sessionSecs >= 95 * 60 + 40);
   });
 
-  await check("cli: chat lines and the server address never reach journal.jsonl or vetting.jsonl", async () => {
+  await check("cli: global/trade chat and the server address never reach journal.jsonl and no chat reaches vetting.jsonl", async () => {
     const journal = readText(path.join(fx.out, "journal.jsonl"));
     const vetting = readText(path.join(fx.out, "vetting.jsonl"));
-    expectAbsent("journal.jsonl", journal, privateStrings);
+    expectAbsent("journal.jsonl", journal, [...CHAT_MARKERS.slice(0, 2), SERVER_IP]);
     expectAbsent("vetting.jsonl", vetting, privateStrings);
     expectTrue("the journal has events", journal.length > 0);
   });
@@ -1346,7 +1346,132 @@ function mockArtServer() {
 function mockUploadServer() {
   const requests = [];
   const payloads = [];
-  const state = { linked: false, accountName: "Medalink", refused: [] };
+  const state = { linked: false, accountName: "Medalink", refused: [], shareFriendGear: true, guilds: new Map() };
+  const sampleFriendBase = {
+    slug: "friend-exile",
+    name: "FriendExile",
+    class: "Witch",
+    level: 88,
+    patch: "0.5.5h",
+    areaId: "MapRustbowl",
+    areaName: "Rustbowl",
+    accountName: "AllyAccount",
+    syncCount: 4,
+    lastSyncedAt: "2026-12-23T12:00:00Z",
+    areas: {
+      visitedAreas: ["MapRustbowl"],
+      mapRuns: [],
+      mapsCompleted: 18,
+      mapAvgSecs: 210,
+    },
+    levels: {
+      levelTimes: [],
+      xpPerHour: 14500000,
+    },
+    deaths: {
+      deaths: 2,
+    },
+    rewards: {
+      rewardsEarned: ["+5% to Lightning Resistance"],
+      campaignBonuses: [
+        { stopId: "G1_2", group: "Act 1", areaName: "Clearfell", level: 2, reward: "+5% to Cold Resistance", boss: null, status: "earned", autoDetected: true },
+        { stopId: "G1_11", group: "Act 1", areaName: "Hunting Grounds", level: 10, reward: "+20 to Spirit", boss: null, status: "missed", autoDetected: false },
+      ],
+    },
+    build: {
+      name: "Stormweaver Spark",
+      ascendancy: "Stormweaver",
+      sourceUrl: "https://pobb.in/demo-pob",
+    },
+  };
+  const sampleGear = {
+    league: "Standard",
+    ascendancy: "Stormweaver",
+    passiveGraphIds: [32151, 25482, 44871],
+    passiveWeaponSets: { "44871": 1 },
+    equippedItems: [
+      { slot: "Helmet", name: "Tempest Crown", base: "Feathered Tiara", itemClass: "Helmets", rarity: "Rare", itemLevel: 82, quality: 20, explicitMods: ["+90 to maximum Life", "+34% to Lightning Resistance"], mods: ["+90 to maximum Life", "+34% to Lightning Resistance"] },
+      { slot: "Body Armour", name: "Storm Shroud", base: "Hexer's Robe", itemClass: "Body Armours", rarity: "Unique", itemLevel: 80, explicitMods: ["+140 to maximum Energy Shield", "+28% to Cold Resistance"], mods: ["+140 to maximum Energy Shield", "+28% to Cold Resistance"] },
+      { slot: "Weapon 1", name: "Crackling Branch", base: "Voltaic Staff", itemClass: "Staves", rarity: "Rare", itemLevel: 84, explicitMods: ["+3 to Level of all Lightning Spell Skills", "80% increased Spell Damage"], mods: ["+3 to Level of all Lightning Spell Skills", "80% increased Spell Damage"] },
+      { slot: "Ring 1", name: "Voltaic Loop", base: "Topaz Ring", itemClass: "Rings", rarity: "Rare", itemLevel: 79, explicitMods: ["+42% to Lightning Resistance", "+55 to maximum Life"], mods: ["+42% to Lightning Resistance", "+55 to maximum Life"] },
+    ],
+    equippedSkills: [
+      { mainSkill: "Spark", level: 20, quality: 20, supports: ["Arcane Tempo", "Persistence"], socketGroupIndex: 1, weaponSet: 1 },
+    ],
+    pob: {
+      runtimeVersion: "0.14.0",
+      activeSkillName: "Spark",
+      dpsMetricLabel: "Full DPS",
+      combinedDps: 182400,
+      fullDps: 182400,
+      totalGemDps: 215000,
+      ehp: 31200,
+      life: 1850,
+      energyShield: 3420,
+      mana: 1600,
+      spirit: 120,
+      spiritUnreserved: 20,
+      fireRes: 76,
+      fireResMax: 75,
+      coldRes: 75,
+      coldResMax: 75,
+      lightningRes: 68,
+      lightningResMax: 75,
+      chaosRes: 12,
+      chaosResMax: 75,
+      skillsDps: [
+        { index: 1, name: "Spark", label: "Spark", enabled: true, calculated: true, active: true, includeInFullDps: true, level: 20, quality: 20, supports: ["Arcane Tempo", "Persistence"], combinedDps: 182400, hitDps: 182400, dotDps: 0, averageDamage: 34000, speed: 5.36, critChance: 32, manaCost: 42, dpsSharePct: 84.8 },
+        { index: 2, name: "Orb of Storms", label: "Orb of Storms", enabled: true, calculated: true, active: false, includeInFullDps: true, level: 19, quality: 0, supports: ["Font of Rage"], combinedDps: 32600, hitDps: 32600, dotDps: 0, averageDamage: 12000, speed: 2.71, critChance: 28, manaCost: 35, dpsSharePct: 15.2 },
+      ],
+    },
+  };
+  const friendDetailPayload = () => state.shareFriendGear
+    ? { ...sampleFriendBase, groups: ["sessions", "areas", "levels", "deaths", "rewards", "builds", "gear"], gear: sampleGear }
+    : { slug: sampleFriendBase.slug, name: sampleFriendBase.name, class: sampleFriendBase.class, level: sampleFriendBase.level, patch: sampleFriendBase.patch, areaId: sampleFriendBase.areaId, areaName: sampleFriendBase.areaName, accountName: sampleFriendBase.accountName, groups: ["areas", "deaths"], syncCount: sampleFriendBase.syncCount + 1, lastSyncedAt: sampleFriendBase.lastSyncedAt, areas: sampleFriendBase.areas, deaths: sampleFriendBase.deaths };
+  const friendSummaryPayload = () => ({
+    slug: sampleFriendBase.slug,
+    name: sampleFriendBase.name,
+    class: sampleFriendBase.class,
+    level: sampleFriendBase.level,
+    patch: sampleFriendBase.patch,
+    areaName: sampleFriendBase.areaName,
+    accountName: sampleFriendBase.accountName,
+    groups: ["sessions", "areas", "levels", "deaths", "rewards", "builds", "gear"],
+    lastSyncedAt: sampleFriendBase.lastSyncedAt,
+    mapsCompleted: sampleFriendBase.areas.mapsCompleted,
+    mapAvgSecs: sampleFriendBase.areas.mapAvgSecs,
+    deaths: sampleFriendBase.deaths.deaths,
+    bonusesEarned: 1,
+    bonusesTotal: 2,
+    buildName: sampleFriendBase.build.name,
+    equippedItemCount: sampleGear.equippedItems.length,
+    equippedSkillCount: sampleGear.equippedSkills.length,
+    passiveCount: sampleGear.passiveGraphIds.length,
+    ascendancy: sampleGear.ascendancy,
+    dps: sampleGear.pob.fullDps,
+    dpsLabel: sampleGear.pob.dpsMetricLabel,
+    totalGemDps: sampleGear.pob.totalGemDps,
+    ehp: sampleGear.pob.ehp,
+    fireRes: sampleGear.pob.fireRes,
+    coldRes: sampleGear.pob.coldRes,
+    lightningRes: sampleGear.pob.lightningRes,
+    chaosRes: sampleGear.pob.chaosRes,
+  });
+  const publicGuildPayload = (record) => ({
+    slug: record.slug,
+    name: record.name,
+    tag: record.tag,
+    description: record.description,
+    memberCount: record.members.length,
+    characterCount: record.members.reduce((acc, m) => acc + m.characters.length, 0),
+    totalMapsCompleted: record.members.reduce((acc, m) => acc + m.characters.reduce((s, c) => s + (c.mapsCompleted ?? 0), 0), 0),
+    topLevel: sampleFriendBase.level,
+    createdAt: "2026-12-23T12:00:00Z",
+    updatedAt: "2026-12-23T12:00:00Z",
+    members: record.members,
+    roster: record.members.flatMap((m) => m.characters.map((c) => ({ ...c, memberId: m.id, memberRole: m.role }))),
+  });
+  let inviteSeq = 1;
   const server = http.createServer((request, response) => {
     const url = new URL(request.url ?? "/", "http://mock");
     requests.push(`${request.method} ${url.pathname}`);
@@ -1357,6 +1482,20 @@ function mockUploadServer() {
         response.writeHead(status, { "content-type": "application/json" });
         response.end(JSON.stringify(value));
       };
+      if (request.method === "GET" && url.pathname === "/api/v1/public/characters") {
+        const q = (url.searchParams.get("q") ?? "").trim().toLowerCase();
+        const items = (!q || sampleFriendBase.name.toLowerCase().includes(q)) ? [friendSummaryPayload()] : [];
+        return json(200, { characters: items });
+      }
+      if (request.method === "GET" && url.pathname === `/api/v1/public/characters/${sampleFriendBase.slug}`) {
+        return json(200, { character: friendDetailPayload() });
+      }
+      if (request.method === "GET" && url.pathname.startsWith("/api/v1/public/guilds/")) {
+        const slug = url.pathname.slice("/api/v1/public/guilds/".length);
+        const record = state.guilds.get(slug);
+        if (!record) return json(404, { error: "not found" });
+        return json(200, { guild: publicGuildPayload(record) });
+      }
       if (request.method === "POST" && url.pathname === "/api/v1/installs") {
         return json(201, { installId: "inst-demo-1", token: "tok-secret-demo-99" });
       }
@@ -1377,6 +1516,79 @@ function mockUploadServer() {
       }
       if (request.method === "DELETE" && url.pathname === "/api/v1/installs/me/link") {
         state.linked = false;
+        response.writeHead(204);
+        response.end();
+        return undefined;
+      }
+      if (request.method === "GET" && url.pathname === "/api/v1/guilds") {
+        return json(200, {
+          guilds: [...state.guilds.values()].map((record) => ({
+            ...publicGuildPayload(record),
+            role: record.role,
+            myRole: record.role,
+            myMemberId: record.myMemberId,
+          })),
+        });
+      }
+      if (request.method === "POST" && url.pathname === "/api/v1/guilds") {
+        const input = JSON.parse(body || "{}");
+        const slug = String(input.name || "guild").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "guild";
+        const record = {
+          slug,
+          name: input.name || "Guild",
+          tag: input.tag || null,
+          description: input.description || null,
+          role: "owner",
+          myMemberId: 101,
+          inviteCode: `WRAE-INV-${inviteSeq++}`,
+          members: [
+            {
+              id: 101,
+              role: "owner",
+              accountName: "AllyAccount",
+              joinedAt: "2026-12-23T12:00:00Z",
+              characters: [friendSummaryPayload()],
+            },
+            {
+              id: 102,
+              role: "member",
+              accountName: "NewJoiner",
+              joinedAt: "2026-12-23T12:05:00Z",
+              characters: [],
+            },
+          ],
+        };
+        state.guilds.set(slug, record);
+        return json(201, {
+          guild: publicGuildPayload(record),
+          inviteCode: record.inviteCode,
+          role: record.role,
+          myRole: record.role,
+          myMemberId: record.myMemberId,
+        });
+      }
+      if (request.method === "POST" && url.pathname === "/api/v1/guilds/join") {
+        const input = JSON.parse(body || "{}");
+        const found = [...state.guilds.values()].find((g) => g.inviteCode === input.inviteCode);
+        if (!found) return json(404, { error: "invalid invite" });
+        return json(200, {
+          guild: publicGuildPayload(found),
+          role: "member",
+          myRole: "member",
+          myMemberId: 102,
+          joined: false,
+        });
+      }
+      const inviteMatch = /^\/api\/v1\/guilds\/([^/]+)\/invite$/.exec(url.pathname);
+      if (request.method === "POST" && inviteMatch) {
+        const record = state.guilds.get(inviteMatch[1]);
+        if (!record) return json(404, { error: "not found" });
+        record.inviteCode = `WRAE-INV-${inviteSeq++}`;
+        return json(200, { inviteCode: record.inviteCode });
+      }
+      const leaveMatch = /^\/api\/v1\/guilds\/([^/]+)\/leave$/.exec(url.pathname);
+      if (request.method === "DELETE" && leaveMatch) {
+        state.guilds.delete(leaveMatch[1]);
         response.writeHead(204);
         response.end();
         return undefined;
@@ -1545,7 +1757,7 @@ async function appLane(ctx, lane) {
       expectEqual("watcher status", await app.evaluate(text("#watch-status")), "Reading Client.txt");
       expectEqual("top bar stays 44px single row", Math.round(await app.evaluate(`document.querySelector(".jx-top").getBoundingClientRect().height`)), 44);
       expectEqual("bottom bar stays 44px single row", Math.round(await app.evaluate(`document.querySelector(".jx-statusbar").getBoundingClientRect().height`)), 44);
-      expectEqual("boxed nav tabs with icons", await app.evaluate(count(".jx-tabs a svg")), 8);
+      expectEqual("boxed nav tabs with icons", await app.evaluate(count(".jx-tabs a svg")), 9);
       const gameData = JSON.parse(fs.readFileSync(path.join(REPO, "crates/wayofexile-core/data/poe2_data.json"), "utf8"));
       const partCount = gameData.parts.length;
       const bonusCount = gameData.stops.filter((stop) => stop.reward).length;
@@ -1906,6 +2118,133 @@ async function appLane(ctx, lane) {
       await shot("settings-updates");
       await noBanner("settings");
       noProblems("settings");
+    });
+
+    await check("app: Group tab, Friend Inspector, Guilds, Chat linking, and opt-in Gear upload work end to end", async () => {
+      await view("settings");
+      await app.evaluate(click('[data-subnav="settings"] [data-sub="sync"]'));
+      await app.until(`document.getElementById("settings").dataset.sub === "sync"`, "Sync tab opens for gear upload check");
+      expectEqual("opt-in gear upload checkbox starts unchecked", await app.evaluate(`document.getElementById("set-up-gear").checked`), false);
+      await app.evaluate(click("#sy-enabled"));
+      await app.until(`document.getElementById("sy-enabled").checked && !document.getElementById("sy-sync").disabled`, "sync enabled for gear upload check", 8000);
+
+      const gearOffCount = uploadSrv.payloads.length;
+      await app.evaluate(click("#sy-sync"));
+      await waitFile(() => uploadSrv.payloads.length > gearOffCount, "sync with gear off sent payload");
+      const payloadGearOff = uploadSrv.payloads[uploadSrv.payloads.length - 1];
+      expectEqual("gear group omitted when #set-up-gear is unchecked", payloadGearOff.parsed.gear, undefined);
+      expectEqual("chatMessages never present when gear off", "chatMessages" in payloadGearOff.parsed, false);
+
+      await app.evaluate(`window.__TAURI__.core.invoke("link_poeninja_character", { url: ${js(pobShareCode(pobXmlWithAscendancy("Stormweaver")))} })`);
+      await app.evaluate(click("#set-up-gear"));
+      await app.until(`document.getElementById("set-up-gear").checked`, "#set-up-gear checked");
+      await app.until(`!document.getElementById("sy-sync").disabled`, "sync button ready");
+      const gearOnCount = uploadSrv.payloads.length;
+      await app.evaluate(click("#sy-sync"));
+      await waitFile(() => uploadSrv.payloads.length > gearOnCount, "sync with gear on sent payload");
+      const payloadGearOn = uploadSrv.payloads[uploadSrv.payloads.length - 1];
+      expectTrue("gear group sent when #set-up-gear is checked", Boolean(payloadGearOn.parsed.gear));
+      expectEqual("chatMessages never present when gear on", "chatMessages" in payloadGearOn.parsed, false);
+
+      const socialLog = logWriter();
+      const t = Date.now() + 3000;
+      socialLog.at(t, `: FriendExile has joined the area.`);
+      socialLog.at(t + 1000, `%<WRAE> FriendExile: check this out https://pobb.in/demo-pob`);
+      socialLog.at(t + 2000, `&<WRAE> GuildMate: running T15 maps`);
+      socialLog.at(t + 3000, `@From <WRAE> FriendExile: ready for boss`);
+      fs.appendFileSync(fx.clientTxt, socialLog.text());
+
+      await view("stats");
+      await app.until(`${text("#rs-party-table")}.includes("FriendExile") && ${text("#rs-party-table")}.includes("WRAE")`, "Stats Session party renders enriched party member with guild tag", 8000);
+      expectTrue("Stats Session party has Add friend action", (await app.evaluate(text("#rs-party-table"))).includes("Add friend"));
+
+      await view("group");
+      await app.until(`${text("#gp-party-list")}.includes("FriendExile") && ${text("#gp-party-chat")}.includes("pobb.in/demo-pob")`, "Group Active party shows roster and party chat with link button", 8000);
+      expectTrue("Group Active party shows 1-click Load link button", await app.evaluate(`Boolean(document.querySelector("#gp-party-chat .gp-link-btn"))`));
+      await sleep(150);
+      await shot("group-party");
+
+      await app.evaluate(click("#gp-tab-friends"));
+      await app.until(`!document.getElementById("gp-friends").hidden`, "Friends sub-tab opens");
+      await app.evaluate(`(() => {
+        document.getElementById("gp-friend-name").value = "FriendExile";
+        document.getElementById("gp-friend-note").value = "Carry aura bot";
+        document.getElementById("gp-friend-form").requestSubmit();
+        return true;
+      })()`);
+      await app.until(`${text("#gp-friends-list")}.includes("FriendExile") && ${text("#gp-friends-list")}.includes("182K") && ${text("#gp-friends-list")}.includes("Rustbowl")`, "Friend card shows live level, area, XP/h, DPS, and EHP", 10_000);
+      expectTrue("Friend card shows live EHP", (await app.evaluate(text("#gp-friends-list"))).includes("31.2K EHP"));
+
+      await app.evaluate(`([...document.querySelectorAll('#gp-friends-list .gp-friend-card button')].find((b) => b.textContent.trim() === "Inspect")).click()`);
+      await app.until(`!document.getElementById("gp-inspector").hidden && ${text("#gp-insp-name")} === "FriendExile" && Boolean(document.querySelector('#gp-insp-items .eq-slot[data-slot="Helmet"]'))`, "Friend Inspector opens with PoE2 paper doll", 8000);
+      expectTrue("Friend Inspector renders skills DPS", (await app.evaluate(text("#gp-insp-skills"))).includes("Spark") && (await app.evaluate(text("#gp-insp-skills"))).includes("182K"));
+      await app.evaluate(`(() => {
+        const slot = document.querySelector('#gp-insp-items .eq-slot[data-slot="Helmet"]');
+        slot.dispatchEvent(new MouseEvent("mouseenter", { bubbles: true }));
+        slot.focus();
+        return true;
+      })()`);
+      await app.until(`!document.getElementById("eq-tooltip").hidden && ${text("#eq-tooltip")}.includes("Tempest Crown")`, "Hovering friend paper doll slot opens #eq-tooltip", 5000);
+      await sleep(150);
+      await shot("group-friend-inspector");
+      await app.evaluate(`(document.activeElement || document.body).dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }))`);
+      await app.until(`document.getElementById("eq-tooltip").hidden`, "Escape dismisses friend tooltip", 5000);
+
+      await app.evaluate(click("#gp-insp-tree"));
+      await app.until(`document.body.dataset.view === "tree" && !document.getElementById("tr-inspect-banner").hidden`, "View passive tree enters read-only inspect mode", 10_000);
+      expectTrue("Tree inspect banner names FriendExile", (await app.evaluate(text("#tr-inspect-text"))).includes("FriendExile"));
+      await app.evaluate(click("#tr-inspect-exit"));
+      await app.until(`document.getElementById("tr-inspect-banner").hidden`, "Return to my tree clears inspect banner", 5000);
+
+      await view("group");
+      if (await app.evaluate(`!document.getElementById("gp-inspector").hidden`)) await app.evaluate(click("#gp-insp-close"));
+      await app.evaluate(click("#gp-tab-guilds"));
+      await app.until(`!document.getElementById("gp-guilds").hidden`, "Guilds sub-tab opens");
+      await app.evaluate(`(() => {
+        document.getElementById("gp-guild-name").value = "Wraeclast Runners";
+        document.getElementById("gp-guild-tag").value = "WRAE";
+        document.getElementById("gp-guild-desc").value = "Speed mapping crew";
+        document.getElementById("gp-guild-create-form").requestSubmit();
+        return true;
+      })()`);
+      await app.until(`${text("#gp-guilds-list")}.includes("Wraeclast Runners") && ${text("#gp-guilds-list")}.includes("WRAE-INV-1")`, "Guild created with invite code and roster", 10_000);
+      expectTrue("Guild roster renders member stats and DPS", (await app.evaluate(text("#gp-guilds-list"))).includes("182K Full DPS") && (await app.evaluate(text("#gp-guilds-list"))).includes("31.2K EHP"));
+      expectTrue("Guild roster renders newly joined member without characters", (await app.evaluate(text("#gp-guilds-list"))).includes("NewJoiner"));
+      expectTrue("Guild card uses singular/plural labels accurately", (await app.evaluate(text("#gp-guilds-list"))).includes("2 members · 1 character"));
+      expectTrue("Guild chat shows & message", (await app.evaluate(text("#gp-guild-chat"))).includes("running T15 maps"));
+      await app.evaluate(`([...document.querySelectorAll("#gp-guilds-list button")].find((b) => b.textContent.trim() === "Rotate invite")).click()`);
+      await app.until(`${text("#gp-guilds-list")}.includes("WRAE-INV-2")`, "Rotate invite updates invite code", 8000);
+      await app.evaluate(`([...document.querySelectorAll("#gp-guilds-list button")].find((b) => b.textContent.trim() === "Refresh roster")).click()`);
+      await sleep(250);
+      const afterRosterRefresh = await app.evaluate(text("#gp-guilds-list"));
+      expectTrue("Refresh roster preserves owner role and invite code", afterRosterRefresh.includes("owner") && afterRosterRefresh.includes("WRAE-INV-2"));
+      const guildSyncCallsBefore = uploadSrv.requests.filter((r) => r === "GET /api/v1/guilds").length;
+      await app.evaluate(click("#gp-guild-sync"));
+      await app.until(`!document.getElementById("gp-guild-sync").disabled`, "Sync guilds completes", 8000);
+      expectTrue("Sync guilds requests GET /api/v1/guilds", uploadSrv.requests.filter((r) => r === "GET /api/v1/guilds").length > guildSyncCallsBefore);
+      const afterGuildSync = await app.evaluate(text("#gp-guilds-list"));
+      expectTrue("Sync guilds deserializes role and myRole together and preserves guild", afterGuildSync.includes("Wraeclast Runners") && afterGuildSync.includes("owner") && afterGuildSync.includes("WRAE-INV-2"));
+      await sleep(150);
+      await shot("group-guilds");
+
+      await app.evaluate(`([...document.querySelectorAll("#gp-guilds-list button")].find((b) => b.textContent.trim() === "Leave")).click()`);
+      await app.until(`!${text("#gp-guilds-list")}.includes("Wraeclast Runners")`, "Leave guild removes guild cleanly", 8000);
+
+      uploadSrv.state.shareFriendGear = false;
+      await app.evaluate(click("#gp-tab-friends"));
+      await app.until(`!document.getElementById("gp-friends").hidden`, "Friends sub-tab reopens for stale-gear clear check");
+      await app.evaluate(`([...document.querySelectorAll('#gp-friends-list .gp-friend-card button')].find((b) => b.textContent.trim() === "Refresh")).click()`);
+      await app.until(`!${text("#gp-friends-list")}.includes("182K") && ${text("#gp-friends-list")}.includes("0 gear · 0 skills · 0 passives")`, "Refreshing friend without gear clears stale linkedCharacter and pobSummary", 10_000);
+      uploadSrv.state.shareFriendGear = true;
+
+      await view("settings");
+      await app.evaluate(click('[data-subnav="settings"] [data-sub="sync"]'));
+      await app.evaluate(click("#set-up-gear"));
+      await app.evaluate(click("#sy-enabled"));
+      await app.until(`!document.getElementById("sy-enabled").checked`, "sync disabled again", 5000);
+      await app.evaluate(`window.__TAURI__.core.invoke("unlink_poeninja_character")`);
+      await noBanner("group");
+      noProblems("group");
     });
   }
 
