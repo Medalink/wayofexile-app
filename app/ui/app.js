@@ -154,19 +154,6 @@ function loadArt(key, meta) {
   return artCache.get(key);
 }
 
-const isFlaskSpritesheet = (url) => typeof url === "string" && url.includes("art/icons/flasks-basetypes-") && url.endsWith(".webp");
-
-function makeArtEl(cls, url, key, isFallback) {
-  const dataset = { artKey: key, ...(isFallback ? { artFallback: "true" } : {}) };
-  if (isFlaskSpritesheet(url)) {
-    return h("span", { class: `${cls} eq-flask-sprite`, dataset },
-      h("img", { class: "eq-flask-liquid", alt: "", src: url }),
-      h("img", { class: "eq-flask-frame", alt: "", src: url }),
-    );
-  }
-  return h("img", { class: cls, alt: "", src: url, dataset });
-}
-
 function fillTile(tile) {
   const info = tileInfo.get(tile);
   if (!info) return;
@@ -174,20 +161,14 @@ function fillTile(tile) {
   loadArt(targetKey, info.meta).then(async (primaryUrl) => {
     if (!tile.isConnected) return;
     let url = primaryUrl;
-    let isFallback = false;
     if (!url && info.meta?.fallbackKey && info.meta.fallbackKey !== targetKey) {
       url = await loadArt(info.meta.fallbackKey, null);
-      isFallback = Boolean(url);
     }
     if (!url || !tile.isConnected) return;
-    const el = makeArtEl(info.cls, url, targetKey, isFallback);
-    tileInfo.set(el, info);
-    const imgs = el.tagName === "IMG" ? [el] : [...el.querySelectorAll("img")];
-    for (const img of imgs) {
-      img.addEventListener("error", () => {
-        if (el.isConnected) el.replaceWith(tile);
-      }, { once: true });
-    }
+    const el = h("img", { class: info.cls, alt: "", src: url, dataset: { artKey: targetKey } });
+    el.addEventListener("error", () => {
+      if (el.isConnected) el.replaceWith(tile);
+    }, { once: true });
     tile.replaceWith(el);
   });
 }
@@ -200,16 +181,6 @@ function artTile(key, glyph, cls, meta) {
     fillTile(tile);
   }
   return tile;
-}
-
-function onArtReady(event) {
-  if (event?.kind === "item" && event.key) {
-    artCache.delete(event.key);
-    const esc = CSS.escape(event.key);
-    for (const tile of document.querySelectorAll(`.jx-noart[data-art-key="${esc}"], [data-art-key="${esc}"][data-art-fallback="true"]`)) {
-      fillTile(tile);
-    }
-  }
 }
 
 function renderPortrait(force) {
@@ -2034,8 +2005,7 @@ function renderSettings() {
   status("st-dialogue-health", health.dialogueToChatOn, "output_all_dialogue_to_chat is on", "output_all_dialogue_to_chat is off");
   status("st-pob-health", health.pobCount > 0, `${health.pobCount} PoB2 builds found`, "No PoB2 builds found");
   status("st-pob-runtime-health", Boolean(pobStatus?.available), pobStatus?.runtimeVersion ? `PoB2 ${pobStatus.runtimeVersion} ready` : "PoB2 engine ready", "PoB2 engine not found");
-  status("st-data-health", true, health.artPackCount ? `${health.artPackCount} cached icons` : "No cached icons yet", "");
-  $("st-official-art").checked = Boolean(settings.fetchOfficialArt);
+  status("st-data-health", true, health.artPackCount ? `${health.artPackCount} local overrides` : "Using bundled icons", "");
   const pinned = snap.progress?.pinnedCharacter ?? null;
   status("st-char-status", Boolean(pinned), `Locked to ${pinned}`, "Waiting for level-up or /whois");
   $("st-unpin").disabled = !pinned;
@@ -3984,7 +3954,6 @@ function bindSettings() {
   $("st-watch").addEventListener("change", (event) => patchSettings({ watch: event.target.checked }));
   $("st-auto-build").addEventListener("change", (event) => patchSettings({ autoSelectBuild: event.target.checked }));
   $("st-clip").addEventListener("change", (event) => patchSettings({ clipboardGrade: event.target.checked }));
-  $("st-official-art").addEventListener("change", (event) => patchSettings({ fetchOfficialArt: event.target.checked }));
   $("st-unpin").addEventListener("click", async () => {
     applySnapshot(await call("set_pinned_character", { name: null }));
     toast("Character lock cleared. Next level-up or /whois locks the character.");
@@ -4352,7 +4321,6 @@ async function boot() {
       }
     }
   });
-  await tauriListen("wayofexile:art-ready", onArtReady);
   await tauriListen("wayofexile:updater", (status) => {
     updater = status;
     renderUpdater();

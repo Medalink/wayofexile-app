@@ -2,10 +2,7 @@ import { readFileSync } from "node:fs";
 import { buildTreeModel } from "../app/ui/tree-model.js";
 
 const TREE_BASE = "https://raw.githubusercontent.com/grindinggear/poe2-skilltree-export/main";
-const TRADE_BASE = "https://www.pathofexile.com";
-const CDN_BASE = "https://web.poecdn.com";
 const USER_AGENT = "WayOfExile/art-drift (+https://wayofexile.com)";
-const IMAGE_CAP = 4 * 1024 * 1024;
 const BUNDLED = new URL("../app/ui/art/tree/", import.meta.url);
 const ICON_PREFIX = { normal: "normalActive", notable: "notableActive", keystone: "keystoneActive" };
 const REBUILD = "rebuild app/ui/art/tree (data.json, atlas.json, sheets) from the current game client";
@@ -41,22 +38,10 @@ function expectTrue(what, condition) {
   if (!condition) throw new Error(what);
 }
 
-function isPng(bytes) {
-  return bytes.length >= 8
-    && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47
-    && bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a;
-}
-
 function isWebp(bytes) {
   return bytes.length >= 12
     && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46
     && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50;
-}
-
-function validTriples(header) {
-  if (!header) return false;
-  const parts = header.split(",").map((part) => part.trim()).filter(Boolean);
-  return parts.length > 0 && parts.every((part) => /^\d+:\d+:\d+$/.test(part));
 }
 
 async function fetchOk(url, init = {}) {
@@ -139,63 +124,6 @@ async function main() {
     const changed = Object.keys({ ...live.nodes, ...bundled.nodes }).filter((key) => JSON.stringify(canonical(live.nodes[key])) !== JSON.stringify(canonical(bundled.nodes[key])));
     expectTrue(`live nodes differ from the bundled data.json (${REBUILD}): ${changed.length} changed, e.g. ${changed.slice(0, 5).join(", ")}`, changed.length === 0);
     expectTrue(`live tree data differs from the bundled data.json outside nodes (${REBUILD})`, JSON.stringify(canonical({ ...live, nodes: null })) === JSON.stringify(canonical({ ...bundled, nodes: null })));
-  });
-
-  await check("ggg trade2: static catalog returns signed /gen/image/ paths", async () => {
-    const response = await fetchOk(`${TRADE_BASE}/api/trade2/data/static`);
-    const data = await response.json();
-    expectTrue("result is an array", Array.isArray(data.result));
-    const entries = data.result.flatMap((group) => group.entries ?? []).filter((entry) => entry.text && entry.image);
-    expectTrue(`expected >= 100 static entries, saw ${entries.length}`, entries.length >= 100);
-    const signed = entries.filter((entry) => entry.image.startsWith("/gen/image/"));
-    expectTrue(`expected signed /gen/image/ paths (${signed.length}/${entries.length})`, signed.length >= entries.length * 0.9);
-  });
-
-  await check("ggg trade2: items catalog groups gems, weapons, and uniques", async () => {
-    const response = await fetchOk(`${TRADE_BASE}/api/trade2/data/items`);
-    const data = await response.json();
-    expectTrue("result is an array", Array.isArray(data.result));
-    const gemGroup = data.result.find((group) => group.id === "gem");
-    expectTrue("gem group present", Boolean(gemGroup && Array.isArray(gemGroup.entries)));
-    expectTrue("Ice Nova present in gem group", gemGroup.entries.some((entry) => entry.type === "Ice Nova"));
-    expectTrue("tiered support gem (suffix I) present", gemGroup.entries.some((entry) => typeof entry.type === "string" && entry.type.endsWith(" I")));
-    const weaponGroup = data.result.find((group) => group.id === "weapon");
-    expectTrue("weapon group present", Boolean(weaponGroup && Array.isArray(weaponGroup.entries)));
-    expectTrue("Rattling Sceptre non-unique entry present", weaponGroup.entries.some((entry) => entry.type === "Rattling Sceptre" && !entry.flags?.unique));
-    expectTrue("unique weapon entries carry flags.unique", weaponGroup.entries.some((entry) => entry.flags?.unique && entry.name && entry.type));
-  });
-
-  await check("ggg trade2: nonunique search, fetch, rate-limit headers, and web.poecdn.com image", async () => {
-    const body = {
-      query: {
-        status: { option: "any" },
-        type: "Rattling Sceptre",
-        filters: { type_filters: { filters: { rarity: { option: "nonunique" } } } },
-      },
-      sort: { price: "asc" },
-    };
-    const searchResp = await fetchOk(`${TRADE_BASE}/api/trade2/search/poe2/Standard`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(body),
-    });
-    expectTrue("x-rate-limit-ip parses as triples", validTriples(searchResp.headers.get("x-rate-limit-ip")));
-    expectTrue("x-rate-limit-ip-state parses as triples", validTriples(searchResp.headers.get("x-rate-limit-ip-state")));
-    const searched = await searchResp.json();
-    expectTrue("search returned id and listing", typeof searched.id === "string" && searched.id.length > 0 && Array.isArray(searched.result) && searched.result.length > 0);
-    const first = searched.result[0];
-    expectTrue("listing id is alphanumeric", /^[a-zA-Z0-9]+$/.test(first));
-
-    const fetchUrl = `${TRADE_BASE}/api/trade2/fetch/${first}?query=${encodeURIComponent(searched.id)}&realm=poe2`;
-    const fetchResp = await fetchOk(fetchUrl);
-    const fetched = await fetchResp.json();
-    const item = fetched.result?.[0]?.item;
-    expectTrue("fetched item has icon URL on web.poecdn.com", typeof item?.icon === "string" && item.icon.startsWith(`${CDN_BASE}/gen/image/`));
-    expectTrue(`nonunique search returned rarity ${item?.rarity}`, item?.rarity !== "Unique");
-
-    const imgResp = await fetchOk(item.icon);
-    const img = new Uint8Array(await imgResp.arrayBuffer());
-    expectTrue(`icon is valid PNG/WebP under 4 MB (${img.length} bytes)`, (isPng(img) || isWebp(img)) && img.length <= IMAGE_CAP);
   });
 
   const passed = results.filter((entry) => entry.ok).length;

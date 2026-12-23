@@ -55,7 +55,6 @@ pub struct Settings {
     pub data_dir: String,
     pub watch: bool,
     pub clipboard_grade: bool,
-    pub fetch_official_art: bool,
     pub auto_select_build: bool,
     pub track: Option<String>,
     pub upload: UploadConfig,
@@ -71,7 +70,6 @@ impl Default for Settings {
             data_dir: String::new(),
             watch: true,
             clipboard_grade: true,
-            fetch_official_art: true,
             auto_select_build: true,
             track: None,
             upload: UploadConfig::default(),
@@ -92,7 +90,6 @@ pub struct SettingsPatch {
     pub pob_runtime_dir: Option<Option<String>>,
     pub watch: Option<bool>,
     pub clipboard_grade: Option<bool>,
-    pub fetch_official_art: Option<bool>,
     pub auto_select_build: Option<bool>,
     #[serde(default, deserialize_with = "double_option")]
     pub track: Option<Option<String>>,
@@ -118,9 +115,6 @@ impl Settings {
         }
         if let Some(value) = patch.clipboard_grade {
             self.clipboard_grade = value;
-        }
-        if let Some(value) = patch.fetch_official_art {
-            self.fetch_official_art = value;
         }
         if let Some(value) = patch.auto_select_build {
             self.auto_select_build = value;

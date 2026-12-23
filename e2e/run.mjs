@@ -1394,61 +1394,6 @@ function mockFeed() {
   return new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve({ server, requests, base: `http://127.0.0.1:${server.address().port}` })));
 }
 
-const TINY_PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAABAAAAAQCAIAAACQkWg2AAAACXBIWXMAAAABAAAAAQBPJcTWAAAAI0lEQVR4nGPcX2fHQApgIUk1w6gG4gALkergYFQDMYDkUAIA6HcBuRnKRLkAAAAASUVORK5CYII=", "base64");
-const ART_GEMS = ["Ice Nova", "Molten Crash", "Chance to Freeze I", "Earthquake", "Compressed Duration I"];
-const artSlug = (text) => text.toLowerCase().replace(/[^a-z0-9]+/g, "-");
-
-function mockArtServer() {
-  const requests = [];
-  const searches = [];
-  const server = http.createServer((request, response) => {
-    const url = new URL(request.url ?? "/", "http://mock");
-    requests.push(`${request.method} ${url.pathname}`);
-    const json = (value) => {
-      response.writeHead(200, { "content-type": "application/json" });
-      response.end(JSON.stringify(value));
-    };
-    const bytes = (type, body) => {
-      response.writeHead(200, { "content-type": type });
-      response.end(body);
-    };
-    const origin = `http://127.0.0.1:${server.address().port}`;
-    const icon = (name) => `${origin}/cdn/gen/image/mock/${artSlug(name)}.png`;
-    const route = url.pathname;
-    if (route === "/trade/api/trade2/data/static") return json({ result: [{ id: "Currency", entries: [{ id: "wisdom", text: "Scroll of Wisdom", image: "/gen/image/mock/wisdom.png" }] }] });
-    if (route === "/trade/api/trade2/data/items") {
-      return json({
-        result: [
-          { id: "gem", entries: ART_GEMS.map((type) => ({ type })) },
-          { id: "weapon", entries: [{ type: "Rattling Sceptre" }, { type: "Rattling Sceptre", name: "The Dark Defiler", flags: { unique: true } }] },
-        ],
-      });
-    }
-    if (route === "/trade/api/trade2/search/poe2/Standard" && request.method === "POST") {
-      let body = "";
-      request.on("data", (chunk) => (body += chunk));
-      request.on("end", () => {
-        const query = JSON.parse(body).query ?? {};
-        searches.push(query);
-        json({ id: "mock-search", result: [Buffer.from(query.name ?? query.type ?? "").toString("hex")] });
-      });
-      return undefined;
-    }
-    if (route.startsWith("/trade/api/trade2/fetch/")) {
-      const name = Buffer.from(route.split("/").pop(), "hex").toString("utf8");
-      return json({ result: [{ id: route.split("/").pop(), item: { icon: icon(name) } }] });
-    }
-    if (route.startsWith("/cdn/gen/image/mock/")) return bytes("image/png", TINY_PNG);
-    response.writeHead(404);
-    response.end();
-    return undefined;
-  });
-  return new Promise((resolve) => server.listen(0, "127.0.0.1", () => {
-    const base = `http://127.0.0.1:${server.address().port}`;
-    resolve({ server, requests, searches, env: { WAYOFEXILE_ART_TRADE_BASE: `${base}/trade`, WAYOFEXILE_ART_CDN_BASE: `${base}/cdn` } });
-  }));
-}
-
 function mockUploadServer() {
   const requests = [];
   const payloads = [];
@@ -1741,7 +1686,6 @@ async function appLane(ctx, lane) {
   fs.mkdirSync(home, { recursive: true });
   fs.writeFileSync(path.join(home, "settings.json"), JSON.stringify({ gameDir: fx.game, docsDir: fx.docs, pobDir: fx.pob, watch: true, track: "beta" }));
   const feed = await mockFeed();
-  const art = await mockArtServer();
   const buildSrv = await mockBuildServer();
   const uploadSrv = await mockUploadServer();
   let app = null;
@@ -1771,7 +1715,7 @@ async function appLane(ctx, lane) {
   try {
     await check(`app: the ${lane} window starts on a hidden desktop and its page loads`, async () => {
       try {
-        app = await launch({ exe: ctx.appExe, home, env: { WAYOFEXILE_UPDATE_BASE: feed.base, ...art.env, ...buildSrv.env } });
+        app = await launch({ exe: ctx.appExe, home, env: { WAYOFEXILE_UPDATE_BASE: feed.base, ...buildSrv.env } });
       } catch (error) {
         if (error.launcherExit === EXIT_WINDOW_ON_ACTIVE_DESKTOP) windowLeak = true;
         const startup = path.join(home, "startup-error.txt");
@@ -1800,7 +1744,7 @@ async function appLane(ctx, lane) {
     });
   } finally {
     if (app) await app.close().catch(() => null);
-    await Promise.all([feed, art, buildSrv, uploadSrv].map(({ server }) => new Promise((resolve) => server.close(resolve))));
+    await Promise.all([feed, buildSrv, uploadSrv].map(({ server }) => new Promise((resolve) => server.close(resolve))));
   }
 
   async function journeyChecks() {
@@ -1934,35 +1878,21 @@ async function appLane(ctx, lane) {
       await view("journey");
     });
 
-    await check("app: bundled zone and passive tree art and cached official icons show in Journey with no broken images", async () => {
+    await check("app: bundled zone, passive tree, and item/gem icons show in Journey with no broken images", async () => {
       const loaded = (selector) => `(() => { const nodes = [...document.querySelectorAll(${js(selector)})]; return nodes.length > 0 && nodes.every((i) => i.complete && i.naturalWidth > 0); })()`;
       await app.until(loaded("#jx-poster:not([hidden])"), "the Journey poster loads");
       expectTrue("the poster is bundled zone art", /art\/zones\/zone-[a-z0-9]+\.webp$/.test(await app.evaluate(`document.getElementById("jx-poster").getAttribute("src")`)));
       await app.until(loaded(".jx-map-part img"), "the act map thumbnails load");
       await app.until(loaded("img.jx-areaart"), "the area art loads");
-      const ggg = path.join(home, "art", "ggg");
-      const items = path.join(home, "art", "items");
-      for (const name of ["trade-static.json", "trade-items.json", "url-index.json", "patch.txt"]) {
-        await waitFile(() => fs.existsSync(path.join(ggg, name)), `${name} is cached under art/ggg`, 20_000);
-      }
-      for (const name of ["gem-ice-nova.png", "item-rattling-sceptre.png"]) {
-        await waitFile(() => fs.existsSync(path.join(items, name)), `${name} is cached under art/items`, 20_000);
-      }
-      const tileLoaded = (lane, title) => `(() => { const step = [...document.querySelectorAll('[data-lane="${lane}"] .jx-step')].find((s) => s.querySelector(".jx-sname")?.textContent.includes(${js(title)})); const img = step?.querySelector("img.jx-ico"); return Boolean(img && img.complete && img.naturalWidth > 0); })()`;
+      const tileLoaded = (lane, title) => `(() => { const step = [...document.querySelectorAll('[data-lane="${lane}"] .jx-step')].find((s) => s.querySelector(".jx-sname")?.textContent.includes(${js(title)})); const img = step?.querySelector("img.jx-ico"); return Boolean(img && img.complete && img.naturalWidth > 0 && img.getAttribute("src")?.startsWith("art/icons/")); })()`;
       await app.until(loaded('[data-lane="passives"] .jx-step img.jx-ico'), "passive tiles show icons cropped from the bundled tree atlas");
-      await app.until(tileLoaded("skills", "Ice Nova"), "the Ice Nova tile swaps to its cached icon");
-      await app.until(tileLoaded("items", "Rattling Sceptre"), "the Rattling Sceptre tile swaps to its cached icon");
+      await app.until(tileLoaded("skills", "Ice Nova"), "the Ice Nova tile loads its bundled icon");
+      await app.until(tileLoaded("items", "Rattling Sceptre"), "the Rattling Sceptre tile loads its bundled icon");
       await app.until(loaded("#build-btn-art:not([hidden])"), "the ascendancy portrait shows on the build button");
       expectEqual("pending tiles with a cached icon", await app.evaluate(`[...document.querySelectorAll('[data-lane="passives"] .jx-noart[data-art-key]')].length`), 0);
       expectEqual("broken images", await app.evaluate(`[...document.images].filter((i) => i.getAttribute("src") && i.complete && i.naturalWidth === 0).map((i) => i.getAttribute("src").slice(0, 60))`), []);
-      for (const request of ["GET /trade/api/trade2/data/items", "POST /trade/api/trade2/search/poe2/Standard", "GET /cdn/gen/image/mock/ice-nova.png"]) {
-        expectTrue(`the art mock saw ${request}`, art.requests.includes(request));
-      }
-      const sceptreSearch = art.searches.find((query) => query.type === "Rattling Sceptre");
-      expectEqual("base item search filters out uniques", sceptreSearch?.filters?.type_filters?.filters?.rarity?.option ?? null, "nonunique");
-      const gemSearch = art.searches.find((query) => query.type === "Ice Nova");
-      expectEqual("gem search omits rarity filter", gemSearch?.filters ?? null, null);
-      expectEqual("art requests outside the mock", art.requests.filter((request) => !/ \/(trade|cdn)\//.test(request)), []);
+      expectEqual("no trade2 cache written under art/ggg", fs.existsSync(path.join(home, "art", "ggg")), false);
+      expectEqual("no trade2 cache written under art/items", fs.existsSync(path.join(home, "art", "items")), false);
       await noBanner("art");
       noProblems("art");
       await shot("journey-art");
@@ -2180,8 +2110,8 @@ async function appLane(ctx, lane) {
       expectEqual("dialogue health", await app.evaluate(text("#st-dialogue-health")), "output_all_dialogue_to_chat is on");
       expectEqual("PoB health", await app.evaluate(text("#st-pob-health")), "1 PoB2 builds found");
       expectEqual("the game folder field", await app.evaluate(`document.getElementById("st-game").value`), fx.game);
-      expectEqual("official icon download switch", await app.evaluate(`document.getElementById("st-official-art").checked`), true);
-      expectTrue("cached icon count", /^\d+ cached icons$/.test(await app.evaluate(text("#st-data-health"))));
+      expectEqual("official icon download switch removed", await app.evaluate(`document.getElementById("st-official-art")`), null);
+      expectEqual("data folder art status", await app.evaluate(text("#st-data-health")), "Using bundled icons");
       await shot("settings");
       await app.evaluate(click('[data-subnav="settings"] [data-sub="sync"]'));
       await app.until(`document.getElementById("settings").dataset.sub === "sync"`, "Wayofexile.com sync tab opens");
@@ -3430,7 +3360,7 @@ async function catchUpAppLane(ctx) {
   const progress = () => readJson(path.join(home, "progress.json"));
   try {
     await check("app: mid-campaign Act 2 hides fake level 1, syncs manually, and hands off on level-up", async () => {
-      app = await launch({ exe: ctx.appExe, home, env: { WAYOFEXILE_ART_OFFLINE: "1" } });
+      app = await launch({ exe: ctx.appExe, home });
       await app.until(`document.body.dataset.view === "journey" && ${text("#jx-zone")} === "Mawdun Quarry"`, "Act 2 Mawdun Quarry loads", STARTUP_MS);
       expectEqual("unconfirmed level shows dash", await app.evaluate(text("#jx-level")), "-");
       expectTrue("act header shows Act 2", (await app.evaluate(text("#jx-part"))).startsWith("Act 2"));
@@ -3878,10 +3808,17 @@ const SYNTHETIC_MANA_FLASK = [
   "",
 ].join("\n");
 
-function listWorkerScratchDirs() {
+function listWorkerScratchDirs(pids = null) {
+  const prefixes = pids ? [...pids].map((pid) => `wayofexile-pob-worker-${pid}-`) : null;
   try {
     return new Set(
-      fs.readdirSync(os.tmpdir()).filter((name) => name.startsWith("wayofexile-pob-worker-")),
+      fs
+        .readdirSync(os.tmpdir())
+        .filter((name) =>
+          prefixes
+            ? prefixes.some((prefix) => name.startsWith(prefix))
+            : name.startsWith("wayofexile-pob-worker-"),
+        ),
     );
   } catch {
     return new Set();
@@ -3890,6 +3827,7 @@ function listWorkerScratchDirs() {
 
 async function pobAppLane(ctx) {
   const scratchBefore = listWorkerScratchDirs();
+  const launchedPids = new Set();
   const root = path.join(ctx.root, "app-pob");
   const fx = writeFixture(root, actTwoCatchUpLog);
   const home = path.join(root, "home");
@@ -3920,12 +3858,12 @@ async function pobAppLane(ctx) {
         exe: ctx.appExe,
         home,
         env: {
-          WAYOFEXILE_ART_OFFLINE: "1",
           APPDATA: emptyAppData,
           LOCALAPPDATA: emptyLocalAppData,
           ...releaseSrv.env,
         },
       });
+      launchedPids.add(app.pid);
       await app.until(`document.body.dataset.view === "journey"`, "PoB lane starts", STARTUP_MS);
       await app.evaluate(`location.hash = "#gear"`);
       await app.until(`document.body.dataset.view === "gear" && document.getElementById("gr-pob-install") && !document.getElementById("gr-pob-empty-actions").hidden`, "Gear shows Install PoB2 engine button when runtime is missing", 10_000);
@@ -4045,9 +3983,9 @@ async function pobAppLane(ctx) {
       expectTrue("exact-base modless Boots Do now step still auto-ticks", bootsStep.autoTicked === true && String(bootsStep.autoTickReason ?? "").includes("Equipped"));
       const eqBadges = await app.evaluate(`[...document.querySelectorAll("#gr-items .eq-doll .eq-slot[data-equipped='true'] .sd-badge")].map((el) => el.textContent.trim())`);
       expectTrue(`equipped slots use Matched/Partial/Weak/Replace labels (saw ${JSON.stringify(eqBadges)})`, eqBadges.some((b) => /^(Matched|Partial|Weak|Replace) \d+%$/.test(b)) && eqBadges.every((b) => !/^(Upgrade|Sidegrade|Keep|Low match) \d+%$/.test(b)));
-      const flaskSprites = await app.evaluate(`[...document.querySelectorAll("#gr-items .eq-flasks .eq-slot[data-slot='Flask 1'] .eq-flask-sprite img, #gr-items .eq-flasks .eq-slot[data-slot='Flask 2'] .eq-flask-sprite img")].map((img) => ({ cls: img.className, w: img.naturalWidth, h: img.naturalHeight }))`);
-      expectEqual("Flask 1 and Flask 2 render 2-layer composited flask sprites", flaskSprites.map((s) => s.cls), ["eq-flask-liquid", "eq-flask-frame", "eq-flask-liquid", "eq-flask-frame"]);
-      expectTrue("composited flask sprite images load cleanly", flaskSprites.every((s) => s.w > 0 && s.h > 0));
+      const flaskImgs = await app.evaluate(`[...document.querySelectorAll("#gr-items .eq-flasks .eq-slot[data-slot='Flask 1'] img.eq-art, #gr-items .eq-flasks .eq-slot[data-slot='Flask 2'] img.eq-art")].map((img) => ({ src: img.getAttribute("src"), w: img.naturalWidth, h: img.naturalHeight }))`);
+      expectEqual("Flask 1 and Flask 2 render single composited flask images", flaskImgs.length, 2);
+      expectTrue("composited flask images load upright from bundled icons", flaskImgs.every((img) => img.src?.startsWith("art/icons/") && img.w > 0 && img.h > img.w));
 
       await app.evaluate(`(() => {
         const charm4 = document.querySelector('#gr-items .eq-extra .eq-slot[data-slot="Charm 4"]');
@@ -4239,7 +4177,7 @@ async function pobAppLane(ctx) {
       const questXml = syntheticPob2BuildXml()
         .replace(
           '<Spec title="Default" treeVersion="0_1" classId="2" ascendClassId="1" nodes=""/>',
-          `<Spec title="Default" treeVersion="0_1" classId="2" ascendClassId="1" nodes="34570,14354,22820,52660,7855,30762,61559">\n      <Overrides>\n        <VariantOverride nodeId="22820" effectId="53229"/>\n        <VariantOverride nodeId="52660" effectId="1322"/>\n        <VariantOverride nodeId="7855" effectId="28411"/>\n        <VariantOverride nodeId="30762" effectId="24890"/>\n        <VariantOverride nodeId="61559" effectId="29191"/>\n      </Overrides>\n    </Spec>`,
+          `<Spec title="Default" treeVersion="0_1" classId="2" ascendClassId="1" nodes="34570,46213,48343,55625,22820,52660,61963,7855,30762,61559">\n      <Overrides>\n        <VariantOverride nodeId="22820" effectId="53229"/>\n        <VariantOverride nodeId="52660" effectId="1322"/>\n        <VariantOverride nodeId="61963" effectId="28333"/>\n        <VariantOverride nodeId="7855" effectId="28411"/>\n        <VariantOverride nodeId="30762" effectId="24890"/>\n        <VariantOverride nodeId="61559" effectId="29191"/>\n      </Overrides>\n    </Spec>`,
         )
         .replace(
           'Wind Striders\nRawhide Boots',
@@ -4248,16 +4186,40 @@ async function pobAppLane(ctx) {
         .replace(
           /<Item id="6">\s*Rarity: RARE/,
           `<Item id="6">\nRarity: UNIQUE`,
+        )
+        .replace(
+          "Verdant Gaze\nEmerald",
+          "Grand Spectrum\nEmerald",
+        )
+        .replace(
+          /<Item id="16">\s*Rarity: RARE/,
+          `<Item id="16">\nRarity: UNIQUE`,
         );
       const questSnap = await app.evaluate(`window.__TAURI__.core.invoke("link_poeninja_character", { url: ${js(encodePobShareCode(questXml))} })`);
       const bonusById = Object.fromEntries((questSnap.run?.campaignBonuses ?? []).map((b) => [b.stopId, b]));
       expectEqual("PoB2 passive 34570 auto-detects Clearfell G1_2", [bonusById.G1_2?.status, bonusById.G1_2?.autoDetected], ["earned", true]);
-      expectEqual("PoB2 passive 14354 auto-detects Freythorn G1_12", [bonusById.G1_12?.status, bonusById.G1_12?.autoDetected], ["earned", true]);
+      expectEqual("PoB2 passive 46213 auto-detects Freythorn G1_12", [bonusById.G1_12?.status, bonusById.G1_12?.autoDetected], ["earned", true]);
+      expectTrue("PoB2 passive 46213 does not earn G3_7", bonusById.G3_7?.status !== "earned");
+      expectEqual("PoB2 passive 48343 auto-detects G5_3_1", [bonusById.G5_3_1?.status, bonusById.G5_3_1?.autoDetected], ["earned", true]);
+      expectEqual("PoB2 passive 55625 auto-detects G5_8_2", [bonusById.G5_8_2?.status, bonusById.G5_8_2?.autoDetected], ["earned", true]);
       expectEqual("PoB2 VariantOverride picks Sun Clan Relic on G2_6", bonusById.G2_6?.chosen, "Sun Clan Relic: 30% increased Charm Effect Duration, +1 Charm Slot");
       expectEqual("PoB2 VariantOverride picks Venom Draught of the Veil on G3_4", bonusById.G3_4?.chosen, "Venom Draught of the Veil: 30% increased Elemental Ailment Threshold");
+      expectEqual("PoB2 VariantOverride picks Rakiata's Lesson on G4_3_1", [bonusById.G4_3_1?.status, bonusById.G4_3_1?.chosen], ["earned", "Rakiata's Lesson: +15% of Armour also applies to Elemental Damage, Gain Deflection Rating equal to 12% of Evasion Rating, 12% faster start of Energy Shield Recharge"]);
       expectEqual("PoB2 all 3 tattoo nodes earn G4_4_2 with combined chosen labels", [bonusById.G4_4_2?.status, bonusById.G4_4_2?.chosen], ["earned", "+5 Strength (Ngamahu) · +5% Lightning Res (Tawhoa) · +5 Intelligence (Tasalio)"]);
       const uniqueBoots = (questSnap.linkedCharacter?.equippedItems ?? []).find((it) => it.slot === "Boots");
       expectEqual("Unique item gets unique artKey with baseArtKey fallback", [uniqueBoots?.artKey, uniqueBoots?.baseArtKey], ["item-duskblight.png", "item-rawhide-boots.png"]);
+      const grandSpectrum = (questSnap.linkedCharacter?.equippedItems ?? []).find((it) => it.name === "Grand Spectrum");
+      expectEqual("Grand Spectrum Emerald resolves base-variant artKey", [grandSpectrum?.artKey, grandSpectrum?.baseArtKey], ["item-grand-spectrum-emerald.png", "item-emerald.png"]);
+      const iconIndex = readJson(path.join(REPO, "app", "ui", "art", "icons", "index.json"));
+      expectTrue("Text2 unique icons resolve in bundle", ["item-the-road-warrior.png", "item-molten-tenet.png", "item-horns-of-brynden.png", "item-omen-of-recombination.png"].every((k) => Boolean(iconIndex[k])));
+      expectTrue("Internal Text unique names absent from bundle", ["item-the-immortan.png", "item-infernoclasp.png", "item-horns-of-bynden.png"].every((k) => !iconIndex[k]));
+      expectEqual("Grand Spectrum Ruby, Emerald, Sapphire map to distinct icons", new Set([iconIndex["item-grand-spectrum-ruby.png"], iconIndex["item-grand-spectrum-emerald.png"], iconIndex["item-grand-spectrum-sapphire.png"]].filter(Boolean)).size, 3);
+      const gemrotXml = questXml.replace(",46213,", ",14354,").replace('effectId="28333"', 'effectId="53541"');
+      const gemrotSnap = await app.evaluate(`window.__TAURI__.core.invoke("link_poeninja_character", { url: ${js(encodePobShareCode(gemrotXml))} })`);
+      const gemrotBonus = Object.fromEntries((gemrotSnap.run?.campaignBonuses ?? []).map((b) => [b.stopId, b]));
+      expectEqual("PoB2 passive 14354 auto-detects G3_7", [gemrotBonus.G3_7?.status, gemrotBonus.G3_7?.autoDetected], ["earned", true]);
+      expectTrue("PoB2 passive 14354 does not earn G1_12", gemrotBonus.G1_12?.status !== "earned");
+      expectEqual("PoB2 VariantOverride picks Kaom's Lesson on G4_3_1", gemrotBonus.G4_3_1?.chosen, "Kaom's Lesson: 30% increased Armour, Evasion and Energy Shield");
       const partialTattooXml = questXml.replace(",61559", "");
       const partialSnap = await app.evaluate(`window.__TAURI__.core.invoke("link_poeninja_character", { url: ${js(encodePobShareCode(partialTattooXml))} })`);
       const partialG4 = (partialSnap.run?.campaignBonuses ?? []).find((b) => b.stopId === "G4_4_2");
@@ -4273,7 +4235,7 @@ async function pobAppLane(ctx) {
       expectEqual("pob app closes with exit 0", code, 0);
       await waitFile(() => !processAlive(pid), "pob app process is gone", 3000);
       app = null;
-      const scratchAfter = listWorkerScratchDirs();
+      const scratchAfter = listWorkerScratchDirs(launchedPids);
       const leaked = [...scratchAfter].filter((name) => !scratchBefore.has(name));
       expectEqual("no leftover worker scratch dirs created by pob lane", leaked, []);
     });

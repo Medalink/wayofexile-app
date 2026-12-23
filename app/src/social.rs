@@ -524,9 +524,6 @@ pub async fn refresh_friend(app: &AppHandle, friend_id: String) -> Result<AppSna
     apply_web_friend_data(
         &workspace, &friend, slug, web_stats, has_gear, linked, pob, source_url,
     )?;
-    if has_gear {
-        crate::art::trigger();
-    }
     publish(app)
 }
 
@@ -586,9 +583,6 @@ pub async fn import_friend_source(
         apply_web_friend_data(
             &workspace, &friend, slug, web_stats, has_gear, linked, pob, source_url,
         )?;
-        if has_gear {
-            crate::art::trigger();
-        }
         return publish(app);
     };
     let has_explicit_char_name = matches!(parsed, ImportSource::PoeNinjaCharacterUrl { .. });
@@ -697,7 +691,6 @@ pub async fn import_friend_source(
             FieldUpdate::Set(Some(false)),
         )
         .map_err(text)?;
-    crate::art::trigger();
     publish(app)
 }
 
@@ -883,7 +876,6 @@ pub async fn sync_guilds(app: &AppHandle) -> Result<AppSnapshot, String> {
     workspace
         .replace_remote_guilds(remote_guilds)
         .map_err(text)?;
-    crate::art::trigger();
     publish(app)
 }
 
@@ -994,7 +986,6 @@ pub async fn rotate_guild_invite(app: &AppHandle, slug: String) -> Result<AppSna
     workspace
         .update_guild_invite(&clean_slug, code)
         .map_err(text)?;
-    crate::art::trigger();
     publish(app)
 }
 

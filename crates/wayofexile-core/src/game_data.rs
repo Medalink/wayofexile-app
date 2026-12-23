@@ -97,6 +97,12 @@ pub struct BaseItem {
     pub art_key: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct CurrencyItem {
+    pub name: String,
+    pub art_key: Option<String>,
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct GameData {
@@ -113,12 +119,18 @@ pub struct GameData {
     pub passives: BTreeMap<String, Passive>,
     pub ascendancies: BTreeMap<String, String>,
     pub base_items: BTreeMap<String, BaseItem>,
+    pub currency: BTreeMap<String, CurrencyItem>,
+    pub unique_base_variants: BTreeMap<String, BTreeMap<String, String>>,
     #[serde(skip)]
     pub passive_by_graph_id: HashMap<u32, String>,
     #[serde(skip)]
     pub gem_by_name_lower: HashMap<String, String>,
     #[serde(skip)]
     gem_by_normalized_id: HashMap<String, String>,
+    #[serde(skip)]
+    currency_id_by_name_lower: HashMap<String, String>,
+    #[serde(skip)]
+    unique_variant_art_by_pair: HashMap<(String, String), String>,
     #[serde(skip)]
     bundled_zone_art: std::collections::HashSet<String>,
 }
@@ -181,6 +193,18 @@ impl GameData {
             self.gem_by_normalized_id
                 .entry(normalize_gem_id(id))
                 .or_insert_with(|| id.clone());
+        }
+        for (id, item) in &self.currency {
+            self.currency_id_by_name_lower
+                .entry(item.name.to_lowercase())
+                .or_insert_with(|| id.clone());
+        }
+        for (name, variants) in &self.unique_base_variants {
+            let name_key = name.to_lowercase();
+            for (base, art_key) in variants {
+                self.unique_variant_art_by_pair
+                    .insert((name_key.clone(), base.to_lowercase()), art_key.clone());
+            }
         }
         for key in self
             .parts
@@ -333,6 +357,18 @@ impl GameData {
         self.gem_by_name_lower
             .get(&name.trim().to_lowercase())
             .and_then(|key| self.gems.get(key))
+    }
+
+    pub fn currency_id_by_name(&self, name: &str) -> Option<&str> {
+        self.currency_id_by_name_lower
+            .get(&name.trim().to_lowercase())
+            .map(String::as_str)
+    }
+
+    pub fn unique_variant_art_key(&self, name: &str, base: &str) -> Option<&str> {
+        self.unique_variant_art_by_pair
+            .get(&(name.trim().to_lowercase(), base.trim().to_lowercase()))
+            .map(String::as_str)
     }
 
     pub fn passive_by_graph(&self, graph_id: u32) -> Option<(&str, &Passive)> {

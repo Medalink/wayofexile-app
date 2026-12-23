@@ -2145,19 +2145,21 @@ fn atlas_tree_id_for_points(lower: &str) -> &'static str {
     }
 }
 
-const SIMPLE_QUEST_REWARD_NODES: [(u32, &str); 7] = [
+const SIMPLE_QUEST_REWARD_NODES: [(u32, &str); 9] = [
     (34570, "G1_2"),
-    (14354, "G1_12"),
+    (46213, "G1_12"),
     (17386, "G1_15"),
     (49308, "G2_9_2"),
     (49123, "G3_6_1"),
-    (46213, "G3_7"),
+    (14354, "G3_7"),
     (9654, "G4_4_1"),
+    (48343, "G5_3_1"),
+    (55625, "G5_8_2"),
 ];
 
 type VariantChoice = (u32, &'static str);
 
-const CHOICE_QUEST_REWARD_NODES: [(u32, &str, &[VariantChoice]); 3] = [
+const CHOICE_QUEST_REWARD_NODES: [(u32, &str, &[VariantChoice]); 4] = [
     (
         22820,
         "G2_6",
@@ -2187,6 +2189,20 @@ const CHOICE_QUEST_REWARD_NODES: [(u32, &str, &[VariantChoice]); 3] = [
             (
                 23584,
                 "Venom Draught of Clarity: 25% increased Mana Regeneration Rate",
+            ),
+        ],
+    ),
+    (
+        61963,
+        "G4_3_1",
+        &[
+            (
+                53541,
+                "Kaom's Lesson: 30% increased Armour, Evasion and Energy Shield",
+            ),
+            (
+                28333,
+                "Rakiata's Lesson: +15% of Armour also applies to Elemental Damage, Gain Deflection Rating equal to 12% of Evasion Rating, 12% faster start of Energy Shield Recharge",
             ),
         ],
     ),

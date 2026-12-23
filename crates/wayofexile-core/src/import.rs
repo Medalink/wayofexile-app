@@ -2382,10 +2382,15 @@ pub fn normalize_linked_item_art(game: &GameData, item: &mut LinkedGearItem) {
             .base_art_key
             .clone()
             .or_else(|| builds::art_slug("item", &item.base, "png"));
-        if let Some(unique_slug) = builds::art_slug("item", &item.name, "png")
+        let plain_unique_slug = builds::art_slug("item", &item.name, "png");
+        let variant_slug = game
+            .unique_variant_art_key(&item.name, &item.base)
+            .map(str::to_owned);
+        if let Some(unique_slug) = variant_slug.clone().or_else(|| plain_unique_slug.clone())
             && (item.art_key.is_none()
                 || item.art_key == item.base_art_key
-                || item.art_key == fallback_base_slug)
+                || item.art_key == fallback_base_slug
+                || (variant_slug.is_some() && item.art_key == plain_unique_slug))
         {
             if item.base_art_key.is_none() && item.art_key == fallback_base_slug {
                 item.base_art_key = fallback_base_slug;

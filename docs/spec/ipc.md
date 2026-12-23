@@ -15,7 +15,7 @@ Each actor owns its own file (no mixed writes):
 - `upload-state.json`: `UploadState` (`server`, `installId`, `token`, `linked`, `accountName`, `lastPayloadHash`, `lastSyncMs`, `totalUploads`, `log`; credentials clear automatically when switching servers and `token` is never returned over IPC).
 - `progress.json`: `ProgressState` (`selectedBuildId`, `pinnedCharacter`, `tickedStepIds`, `untickedSteps`, `claimedBonuses`, `atlasCounts`, `atlasOverrides`, `manualLevelOverride`, `recentKeys`, `friends`, `guilds`).
 - `overlay.json`: `OverlayConfig` (`visible`, `editMode`, `opacity`, `snapGrid`, `widgets` map of `id -> { enabled, x, y, width, ignoreClicks }`, `layout`, `fittedHeight`). `x`/`y` are screen percentages of each widget's anchor: top-left for most, bottom-centre for `xp` and `xprisk`, bottom-left for `gems`, bottom-right for `gear`, top-right for `vendor` and `passive`. No default position sits in the middle of the screen (25–75% across, 15–85% down). `xprisk` (`x: 50, y: 99.6, width: 36`) aligns over PoE2's bottom-center 10-segment XP bar and shows only during endgame combat or in edit mode. `passive` (the next passive after a level-up: the last three nodes on your path and the next one, held 10 s after it lands) `bonus` (the campaign bonus when you enter its zone, held 20 s) and `trial` (open Trials of Ascendancy when an unascended character enters town, held 20 s) show only during their moment, or in edit mode. A level-up also animates the newly due gems and gear into the `gems` and `gear` strips. `gems`, `gear`, `item` and `vendor` take clicks by default; the `vendor` widget is a Copy Regex button shown in town. When `layout` is below the current layout (4), loading resets every widget's position to the defaults (preserving default `width` values such as `xprisk`'s `36`), keeps its on/off and click settings, and drops widgets that no longer exist. The first time the overlay is shown and `fittedHeight` is null, the app sets `fontScale` from the screen height (1440 logical px = 100%, rounded to 5, clamped to 75–150) and records that height in `fittedHeight`; it never refits after that. The height comes from `[DISPLAY] resolution_height` in `poe2_production_Config.ini` (divided by the Windows display scale) when the game is not in borderless windowed mode, otherwise from the primary monitor. A `fontScale` other than 100 counts as the player's own choice and is kept.
-- `art/`: Cached official PoE2 icons (`ggg/` trade data and signed URL index, `items/` cached `web.poecdn.com` PNGs) plus optional local overrides. Dark-masked zone banners live in `app/ui/art/zones/`; passive tree data and art are bundled in `app/ui/art/tree/` (`data.json`, `atlas.json`, WebP sheets) and read by the UI directly.
+- `art/`: Optional local icon overrides read before the bundled game-extracted WebP icons in `app/ui/art/icons/`. Dark-masked zone banners live in `app/ui/art/zones/`; passive tree data and art are bundled in `app/ui/art/tree/` (`data.json`, `atlas.json`, WebP sheets) and read by the UI directly.
 - `builds/`: Imported builds (`.xml` PoB2 exports, `.build` Build Planner files, `.maxroll.json` Maxroll profiles) plus `cache/` (24h local cache for fetched Maxroll guides/planners, `poe.ninja` characters/PoBs, and `pobb.in` pastes).
 - `snapshots/`: Per-character raw PoB2 XML snapshots (`<short_hash(char_key)>.xml`) saved on character import/refresh for real PoB2 calculations and deleted on unlink, character removal, or progress reset.
 - `pob-runtime/`: Optional headless Path of Building 2 runtime installed on demand by `install_pob_runtime` (`Launch.lua`, `GameVersions.lua`, `manifest.xml`, `lua51.dll`, `lua-utf8.dll`, and `.lua`/`.json` files under `lua/`, `Classes/`, `Data/`, `Modules/`, `TreeData/`).
@@ -44,7 +44,6 @@ Each actor owns its own file (no mixed writes):
     "dataDir": "string",
     "watch": true,
     "clipboardGrade": true,
-    "fetchOfficialArt": true,
     "autoSelectBuild": true,
     "track": "beta | release | null",
     "upload": {
@@ -414,7 +413,7 @@ A `suggested` vendor regex has two quoted groups, and the game shows only items 
 - `set_overlay_edit_mode(edit_mode: bool) -> OverlayConfig`
 - `set_overlay_cursor_capture(capture: bool) -> ()` (the overlay window takes mouse input while the cursor is over a widget whose `ignoreClicks` is off, and lets clicks through to the game otherwise)
 - `export_vetting_report() -> String` (writes sanitized report JSON into `<data>/vetting-report.json` and returns path)
-- `read_local_art(key: String) -> Option<String>` (returns base64 data URL for validated filename in `<data>/art/` or `<data>/art/items/`)
+- `read_local_art(key: String) -> Option<String>` (returns base64 data URL for validated filename in `<data>/art/`)
 - `update_info() -> UpdaterStatus`
 - `update_check() -> UpdaterStatus`
 - `update_set_track(track: String) -> UpdaterStatus`
@@ -457,5 +456,4 @@ A `suggested` vendor regex has two quoted groups, and the game shows only items 
 - `wayofexile:pob-calc`: emits `PobEngineStatus` whenever PoB2 calculation completes, fails, or runtime installation finishes.
 - `wayofexile:updater`: emits `UpdaterStatus` whenever update check/install status changes.
 - `wayofexile:upload`: emits `UploadStatusView` whenever opt-in website sync status or activity changes.
-- `wayofexile:art-ready`: emits `{ kind: "item", key: String }` per cached `web.poecdn.com` icon.
 - `wayofexile:overlay-cursor`: emits `{ x, y }` in overlay CSS pixels when the cursor moves while the overlay is shown, and `null` when it is hidden; sent only to the overlay window, polled every 50 ms without taking input from the game.

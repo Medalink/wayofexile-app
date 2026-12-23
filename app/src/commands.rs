@@ -15,7 +15,7 @@ use wayofexile_core::{GameData, Workspace};
 
 use crate::build_import::{self, ImportBuildResult};
 use crate::state::{apply_overlay_now, publish, snapshot, text};
-use crate::{art, clipboard, hotkey, overlay, pob_engine, social, updater, upload, watch};
+use crate::{clipboard, hotkey, overlay, pob_engine, social, updater, upload, watch};
 
 static GRADE_SEQ: AtomicU64 = AtomicU64::new(0);
 static GRADE_COMMIT_LOCK: Mutex<()> = Mutex::new(());
@@ -178,7 +178,6 @@ pub fn set_settings(
     }
     let outcome = state.update_settings(patch);
     watch::wake();
-    art::trigger();
     outcome.map_err(text)?;
     if pob_runtime_touched {
         pob_engine::invalidate_state(&app);
@@ -208,9 +207,6 @@ pub fn ingest_now(app: AppHandle, state: State<'_, Workspace>) -> Result<AppSnap
     if context_changed {
         pob_engine::trigger_background_calc(&app);
     }
-    if snapshot.active_build.is_some() || snapshot.linked_character.is_some() {
-        art::trigger();
-    }
     Ok(snapshot)
 }
 
@@ -220,9 +216,7 @@ pub fn select_build(
     state: State<'_, Workspace>,
     build_id: String,
 ) -> Result<AppSnapshot, String> {
-    let snap = finish_context_change(&app, state.select_build(&build_id))?;
-    art::trigger();
-    Ok(snap)
+    finish_context_change(&app, state.select_build(&build_id))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -251,7 +245,6 @@ pub fn import_build_file(
     bytes: Vec<u8>,
 ) -> Result<ImportFileResult, String> {
     let (builds, selected) = state.import_file_bytes(&file_name, &bytes).map_err(text)?;
-    art::trigger();
     pob_engine::invalidate_state(&app);
     let snapshot = publish(&app)?;
     pob_engine::trigger_background_calc(&app);
@@ -371,9 +364,7 @@ pub fn select_character(
     state: State<'_, Workspace>,
     name: String,
 ) -> Result<AppSnapshot, String> {
-    let snap = finish_context_change(&app, state.select_character(&name))?;
-    art::trigger();
-    Ok(snap)
+    finish_context_change(&app, state.select_character(&name))
 }
 
 #[tauri::command(async)]

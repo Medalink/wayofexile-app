@@ -1,6 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod art;
 mod build_import;
 mod clipboard;
 mod commands;
@@ -215,7 +214,6 @@ fn main() {
             let _ = hotkey::sync(app.handle(), &hotkeys);
             watch::start(app.handle().clone());
             clipboard::start(app.handle().clone());
-            art::start(app.handle().clone());
             updater::spawn(app.handle().clone());
             Ok(())
         })

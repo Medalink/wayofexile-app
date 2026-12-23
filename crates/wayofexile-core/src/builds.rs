@@ -763,11 +763,15 @@ pub fn load_planner_text(
             .filter(|line| !line.is_empty());
         let first_line = lines.next().map(str::to_owned);
         let mods: Vec<String> = lines.map(|line| strip_numbering(line).to_owned()).collect();
-        let (title, sub) = match (&slot.unique_name, first_line) {
-            (Some(unique), _) => (unique.clone(), "Unique".to_owned()),
-            (None, Some(line)) => (line, String::new()),
+        let (title, sub, base_name) = match (&slot.unique_name, first_line) {
+            (Some(unique), base) => (unique.clone(), "Unique".to_owned(), base),
+            (None, Some(line)) => (line, String::new(), None),
             (None, None) => continue,
         };
+        let art_key = base_name
+            .as_deref()
+            .and_then(|base| game.unique_variant_art_key(&title, base))
+            .map(str::to_owned);
         steps.push(item_step(
             game,
             index,
@@ -778,7 +782,7 @@ pub fn load_planner_text(
                     .unwrap_or_else(|| "Item".to_owned()),
                 title,
                 sub,
-                art_key: None,
+                art_key,
                 mods,
                 level: clamp_level(first_interval_level(&slot.level_interval)),
             },
@@ -915,6 +919,7 @@ fn strip_braced_prefixes(line: &str) -> &str {
 
 struct PobItem {
     title: String,
+    base: String,
     sub: String,
     level: u8,
     mods: Vec<String>,
@@ -962,6 +967,7 @@ fn parse_pob_item(text: &str) -> Option<PobItem> {
     };
     Some(PobItem {
         title: title.to_owned(),
+        base: base.to_owned(),
         sub: if rarity == "UNIQUE" || rarity == "RARE" {
             sub
         } else {
@@ -1072,6 +1078,10 @@ fn pob_item_steps(game: &GameData, root: Node<'_, '_>) -> Vec<BuildStep> {
         let Some(parsed) = parse_pob_item(&pob_item_text(*item)) else {
             continue;
         };
+        let art_key = (parsed.sub == "Unique")
+            .then(|| game.unique_variant_art_key(&parsed.title, &parsed.base))
+            .flatten()
+            .map(str::to_owned);
         steps.push(item_step(
             game,
             steps.len(),
@@ -1079,7 +1089,7 @@ fn pob_item_steps(game: &GameData, root: Node<'_, '_>) -> Vec<BuildStep> {
                 label: compact_slot_label(name),
                 title: parsed.title,
                 sub: parsed.sub,
-                art_key: None,
+                art_key,
                 mods: parsed.mods,
                 level: parsed.level,
             },
@@ -1582,6 +1592,10 @@ fn maxroll_item_steps(
             Some(lvl) if (2..=64).contains(&lvl) => clamp_level(lvl),
             _ => default_level,
         };
+        let art_key = (sub == "Unique")
+            .then(|| game.unique_variant_art_key(&title, base))
+            .flatten()
+            .map(str::to_owned);
         steps.push(item_step(
             game,
             steps.len(),
@@ -1589,7 +1603,7 @@ fn maxroll_item_steps(
                 label: label.to_owned(),
                 title,
                 sub,
-                art_key: None,
+                art_key,
                 mods,
                 level,
             },

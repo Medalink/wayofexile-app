@@ -205,8 +205,52 @@ fn list_local_filters(docs_dir: Option<&Path>) -> Vec<String> {
     names
 }
 
+fn old_fetcher_downloads(ggg_dir: &Path) -> std::collections::BTreeMap<String, Option<String>> {
+    fs::read(ggg_dir.join("url-index.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn is_old_fetcher_ggg_file(name: &str) -> bool {
+    matches!(
+        name,
+        "trade-static.json" | "trade-items.json" | "url-index.json" | "patch.txt"
+    )
+}
+
+fn remove_dead_art_dir(dir: &Path, is_known_file: impl Fn(&str) -> bool) {
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return;
+    };
+    if !meta.file_type().is_dir() {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return;
+        };
+        let Ok(kind) = entry.file_type() else {
+            return;
+        };
+        if kind.is_dir() || kind.is_symlink() {
+            return;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            return;
+        };
+        if !is_known_file(&name) {
+            return;
+        }
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
 fn count_art_files(dir: &Path) -> u32 {
-    count_image_files(dir).saturating_add(count_image_files(&dir.join("items")))
+    count_image_files(dir)
 }
 
 impl Workspace {
@@ -224,6 +268,11 @@ impl Workspace {
             fs::create_dir_all(dir)
                 .map_err(|err| Error::io(format!("creating {}", dir.display()), err))?;
         }
+        let art_dir = paths.art_dir();
+        let ggg_dir = art_dir.join("ggg");
+        let downloads = old_fetcher_downloads(&ggg_dir);
+        remove_dead_art_dir(&art_dir.join("items"), |name| downloads.contains_key(name));
+        remove_dead_art_dir(&ggg_dir, is_old_fetcher_ggg_file);
         Ok(Self {
             paths,
             game: GameData::get(),
@@ -2142,13 +2191,10 @@ impl Workspace {
         let Some(mime) = art_mime(key).filter(|_| valid_art_key(key)) else {
             return Ok(None);
         };
-        let root = self.paths.art_dir();
-        let candidates = [root.join(key), root.join("items").join(key)];
-        let Some(path) = candidates.into_iter().find(|candidate| {
-            fs::metadata(candidate).is_ok_and(|meta| meta.is_file() && meta.len() <= MAX_ART_BYTES)
-        }) else {
+        let path = self.paths.art_dir().join(key);
+        if !fs::metadata(&path).is_ok_and(|meta| meta.is_file() && meta.len() <= MAX_ART_BYTES) {
             return Ok(None);
-        };
+        }
         let bytes =
             fs::read(&path).map_err(|err| Error::io(format!("reading {}", path.display()), err))?;
         Ok(Some(format!(

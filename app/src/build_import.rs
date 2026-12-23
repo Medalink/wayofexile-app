@@ -14,7 +14,6 @@ use wayofexile_core::import::{
 use wayofexile_core::model::{AppSnapshot, BuildSummary};
 use wayofexile_core::{Workspace, builds, store};
 
-use crate::art;
 use crate::state::{publish, text};
 
 const MAXROLL_ENV: &str = "WAYOFEXILE_MAXROLL_BASE";
@@ -381,7 +380,6 @@ fn finish_maxroll(
         selected.name = custom.to_owned();
     }
     let build = workspace.import_maxroll_build(&selected).map_err(text)?;
-    art::trigger();
     crate::pob_engine::invalidate_state(app);
     let snapshot = publish(app)?;
     crate::pob_engine::trigger_background_calc(app);
@@ -392,7 +390,6 @@ fn finish_maxroll(
 }
 
 fn finish_imported(app: &AppHandle, build: BuildSummary) -> Result<ImportBuildResult, String> {
-    art::trigger();
     crate::pob_engine::invalidate_state(app);
     let snapshot = publish(app)?;
     crate::pob_engine::trigger_background_calc(app);
@@ -664,7 +661,6 @@ fn save_poeninja_snapshot(
         .save_linked_character(char_key, linked, Some(xml), only_if_url_matches)
         .map_err(text)?;
     if saved {
-        art::trigger();
         crate::pob_engine::invalidate_state(app);
         let snap = publish(app)?;
         crate::pob_engine::trigger_background_calc(app);

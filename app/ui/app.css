@@ -1229,27 +1229,6 @@ span.pw-socket-art { inline-size: 80%; block-size: 80%; border-radius: 50%; back
 .eq-pos-belt .eq-slot-foot { position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .eq-pos-helmet .eq-art, .eq-pos-gloves .eq-art, .eq-pos-boots .eq-art { max-block-size: 56px; }
 .eq-flasks .eq-art { max-block-size: 46px; }
-.eq-flask-sprite {
-  position: relative;
-  display: inline-block;
-  overflow: hidden;
-  aspect-ratio: 128 / 258;
-  inline-size: auto;
-  block-size: 100%;
-  flex: 1 1 auto;
-  min-block-size: 0;
-  pointer-events: none;
-}
-.eq-flask-sprite img {
-  position: absolute;
-  inset-block: 0;
-  inline-size: 300%;
-  block-size: 100%;
-  max-inline-size: none;
-  pointer-events: none;
-}
-.eq-flask-liquid { inset-inline-start: -200%; }
-.eq-flask-frame { inset-inline-start: 0; }
 .eq-alt-ws .eq-art { max-inline-size: 48px; max-block-size: 48px; flex: none; }
 
 .eq-alt-body { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: center; gap: 10px; inline-size: 100%; text-align: start; }
