@@ -254,13 +254,73 @@ function supportTip(support, step) {
   ];
 }
 
+function formatSignedPct(value) {
+  if (!finite(value)) return "0.0%";
+  const sign = value > 0 ? "+" : "";
+  return `${sign}${value.toFixed(1)}%`;
+}
+
+function formatSignedAbs(value) {
+  if (!finite(value)) return "0";
+  const sign = value > 0 ? "+" : value < 0 ? "-" : "";
+  return `${sign}${compact(Math.abs(value))}`;
+}
+
+function dpsLabelOf(impact) {
+  return impact?.dpsMetricLabel || "DPS";
+}
+
+export function pobImpactSummary(impact) {
+  if (!impact) return "";
+  const parts = [];
+  const label = dpsLabelOf(impact);
+  if (finite(impact.dpsDeltaPct) && Math.abs(impact.dpsDeltaPct) >= 0.05) {
+    parts.push(`${formatSignedPct(impact.dpsDeltaPct)} ${label}`);
+  }
+  if (finite(impact.ehpDeltaPct) && Math.abs(impact.ehpDeltaPct) >= 0.05) {
+    parts.push(`${formatSignedPct(impact.ehpDeltaPct)} EHP`);
+  }
+  return parts.join(" · ");
+}
+
+export function pobImpactDeltas(impact) {
+  if (!impact) return [];
+  const items = [];
+  const label = dpsLabelOf(impact);
+  if (finite(impact.dpsDelta) && Math.abs(impact.dpsDelta) >= 1) {
+    items.push(`${formatSignedPct(impact.dpsDeltaPct)} ${label} (${formatSignedAbs(impact.dpsDelta)})`);
+  }
+  if (finite(impact.ehpDelta) && Math.abs(impact.ehpDelta) >= 10) {
+    items.push(`${formatSignedPct(impact.ehpDeltaPct)} EHP (${formatSignedAbs(impact.ehpDelta)})`);
+  }
+  if (finite(impact.lifeDelta) && Math.abs(impact.lifeDelta) >= 1) items.push(`${formatSignedAbs(impact.lifeDelta)} Life`);
+  if (finite(impact.esDelta) && Math.abs(impact.esDelta) >= 1) items.push(`${formatSignedAbs(impact.esDelta)} ES`);
+  if (finite(impact.armourDelta) && Math.abs(impact.armourDelta) >= 1) items.push(`${formatSignedAbs(impact.armourDelta)} Armour`);
+  if (finite(impact.evasionDelta) && Math.abs(impact.evasionDelta) >= 1) items.push(`${formatSignedAbs(impact.evasionDelta)} Evasion`);
+  if (finite(impact.spiritDelta) && Math.abs(impact.spiritDelta) >= 1) items.push(`${formatSignedAbs(impact.spiritDelta)} Spirit`);
+  if (finite(impact.fireResDelta) && Math.abs(impact.fireResDelta) >= 1) items.push(`${formatSignedAbs(impact.fireResDelta)}% Fire Res`);
+  if (finite(impact.coldResDelta) && Math.abs(impact.coldResDelta) >= 1) items.push(`${formatSignedAbs(impact.coldResDelta)}% Cold Res`);
+  if (finite(impact.lightningResDelta) && Math.abs(impact.lightningResDelta) >= 1) items.push(`${formatSignedAbs(impact.lightningResDelta)}% Light Res`);
+  if (finite(impact.chaosResDelta) && Math.abs(impact.chaosResDelta) >= 1) items.push(`${formatSignedAbs(impact.chaosResDelta)}% Chaos Res`);
+  if (finite(impact.strDelta) && Math.abs(impact.strDelta) >= 1) items.push(`${formatSignedAbs(impact.strDelta)} Str`);
+  if (finite(impact.dexDelta) && Math.abs(impact.dexDelta) >= 1) items.push(`${formatSignedAbs(impact.dexDelta)} Dex`);
+  if (finite(impact.intDelta) && Math.abs(impact.intDelta) >= 1) items.push(`${formatSignedAbs(impact.intDelta)} Int`);
+  return items;
+}
+
 function itemTip(grade) {
   const tone = grade.verdict === "Upgrade" ? "success" : grade.verdict === "Low match" ? "danger" : "pending";
+  const impact = grade.pobImpact;
+  const deltas = pobImpactDeltas(impact);
   return [
     tipHead(RARITY_HEADER[grade.rarity] ?? "normal", grade.name || grade.base, grade.name && grade.base !== grade.name ? grade.base : null),
     h("div", { class: "pw-tip-body" },
-      h("p", { class: "pw-tip-verdict", dataset: { tone } }, `${grade.verdict} ${grade.scorePct}%`),
-      h("ul", { class: "pw-tip-mods" }, ...(grade.matchedMods ?? []).map((mod) => h("li", { dataset: { matched: String(mod.matched) } }, mod.matched ? mod.actual || mod.target : `Missing: ${mod.target}`)))),
+      h("p", { class: "pw-tip-verdict", dataset: { tone } }, impact ? `${grade.verdict} · ${pobImpactSummary(impact) || `${grade.scorePct}%`}` : `${grade.verdict} ${grade.scorePct}%`),
+      impact ? h("p", { class: "pw-tip-req" }, "PoB2 vs ", h("b", null, impact.slot || grade.slot || "slot")) : null,
+      grade.pobNote ? h("p", { class: "pw-tip-req" }, grade.pobNote) : null,
+      deltas.length ? h("ul", { class: "pw-tip-mods pw-tip-pob" }, ...deltas.map((line) => h("li", { dataset: { matched: "true" } }, line))) : null,
+      (impact?.tips ?? []).length ? h("ul", { class: "pw-tip-mods" }, ...impact.tips.map((line) => h("li", { dataset: { matched: "true" } }, line))) : null,
+      (grade.matchedMods ?? []).length ? h("ul", { class: "pw-tip-mods" }, ...(grade.matchedMods ?? []).map((mod) => h("li", { dataset: { matched: String(mod.matched) } }, mod.matched ? mod.actual || mod.target : `Missing: ${mod.target}`))) : null),
   ];
 }
 
@@ -446,12 +506,21 @@ function itemContent(snap) {
   const grade = snap?.lastGradedItem;
   if (!grade) return [];
   const tone = grade.verdict === "Upgrade" ? "success" : grade.verdict === "Low match" ? "danger" : "pending";
+  const impact = grade.pobImpact;
+  const summary = pobImpactSummary(impact);
+  const verdictLine = impact
+    ? [grade.verdict, summary || (grade.scorePct ? `${grade.scorePct}%` : null)].filter(Boolean).join(" · ")
+    : `${grade.verdict} ${grade.scorePct}%`;
+  const lines = impact && (impact.tips ?? []).length
+    ? h("ul", { class: "pw-item-pob-tips" }, impact.tips.slice(0, 3).map((tip) => h("li", null, tip)))
+    : h("ul", { class: "pw-item-mods" }, (grade.matchedMods ?? []).slice(0, 3).map((mod) => h("li", { dataset: { matched: String(mod.matched) } }, mod.matched ? mod.actual || mod.target : mod.target)));
   return [
     tipped(h("div", { class: "pw-item-head", dataset: { rarity: RARITY_HEADER[grade.rarity] ?? "normal" } },
       h("b", null, grade.name || grade.base),
       grade.name && grade.base !== grade.name ? h("span", null, grade.base) : null), () => itemTip(grade)),
-    h("p", { class: "pw-item-verdict", dataset: { tone } }, `${grade.verdict} ${grade.scorePct}%`),
-    h("ul", { class: "pw-item-mods" }, (grade.matchedMods ?? []).slice(0, 3).map((mod) => h("li", { dataset: { matched: String(mod.matched) } }, mod.matched ? mod.actual || mod.target : mod.target))),
+    h("p", { class: "pw-item-verdict", dataset: { tone } }, verdictLine),
+    grade.pobNote ? h("p", { class: "pw-meta" }, grade.pobNote) : null,
+    lines,
   ];
 }
 

@@ -1,0 +1,982 @@
+use std::ffi::OsStr;
+use std::fs;
+use std::io::{self, BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use reqwest::Client;
+use reqwest::redirect::Policy;
+use serde::Deserialize;
+use tauri::{AppHandle, Emitter, Manager};
+use wayofexile_core::model::{
+    PobCalcOptions, PobCalcSummary, PobEngineStatus, PobItemImpact, SettingsPatch,
+};
+use wayofexile_core::pob_calc::normalize_boss_mode;
+use wayofexile_core::{Workspace, builds, discover, import, pob_worker};
+
+use crate::state::{publish, text};
+
+const WORKER_FLAG: &str = "--pob-worker";
+const SCRATCH_FLAG: &str = "--scratch";
+const RELEASE_ENV: &str = "WAYOFEXILE_POB_RELEASE_BASE";
+const RELEASE_DEFAULT: &str = "https://api.github.com";
+const RELEASE_PATH: &str = "/repos/PathOfBuildingCommunity/PathOfBuilding-PoE2/releases/latest";
+
+const LOAD_TIMEOUT: Duration = Duration::from_secs(30);
+const COMPARE_TIMEOUT: Duration = Duration::from_secs(8);
+const QUIT_TIMEOUT: Duration = Duration::from_millis(500);
+const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(25);
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+const MAX_RELEASE_JSON_BYTES: usize = 2 * 1024 * 1024;
+const MAX_RUNTIME_DOWNLOAD_BYTES: usize = 220 * 1024 * 1024;
+const MAX_REDIRECTS: usize = 5;
+
+static WORKER_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[derive(Default)]
+struct EngineCache {
+    runtime_dir: Option<PathBuf>,
+    runtime_version: Option<String>,
+    loaded_xml_key: Option<String>,
+    loaded_key: Option<String>,
+    last_options: PobCalcOptions,
+    last_summary: Option<PobCalcSummary>,
+    last_error: Option<String>,
+    calculating: bool,
+    generation: u64,
+}
+
+struct WorkerHandle {
+    runtime_dir: PathBuf,
+    scratch_dir: PathBuf,
+    child: Arc<Mutex<Option<Child>>>,
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
+    rx: Receiver<io::Result<String>>,
+}
+
+impl WorkerHandle {
+    fn spawn(runtime_dir: &Path) -> Result<Self, String> {
+        let exe = std::env::current_exe()
+            .map_err(|err| format!("locating app executable for PoB2 worker: {err}"))?;
+        let seq = WORKER_SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+        let scratch_dir = std::env::temp_dir().join(format!(
+            "wayofexile-pob-worker-{}-{seq}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&scratch_dir).map_err(|err| {
+            format!(
+                "creating PoB2 worker scratch dir {}: {err}",
+                scratch_dir.display()
+            )
+        })?;
+        let mut cmd = Command::new(exe);
+        cmd.arg(WORKER_FLAG)
+            .arg(runtime_dir)
+            .arg(SCRATCH_FLAG)
+            .arg(&scratch_dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        if std::env::var_os("WAYOFEXILE_POB_DEBUG").as_deref() == Some(OsStr::new("1")) {
+            cmd.stderr(Stdio::inherit());
+        } else {
+            cmd.stderr(Stdio::null());
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(err) => {
+                let _ = fs::remove_dir_all(&scratch_dir);
+                return Err(format!("spawning PoB2 worker process: {err}"));
+            }
+        };
+        let stdin = match child.stdin.take() {
+            Some(stdin) => stdin,
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = fs::remove_dir_all(&scratch_dir);
+                return Err("PoB2 worker stdin pipe unavailable".to_owned());
+            }
+        };
+        let stdout = match child.stdout.take() {
+            Some(stdout) => stdout,
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = fs::remove_dir_all(&scratch_dir);
+                return Err("PoB2 worker stdout pipe unavailable".to_owned());
+            }
+        };
+        let (tx, rx) = mpsc::channel();
+        let spawn_reader = thread::Builder::new()
+            .name("pob-worker-stdout".to_owned())
+            .spawn(move || {
+                let mut reader = BufReader::new(stdout);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            let trimmed = line.trim_end_matches(['\r', '\n']).to_owned();
+                            if !trimmed.is_empty() && tx.send(Ok(trimmed)).is_err() {
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            let _ = tx.send(Err(err));
+                            break;
+                        }
+                    }
+                }
+            });
+        if let Err(err) = spawn_reader {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = fs::remove_dir_all(&scratch_dir);
+            return Err(format!("starting PoB2 worker reader thread: {err}"));
+        }
+        Ok(Self {
+            runtime_dir: runtime_dir.to_path_buf(),
+            scratch_dir,
+            child: Arc::new(Mutex::new(Some(child))),
+            stdin: Arc::new(Mutex::new(Some(stdin))),
+            rx,
+        })
+    }
+
+    fn kill_and_wait(&self) {
+        let child = self
+            .child
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(mut child) = child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let _ = self
+            .stdin
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+    }
+
+    fn write_line_with_deadline(&self, line: String, deadline: Instant) -> Result<(), String> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            self.kill_and_wait();
+            return Err("PoB2 worker timed out before sending request".to_owned());
+        }
+        let stdin_arc = Arc::clone(&self.stdin);
+        let (tx, rx) = mpsc::channel();
+        thread::Builder::new()
+            .name("pob-worker-write".to_owned())
+            .spawn(move || {
+                let mut slot = stdin_arc.lock().unwrap_or_else(PoisonError::into_inner);
+                let res = match slot.as_mut() {
+                    Some(stdin) => stdin
+                        .write_all(line.as_bytes())
+                        .and_then(|()| stdin.flush()),
+                    None => Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "PoB2 worker stdin closed",
+                    )),
+                };
+                let _ = tx.send(res);
+            })
+            .map_err(|err| format!("starting PoB2 worker writer thread: {err}"))?;
+        match rx.recv_timeout(remaining) {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(err)) => Err(format!("writing PoB2 worker request: {err}")),
+            Err(RecvTimeoutError::Timeout) => {
+                self.kill_and_wait();
+                Err("PoB2 worker timed out while writing request".to_owned())
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                self.kill_and_wait();
+                Err("PoB2 worker writer exited unexpectedly".to_owned())
+            }
+        }
+    }
+
+    fn send(
+        &mut self,
+        request: &serde_json::Value,
+        timeout: Duration,
+    ) -> Result<WorkerResponseOwned, String> {
+        let deadline = Instant::now() + timeout;
+        let mut line = serde_json::to_string(request)
+            .map_err(|err| format!("encoding PoB2 worker request: {err}"))?;
+        line.push('\n');
+        self.write_line_with_deadline(line, deadline)?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            self.kill_and_wait();
+            return Err(format!(
+                "PoB2 worker timed out after {}s",
+                timeout.as_secs()
+            ));
+        }
+        match self.rx.recv_timeout(remaining) {
+            Ok(Ok(raw)) => serde_json::from_str::<WorkerResponseOwned>(&raw)
+                .map_err(|err| format!("parsing PoB2 worker response: {err}")),
+            Ok(Err(err)) => {
+                self.kill_and_wait();
+                Err(format!("reading PoB2 worker response: {err}"))
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                self.kill_and_wait();
+                Err(format!(
+                    "PoB2 worker timed out after {}s",
+                    timeout.as_secs()
+                ))
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                self.kill_and_wait();
+                Err("PoB2 worker exited unexpectedly".to_owned())
+            }
+        }
+    }
+
+    fn shutdown(self, graceful: bool) {
+        if graceful {
+            let deadline = Instant::now() + QUIT_TIMEOUT;
+            let _ = self.write_line_with_deadline("{\"cmd\":\"quit\"}\n".to_owned(), deadline);
+            drop(
+                self.stdin
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take(),
+            );
+            let mut exited = false;
+            while Instant::now() < deadline {
+                let done = {
+                    let mut slot = self.child.lock().unwrap_or_else(PoisonError::into_inner);
+                    match slot.as_mut() {
+                        Some(child) => match child.try_wait() {
+                            Ok(Some(_)) => {
+                                let _ = slot.take();
+                                true
+                            }
+                            Ok(None) => false,
+                            Err(_) => {
+                                let _ = slot.take();
+                                true
+                            }
+                        },
+                        None => true,
+                    }
+                };
+                if done {
+                    exited = true;
+                    break;
+                }
+                thread::sleep(EXIT_POLL_INTERVAL);
+            }
+            if !exited {
+                self.kill_and_wait();
+            }
+        } else {
+            self.kill_and_wait();
+        }
+        let _ = fs::remove_dir_all(&self.scratch_dir);
+    }
+}
+
+impl Drop for WorkerHandle {
+    fn drop(&mut self) {
+        self.kill_and_wait();
+        let _ = fs::remove_dir_all(&self.scratch_dir);
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct WorkerResponseOwned {
+    ok: bool,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    runtime_version: Option<String>,
+    #[serde(default)]
+    calc: Option<PobCalcSummary>,
+    #[serde(default)]
+    compare: Option<PobItemImpact>,
+}
+
+pub struct PobEngine {
+    cache: Mutex<EngineCache>,
+    io: Mutex<Option<WorkerHandle>>,
+    shutting_down: AtomicBool,
+}
+
+impl PobEngine {
+    pub fn new() -> Self {
+        Self {
+            cache: Mutex::new(EngineCache::default()),
+            io: Mutex::new(None),
+            shutting_down: AtomicBool::new(false),
+        }
+    }
+}
+
+impl Default for PobEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+pub fn worker_mode_arg() -> Option<(PathBuf, Option<PathBuf>)> {
+    let mut args = std::env::args_os().skip(1);
+    let mut runtime = None;
+    let mut scratch = None;
+    while let Some(arg) = args.next() {
+        if arg == WORKER_FLAG {
+            runtime = args.next().map(PathBuf::from);
+        } else if arg == SCRATCH_FLAG {
+            scratch = args.next().map(PathBuf::from);
+        }
+    }
+    runtime.map(|dir| (dir, scratch))
+}
+
+pub fn run_worker_process(runtime_dir: &Path, scratch_dir: Option<&Path>) {
+    if let Err(err) = pob_worker::run_worker_stdio(runtime_dir, scratch_dir) {
+        let _ = writeln!(io::stderr(), "pob-worker: {err}");
+        std::process::exit(1);
+    }
+}
+
+fn xml_key(runtime_dir: &Path, source: &str, xml: &str) -> String {
+    builds::short_hash(&format!("{}|{source}|{xml}", runtime_dir.to_string_lossy()))
+}
+
+fn full_key(xml_key: &str, options: &PobCalcOptions) -> String {
+    let boss = normalize_boss_mode(&options.boss_mode);
+    let skill = options
+        .skill_group
+        .map_or_else(String::new, |idx| idx.to_string());
+    let ws = options
+        .weapon_set
+        .map_or_else(String::new, |set| set.to_string());
+    format!("{xml_key}|s={skill}|w={ws}|b={boss}")
+}
+
+fn emit_status(app: &AppHandle, status: &PobEngineStatus) {
+    let _ = app.emit("wayofexile:pob-calc", status);
+}
+
+fn status_from_workspace(app: &AppHandle) -> PobEngineStatus {
+    let workspace = app.state::<Workspace>();
+    let runtime = workspace.resolved_pob_runtime();
+    let active_xml = workspace.active_pob_xml().ok().flatten();
+    let current_xml_key = match (&runtime, &active_xml) {
+        (Some(dir), Some((source, xml))) => Some(xml_key(dir, source, xml)),
+        _ => None,
+    };
+    let engine = app.state::<PobEngine>();
+    let cache = engine.cache.lock().unwrap_or_else(PoisonError::into_inner);
+    let matching_runtime = runtime
+        .as_ref()
+        .is_some_and(|dir| cache.runtime_dir.as_ref() == Some(dir));
+    let matching_xml = current_xml_key
+        .as_ref()
+        .is_some_and(|key| cache.loaded_xml_key.as_ref() == Some(key));
+    let calc = if matching_xml {
+        cache.last_summary.clone()
+    } else {
+        None
+    };
+    let runtime_version = if matching_runtime {
+        cache.runtime_version.clone()
+    } else {
+        None
+    };
+    let error = if matching_xml || (runtime.is_some() && active_xml.is_some()) {
+        cache.last_error.clone()
+    } else {
+        None
+    };
+    PobEngineStatus {
+        available: runtime.is_some(),
+        runtime_dir: runtime.map(|dir| dir.to_string_lossy().into_owned()),
+        runtime_version,
+        has_snapshot_xml: active_xml.is_some(),
+        source: active_xml.map(|(source, _)| source),
+        error,
+        calc,
+    }
+}
+
+pub fn status(app: &AppHandle) -> PobEngineStatus {
+    status_from_workspace(app)
+}
+
+pub fn is_ready_for_compare(app: &AppHandle) -> bool {
+    let engine = app.state::<PobEngine>();
+    if engine.shutting_down.load(Ordering::Acquire) {
+        return false;
+    }
+    let workspace = app.state::<Workspace>();
+    workspace.resolved_pob_runtime().is_some()
+        && workspace.active_pob_xml().ok().flatten().is_some()
+}
+
+pub fn current_generation(app: &AppHandle) -> u64 {
+    app.state::<PobEngine>()
+        .cache
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .generation
+}
+
+pub fn invalidate_state(app: &AppHandle) {
+    crate::commands::clear_grade_and_bump_seq(app);
+    let current_runtime = app.state::<Workspace>().resolved_pob_runtime();
+    let engine = app.state::<PobEngine>();
+    {
+        let mut cache = engine.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        cache.generation = cache.generation.wrapping_add(1);
+        cache.loaded_xml_key = None;
+        cache.loaded_key = None;
+        cache.last_summary = None;
+        cache.last_error = None;
+        cache.calculating = false;
+        cache.last_options.skill_group = None;
+        cache.last_options.weapon_set = None;
+    }
+    if let Ok(mut io_slot) = engine.io.try_lock() {
+        let should_stop = io_slot
+            .as_ref()
+            .is_some_and(|handle| current_runtime.as_ref() != Some(&handle.runtime_dir));
+        if should_stop && let Some(worker) = io_slot.take() {
+            worker.shutdown(false);
+        }
+    }
+    let cleared = status_from_workspace(app);
+    emit_status(app, &cleared);
+}
+
+pub fn invalidate_and_trigger(app: &AppHandle) {
+    invalidate_state(app);
+    let _ = publish(app);
+    trigger_background_calc(app);
+}
+
+pub fn shutdown(app: &AppHandle) {
+    let engine = app.state::<PobEngine>();
+    engine.shutting_down.store(true, Ordering::Release);
+    let worker = engine
+        .io
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    if let Some(handle) = worker {
+        handle.shutdown(true);
+    }
+}
+
+fn ensure_loaded_locked(
+    engine: &PobEngine,
+    io_slot: &mut Option<WorkerHandle>,
+    runtime_dir: &Path,
+    source: &str,
+    xml: &str,
+    options: &PobCalcOptions,
+    expected_gen: u64,
+) -> Result<(String, Option<PobCalcSummary>), String> {
+    if engine.shutting_down.load(Ordering::Acquire) {
+        return Err("PoB2 engine is shutting down".to_owned());
+    }
+    let x_key = xml_key(runtime_dir, source, xml);
+    let f_key = full_key(&x_key, options);
+    {
+        let cache = engine.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        if cache.generation != expected_gen {
+            return Err("PoB2 calculation superseded".to_owned());
+        }
+        let worker_matches = io_slot
+            .as_ref()
+            .is_some_and(|handle| handle.runtime_dir == runtime_dir);
+        if worker_matches
+            && cache.loaded_key.as_deref() == Some(f_key.as_str())
+            && cache.last_summary.is_some()
+        {
+            return Ok((
+                cache.runtime_version.clone().unwrap_or_default(),
+                cache.last_summary.clone(),
+            ));
+        }
+    }
+    if io_slot
+        .as_ref()
+        .is_some_and(|handle| handle.runtime_dir != runtime_dir)
+        && let Some(old) = io_slot.take()
+    {
+        old.shutdown(true);
+    }
+    if io_slot.is_none() {
+        *io_slot = Some(WorkerHandle::spawn(runtime_dir)?);
+    }
+    let req = serde_json::json!({
+        "cmd": "load",
+        "xml": xml,
+        "source": source,
+        "weaponSet": options.weapon_set,
+        "skillGroup": options.skill_group,
+        "bossMode": normalize_boss_mode(&options.boss_mode),
+    });
+    let worker = match io_slot.as_mut() {
+        Some(handle) => handle,
+        None => return Err("PoB2 worker failed to start".to_owned()),
+    };
+    let resp = match worker.send(&req, LOAD_TIMEOUT) {
+        Ok(resp) => resp,
+        Err(err) => {
+            if let Some(dead) = io_slot.take() {
+                dead.shutdown(false);
+            }
+            return Err(err);
+        }
+    };
+    if !resp.ok {
+        if let Some(bad) = io_slot.take() {
+            bad.shutdown(false);
+        }
+        let mut cache = engine.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        if cache.generation == expected_gen {
+            cache.loaded_xml_key = None;
+            cache.loaded_key = None;
+            cache.last_summary = None;
+        }
+        return Err(resp
+            .error
+            .unwrap_or_else(|| "PoB2 calculation failed".to_owned()));
+    }
+    let version = resp.runtime_version.unwrap_or_default();
+    let calc = resp.calc;
+    let mut cache = engine.cache.lock().unwrap_or_else(PoisonError::into_inner);
+    if cache.generation != expected_gen || engine.shutting_down.load(Ordering::Acquire) {
+        return Err("PoB2 calculation superseded".to_owned());
+    }
+    cache.runtime_dir = Some(runtime_dir.to_path_buf());
+    if !version.is_empty() {
+        cache.runtime_version = Some(version.clone());
+    }
+    cache.loaded_xml_key = Some(x_key);
+    cache.loaded_key = Some(f_key);
+    cache.last_options = options.clone();
+    cache.last_summary.clone_from(&calc);
+    cache.last_error = None;
+    Ok((version, calc))
+}
+
+fn calculate_with_gen(
+    app: &AppHandle,
+    options: Option<PobCalcOptions>,
+    required_gen: Option<u64>,
+) -> Result<PobEngineStatus, String> {
+    let initial_gen = required_gen.unwrap_or_else(|| current_generation(app));
+    let workspace = app.state::<Workspace>();
+    let runtime_dir = workspace.resolved_pob_runtime().ok_or_else(|| {
+        "PoB2 runtime not found. Install it or set the folder in Settings.".to_owned()
+    })?;
+    let Some((source, xml)) = workspace.active_pob_xml().map_err(text)? else {
+        return Err("Load a character snapshot or select a PoB2 build first.".to_owned());
+    };
+    let engine = app.state::<PobEngine>();
+    let mut io_slot = engine.io.lock().unwrap_or_else(PoisonError::into_inner);
+    let chosen_options = {
+        let mut cache = engine.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        if cache.generation != initial_gen {
+            return Err("PoB2 calculation superseded".to_owned());
+        }
+        cache.calculating = true;
+        cache.last_error = None;
+        options.unwrap_or_else(|| cache.last_options.clone())
+    };
+    let my_gen = initial_gen;
+    let outcome = ensure_loaded_locked(
+        &engine,
+        &mut io_slot,
+        &runtime_dir,
+        &source,
+        &xml,
+        &chosen_options,
+        my_gen,
+    );
+    drop(io_slot);
+    let still_current = {
+        let mut cache = engine.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        if cache.generation != my_gen {
+            false
+        } else {
+            cache.calculating = false;
+            if let Err(ref err) = outcome {
+                cache.last_error = Some(err.clone());
+            }
+            true
+        }
+    };
+    if !still_current {
+        return Err("PoB2 calculation superseded".to_owned());
+    }
+    let current = status_from_workspace(app);
+    emit_status(app, &current);
+    match outcome {
+        Ok(_) => Ok(current),
+        Err(err) => Err(err),
+    }
+}
+
+pub fn calculate(
+    app: &AppHandle,
+    options: Option<PobCalcOptions>,
+) -> Result<PobEngineStatus, String> {
+    calculate_with_gen(app, options, None)
+}
+
+pub fn compare_item(app: &AppHandle, raw_text: &str) -> Result<Option<PobItemImpact>, String> {
+    let initial_gen = current_generation(app);
+    let workspace = app.state::<Workspace>();
+    let Some(runtime_dir) = workspace.resolved_pob_runtime() else {
+        return Ok(None);
+    };
+    let Some((source, xml)) = workspace.active_pob_xml().map_err(text)? else {
+        return Ok(None);
+    };
+    let engine = app.state::<PobEngine>();
+    let mut io_slot = engine.io.lock().unwrap_or_else(PoisonError::into_inner);
+    let options = {
+        let cache = engine.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        if cache.generation != initial_gen {
+            return Err("PoB2 calculation superseded".to_owned());
+        }
+        cache.last_options.clone()
+    };
+    ensure_loaded_locked(
+        &engine,
+        &mut io_slot,
+        &runtime_dir,
+        &source,
+        &xml,
+        &options,
+        initial_gen,
+    )?;
+    let req = serde_json::json!({
+        "cmd": "compare_item",
+        "rawText": raw_text,
+    });
+    let worker = match io_slot.as_mut() {
+        Some(handle) => handle,
+        None => return Err("PoB2 worker unavailable".to_owned()),
+    };
+    let resp = match worker.send(&req, COMPARE_TIMEOUT) {
+        Ok(resp) => resp,
+        Err(err) => {
+            if let Some(dead) = io_slot.take() {
+                dead.shutdown(false);
+            }
+            return Err(err);
+        }
+    };
+    if !resp.ok {
+        return Err(resp
+            .error
+            .unwrap_or_else(|| "PoB2 item comparison failed".to_owned()));
+    }
+    {
+        let cache = engine.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        if cache.generation != initial_gen || engine.shutting_down.load(Ordering::Acquire) {
+            return Err("PoB2 calculation superseded".to_owned());
+        }
+    }
+    Ok(resp.compare)
+}
+
+pub fn trigger_background_calc(app: &AppHandle) {
+    let workspace = app.state::<Workspace>();
+    let Some(runtime_dir) = workspace.resolved_pob_runtime() else {
+        return;
+    };
+    let Some((source, xml)) = workspace.active_pob_xml().ok().flatten() else {
+        return;
+    };
+    let x_key = xml_key(&runtime_dir, &source, &xml);
+    let engine = app.state::<PobEngine>();
+    if engine.shutting_down.load(Ordering::Acquire) {
+        return;
+    }
+    let my_gen = {
+        let mut cache = engine.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        if cache.loaded_xml_key.as_deref() == Some(x_key.as_str()) && cache.last_summary.is_some() {
+            return;
+        }
+        cache.generation = cache.generation.wrapping_add(1);
+        cache.generation
+    };
+    let handle = app.clone();
+    let _ = thread::Builder::new()
+        .name("pob-bg-calc".to_owned())
+        .spawn(move || {
+            let engine = handle.state::<PobEngine>();
+            {
+                let cache = engine.cache.lock().unwrap_or_else(PoisonError::into_inner);
+                if cache.generation != my_gen || engine.shutting_down.load(Ordering::Acquire) {
+                    return;
+                }
+            }
+            let _ = calculate_with_gen(&handle, None, Some(my_gen));
+        });
+}
+
+fn is_loopback(url: &str) -> bool {
+    let Some(authority) = url
+        .strip_prefix("http://")
+        .and_then(|rest| rest.split(['/', '?', '#']).next())
+    else {
+        return false;
+    };
+    if authority.contains('@') {
+        return false;
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    matches!(host, "127.0.0.1" | "localhost")
+        && port.is_none_or(|value| !value.is_empty() && value.chars().all(|ch| ch.is_ascii_digit()))
+}
+
+fn allowed_download_url(url: &str, loopback_base: Option<&str>) -> bool {
+    if let Some(base) = loopback_base {
+        return is_loopback(url) && url.starts_with(base);
+    }
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let Some(authority) = rest.split(['/', '?', '#']).next() else {
+        return false;
+    };
+    if authority.contains('@') {
+        return false;
+    }
+    let host = authority
+        .split(':')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    host == "github.com"
+        || host.ends_with(".github.com")
+        || host == "githubusercontent.com"
+        || host.ends_with(".githubusercontent.com")
+}
+
+fn http_client() -> Result<Client, String> {
+    crate::tls::install_ring_provider_without_post_quantum();
+    Client::builder()
+        .user_agent(format!(
+            "WayOfExile/{} (+https://wayofexile.com)",
+            wayofexile_core::VERSION
+        ))
+        .connect_timeout(REQUEST_TIMEOUT)
+        .redirect(Policy::none())
+        .build()
+        .map_err(|err| format!("Could not initialize HTTP client: {err}"))
+}
+
+async fn download_bytes(
+    client: &Client,
+    start_url: &str,
+    accept: Option<&str>,
+    cap: usize,
+    timeout: Duration,
+    loopback_base: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    let mut url = start_url.to_owned();
+    for _ in 0..=MAX_REDIRECTS {
+        if !allowed_download_url(&url, loopback_base) {
+            return Err("Refused PoB2 download URL outside allowed host.".to_owned());
+        }
+        let mut req = client.get(&url).timeout(timeout);
+        if let Some(hdr) = accept {
+            req = req.header(reqwest::header::ACCEPT, hdr);
+        }
+        let mut resp = req
+            .send()
+            .await
+            .map_err(|err| format!("PoB2 download request failed: {err}"))?;
+        let status = resp.status();
+        if status.is_redirection() {
+            let Some(location) = resp
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|val| val.to_str().ok())
+            else {
+                return Err("Redirect missing Location header.".to_owned());
+            };
+            url = if location.starts_with('/') && !location.starts_with("//") {
+                let Some(scheme_end) = url.find("://") else {
+                    return Err("Invalid base URL for redirect.".to_owned());
+                };
+                let after_scheme = &url[scheme_end + 3..];
+                let origin_end = after_scheme
+                    .find('/')
+                    .map_or(url.len(), |idx| scheme_end + 3 + idx);
+                format!("{}{location}", &url[..origin_end])
+            } else {
+                location.to_owned()
+            };
+            continue;
+        }
+        if !status.is_success() {
+            return Err(format!(
+                "PoB2 download failed with HTTP {}.",
+                status.as_u16()
+            ));
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|err| format!("Reading PoB2 download failed: {err}"))?
+        {
+            if body.len().saturating_add(chunk.len()) > cap {
+                return Err("PoB2 download exceeded size limit.".to_owned());
+            }
+            body.extend_from_slice(&chunk);
+        }
+        return Ok(body);
+    }
+    Err("Too many redirects while downloading PoB2 runtime.".to_owned())
+}
+
+#[derive(Deserialize)]
+struct GithubAsset {
+    name: String,
+    browser_download_url: String,
+}
+
+#[derive(Deserialize)]
+struct GithubRelease {
+    #[serde(default)]
+    assets: Vec<GithubAsset>,
+    #[serde(default)]
+    zipball_url: Option<String>,
+}
+
+fn replace_dir_atomic(staging: &Path, dest: &Path) -> Result<(), String> {
+    let old = dest.with_file_name("pob-runtime.old");
+    if old.exists() {
+        let _ = fs::remove_dir_all(&old);
+    }
+    let had_dest = dest.exists();
+    if had_dest {
+        fs::rename(dest, &old)
+            .map_err(|err| format!("moving existing PoB2 runtime aside: {err}"))?;
+    }
+    if let Err(err) = fs::rename(staging, dest) {
+        if had_dest {
+            let _ = fs::rename(&old, dest);
+        }
+        return Err(format!("activating PoB2 runtime folder: {err}"));
+    }
+    if had_dest {
+        let _ = fs::remove_dir_all(&old);
+    }
+    Ok(())
+}
+
+pub async fn install_runtime(app: &AppHandle) -> Result<PobEngineStatus, String> {
+    let loopback_base = std::env::var(RELEASE_ENV)
+        .ok()
+        .map(|val| val.trim().trim_end_matches('/').to_owned())
+        .filter(|val| is_loopback(val));
+    let base = loopback_base.as_deref().unwrap_or(RELEASE_DEFAULT);
+    let client = http_client()?;
+    let release_url = format!("{base}{RELEASE_PATH}");
+    let json_bytes = download_bytes(
+        &client,
+        &release_url,
+        Some("application/vnd.github+json"),
+        MAX_RELEASE_JSON_BYTES,
+        REQUEST_TIMEOUT,
+        loopback_base.as_deref(),
+    )
+    .await?;
+    let release: GithubRelease = serde_json::from_slice(&json_bytes)
+        .map_err(|err| format!("parsing PoB2 release metadata: {err}"))?;
+    let zip_url = release
+        .assets
+        .iter()
+        .find(|asset| {
+            let is_zip = Path::new(&asset.name)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"));
+            is_zip && asset.name.to_ascii_lowercase().contains("portable")
+        })
+        .or_else(|| {
+            release.assets.iter().find(|asset| {
+                Path::new(&asset.name)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+            })
+        })
+        .map(|asset| asset.browser_download_url.clone())
+        .or(release.zipball_url)
+        .ok_or_else(|| "Latest PoB2 release has no downloadable ZIP archive.".to_owned())?;
+
+    let zip_bytes = download_bytes(
+        &client,
+        &zip_url,
+        None,
+        MAX_RUNTIME_DOWNLOAD_BYTES,
+        DOWNLOAD_TIMEOUT,
+        loopback_base.as_deref(),
+    )
+    .await?;
+
+    let workspace = app.state::<Workspace>();
+    let dest = workspace.paths().pob_runtime_dir();
+    let staging = workspace.paths().data_dir().join("pob-runtime.staging");
+    if staging.exists() {
+        let _ = fs::remove_dir_all(&staging);
+    }
+    let extracted = import::extract_pob_runtime_zip(&zip_bytes, &staging).map_err(|err| {
+        let _ = fs::remove_dir_all(&staging);
+        text(err)
+    })?;
+    if extracted == 0 || !discover::is_valid_pob_runtime(&staging) {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(
+            "Downloaded PoB2 archive was missing required runtime files (Launch.lua, Modules/Main.lua, Classes/CalcsTab.lua, lua51.dll)."
+                .to_owned(),
+        );
+    }
+    if let Err(err) = replace_dir_atomic(&staging, &dest) {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(err);
+    }
+    let dest_text = dest.to_string_lossy().into_owned();
+    let patch = SettingsPatch {
+        pob_runtime_dir: Some(Some(dest_text)),
+        ..SettingsPatch::default()
+    };
+    workspace.update_settings(patch).map_err(text)?;
+    invalidate_and_trigger(app);
+    Ok(status_from_workspace(app))
+}

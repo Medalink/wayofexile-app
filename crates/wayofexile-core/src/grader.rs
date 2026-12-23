@@ -430,6 +430,8 @@ fn finish_grade(item: &ParsedItem, best: Option<(&BuildStep, StepScore)>) -> Ite
         score_pct: percent,
         verdict: verdict_for(percent),
         matched_mods,
+        pob_impact: None,
+        pob_note: None,
     }
 }
 

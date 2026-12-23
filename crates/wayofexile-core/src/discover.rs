@@ -7,6 +7,7 @@ const GAME_FOLDER: &str = "Path of Exile 2";
 const STEAM_APP_ID: &str = "2694490";
 const DOCS_GAME_FOLDER: [&str; 2] = ["My Games", "Path of Exile 2"];
 const POB_FOLDER: [&str; 2] = ["Path of Building (PoE2)", "Builds"];
+const POB_RUNTIME_FOLDER: &str = "Path of Building Community (PoE2)";
 const CONFIG_INI: &str = "poe2_production_Config.ini";
 
 fn env_path(name: &str) -> Option<PathBuf> {
@@ -151,6 +152,45 @@ fn join_all(base: &Path, parts: &[&str]) -> PathBuf {
         .fold(base.to_path_buf(), |path, part| path.join(part))
 }
 
+pub fn is_valid_pob_runtime(dir: &Path) -> bool {
+    if !dir.join("Launch.lua").is_file()
+        || !dir.join("Modules").join("Main.lua").is_file()
+        || !dir.join("Classes").join("CalcsTab.lua").is_file()
+    {
+        return false;
+    }
+    if cfg!(windows) {
+        return dir.join("lua51.dll").is_file();
+    }
+    true
+}
+
+pub fn find_pob_runtime(extra_dir: Option<&Path>) -> Option<PathBuf> {
+    if let Some(dir) = extra_dir
+        && is_valid_pob_runtime(dir)
+    {
+        return Some(dir.to_path_buf());
+    }
+    if !cfg!(windows) {
+        return None;
+    }
+    let mut candidates = Vec::new();
+    if let Some(base) = env_path("APPDATA") {
+        candidates.push(base.join(POB_RUNTIME_FOLDER));
+    }
+    if let Some(base) = env_path("LOCALAPPDATA") {
+        candidates.push(base.join("Programs").join(POB_RUNTIME_FOLDER));
+    }
+    for variable in ["ProgramFiles", "ProgramFiles(x86)"] {
+        if let Some(base) = env_path(variable) {
+            candidates.push(base.join(POB_RUNTIME_FOLDER));
+        }
+    }
+    candidates
+        .into_iter()
+        .find(|candidate| is_valid_pob_runtime(candidate))
+}
+
 pub fn discover_paths() -> DiscoveredPaths {
     let home = env_path("USERPROFILE").or_else(|| env_path("HOME"));
     let documents = documents_roots(home.as_deref());
@@ -163,6 +203,7 @@ pub fn discover_paths() -> DiscoveredPaths {
         .iter()
         .map(|root| join_all(root, &POB_FOLDER))
         .find(|candidate| candidate.is_dir());
+    let pob_runtime_dir = find_pob_runtime(None);
     let client_log = game_dir
         .as_ref()
         .map(|dir| dir.join("logs").join("Client.txt"))
@@ -177,5 +218,6 @@ pub fn discover_paths() -> DiscoveredPaths {
         docs_dir,
         config_ini,
         pob_dir,
+        pob_runtime_dir,
     }
 }

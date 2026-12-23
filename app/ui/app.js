@@ -1,7 +1,7 @@
 import { init, openDialog, closeDialog, place, toast } from "./signal/signal.js";
 import {
   WIDGETS, PRESETS, GEM_ROW_LIMIT, XPRISK_WIDTH_MIN, XPRISK_WIDTH_MAX, clampXpriskWidth, gemCount, h, icon, choiceItem, errorText, tauriInvoke, tauriListen, num, finite, compact, duration,
-  indexGame, partForRun, stepLists, primaryVendorRegex, filterAdvice, applyPreset, applyOverlayStyle, withWidget, ignoresClicks, bundledArtUrl, createWidgetNode, fillWidget, placeWidgetNode, attachDrag,
+  indexGame, partForRun, stepLists, primaryVendorRegex, filterAdvice, pobImpactSummary, pobImpactDeltas, applyPreset, applyOverlayStyle, withWidget, ignoresClicks, bundledArtUrl, createWidgetNode, fillWidget, placeWidgetNode, attachDrag,
 } from "./shared.js";
 import { initTitlebar } from "./titlebar.js";
 import { initTelemetry } from "./telemetry.js";
@@ -68,6 +68,11 @@ let removeArmed = null;
 let lastInTown = false;
 let gearFormOpen = false;
 let lastGearKey = "";
+let pobStatus = null;
+let pobBusy = false;
+let pobInstallBusy = false;
+let pobError = "";
+let pobOptions = { skillGroup: null, weaponSet: null, bossMode: null };
 
 const journey = $("journey");
 const gemJourney = createGemJourney(artTile, flushCenter);
@@ -1527,23 +1532,43 @@ function renderOverlay() {
 function gradeView(grade) {
   if (!grade) return h("p", { class: "pw-empty" }, "Not a PoE2 item.");
   const missing = (grade.matchedMods ?? []).filter((mod) => !mod.matched).length;
+  const impact = grade.pobImpact;
+  const summary = pobImpactSummary(impact);
+  const deltas = pobImpactDeltas(impact);
+  const tone = grade.verdict === "Upgrade" ? "success" : grade.verdict === "Low match" ? "danger" : "pending";
+  const badgeText = impact
+    ? [grade.verdict, summary || (grade.scorePct ? `${grade.scorePct}%` : null)].filter(Boolean).join(" · ")
+    : `${grade.verdict} ${grade.scorePct}%`;
+  const extraTips = (impact?.tips ?? []).filter((tip) => !deltas.length || /(Res|cap|Drops|Caps)/i.test(tip));
+  const impactNode = impact
+    ? h("div", { class: "pw-grade-impact" },
+        h("p", { class: "pw-grade-slot" }, "PoB2 vs ", h("b", null, impact.slot || grade.slot || "slot")),
+        deltas.length ? h("div", { class: "pw-grade-deltas" }, deltas.map((text) => h("span", { class: "pw-grade-delta" }, text))) : null,
+        extraTips.length ? h("ul", { class: "pw-grade-tips" }, extraTips.map((tip) => h("li", null, tip))) : null)
+    : null;
+  const hasMatches = (grade.matchedMods ?? []).length > 0;
   return h(
     "div",
     { class: "pw-grade-card" },
-    h("div", { class: "pw-grade-head" }, h("b", null, grade.name || grade.base), h("span", { class: "sd-badge", dataset: { tone: grade.verdict === "Upgrade" ? "success" : grade.verdict === "Low match" ? "danger" : "pending" } }, `${grade.verdict} ${grade.scorePct}%`)),
-    h("p", { class: "pw-meta" }, [grade.rarity, grade.base, grade.itemClass, `item level ${grade.itemLevel}`, grade.slot].filter(Boolean).join(" · ")),
-    h("ul", { class: "pw-mods" }, (grade.matchedMods ?? []).map((mod) => h("li", { dataset: { matched: String(mod.matched) } }, mod.matched ? `${mod.actual || mod.target}` : `Missing: ${mod.target}`))),
-    h("p", { class: "pw-meta" }, `${(grade.matchedMods ?? []).length - missing} matched, ${missing} missing`),
+    h("div", { class: "pw-grade-head" }, h("b", null, grade.name || grade.base), h("span", { class: "sd-badge", dataset: { tone } }, badgeText)),
+    h("p", { class: "pw-meta" }, [grade.rarity, grade.base, grade.itemClass, grade.itemLevel ? `item level ${grade.itemLevel}` : null, grade.slot].filter(Boolean).join(" · ")),
+    impactNode,
+    grade.pobNote ? h("p", { class: "pw-grade-note" }, grade.pobNote) : null,
+    hasMatches ? h("ul", { class: "pw-mods" }, (grade.matchedMods ?? []).map((mod) => h("li", { dataset: { matched: String(mod.matched) } }, mod.matched ? `${mod.actual || mod.target}` : `Missing: ${mod.target}`))) : null,
+    hasMatches ? h("p", { class: "pw-meta" }, `${(grade.matchedMods ?? []).length - missing} matched, ${missing} missing`) : null,
   );
 }
 
 function mountGrader(slot) {
   const input = h("textarea", { class: "pw-paste", rows: 5, placeholder: "Paste item text copied with Ctrl+C", "aria-label": "Item text" });
   const result = h("div", { class: "pw-grade", "aria-live": "polite" });
-  const show = (grade) => result.replaceChildren(gradeView(grade));
+  const show = (grade) => {
+    if (grade) result.replaceChildren(gradeView(grade));
+    else result.replaceChildren();
+  };
   const run = async (cmd, args) => {
     const grade = await call(cmd, args);
-    if (grade !== undefined) show(grade);
+    if (grade !== undefined) result.replaceChildren(gradeView(grade));
   };
   slot.append(
     h("div", { class: "pw-stack" },
@@ -1561,7 +1586,9 @@ function syncGrade(grade) {
   const sig = JSON.stringify(grade ?? null);
   if (sig === lastGradeSig) return;
   lastGradeSig = sig;
-  if (grade) for (const show of graders) show(grade);
+  const cmp = $("gr-compare-result");
+  if (cmp) cmp.replaceChildren(grade ? gradeView(grade) : h("p", { class: "pw-empty" }, "Paste an item above or press Ctrl+C in-game to compare."));
+  for (const show of graders) show(grade);
 }
 
 function statRow(label, value, note) {
@@ -1895,11 +1922,13 @@ function renderSettings() {
   syncInput("st-game", settings.gameDir);
   syncInput("st-docs", settings.docsDir);
   syncInput("st-pob", settings.pobDir);
+  syncInput("st-pob-runtime", settings.pobRuntimeDir);
   syncInput("st-data", settings.dataDir);
   status("st-game-health", health.clientLogFound, "Client.txt found", "Client.txt not found");
   status("st-docs-health", health.configIniFound, "poe2_production_Config.ini found", "poe2_production_Config.ini not found");
   status("st-dialogue-health", health.dialogueToChatOn, "output_all_dialogue_to_chat is on", "output_all_dialogue_to_chat is off");
   status("st-pob-health", health.pobCount > 0, `${health.pobCount} PoB2 builds found`, "No PoB2 builds found");
+  status("st-pob-runtime-health", Boolean(pobStatus?.available), pobStatus?.runtimeVersion ? `PoB2 ${pobStatus.runtimeVersion} ready` : "PoB2 engine ready", "PoB2 engine not found");
   status("st-data-health", true, health.artPackCount ? `${health.artPackCount} cached icons` : "No cached icons yet", "");
   $("st-official-art").checked = Boolean(settings.fetchOfficialArt);
   const pinned = snap.progress?.pinnedCharacter ?? null;
@@ -2067,7 +2096,277 @@ function renderBuilds() {
   });
 }
 
+function pobKvRow(label, value) {
+  return h("div", { class: "gr-pob-kv-row" }, h("dt", null, label), h("dd", null, value));
+}
+
+function pobResChip(label, value, overCap, cap) {
+  const val = finite(value) ? Math.round(value) : 0;
+  const over = finite(overCap) ? Math.round(overCap) : 0;
+  const maxCap = finite(cap) && cap > 0 ? Math.round(cap) : 75;
+  const tone = label === "Chaos" ? (val >= 0 ? "success" : "pending") : (val >= maxCap ? "success" : "danger");
+  return h("span", { class: "gr-pob-res", dataset: { tone } },
+    `${label} `,
+    h("b", null, `${val}%`),
+    over > 0 ? ` (+${over}%)` : null);
+}
+
+function applyPobStatus(next) {
+  if (!next) return;
+  const prevSource = pobStatus?.calc?.source ?? pobStatus?.source ?? null;
+  const nextSource = next.calc?.source ?? next.source ?? null;
+  pobStatus = next;
+  pobError = next.error || "";
+  if (!next.calc || (prevSource && nextSource && prevSource !== nextSource)) {
+    pobOptions.skillGroup = null;
+    pobOptions.weaponSet = null;
+    if (!next.calc) {
+      pobOptions.bossMode = null;
+      sigs.delete("pob-body");
+      sigs.delete("pob-skills");
+    }
+  }
+  if (next.calc) {
+    if (pobOptions.skillGroup == null && finite(next.calc.mainSocketGroup) && next.calc.mainSocketGroup > 0) {
+      pobOptions.skillGroup = next.calc.mainSocketGroup;
+    }
+    if (finite(next.calc.weaponSet) && next.calc.weaponSet > 0) {
+      pobOptions.weaponSet = next.calc.weaponSet;
+    }
+    if (pobOptions.bossMode == null && typeof next.calc.bossMode === "string" && next.calc.bossMode) {
+      pobOptions.bossMode = next.calc.bossMode;
+    }
+  }
+}
+
+function renderPob() {
+  const badge = $("gr-pob-badge");
+  const controls = $("gr-pob-controls");
+  const empty = $("gr-pob-empty");
+  const emptyMsg = $("gr-pob-empty-msg");
+  const emptyActions = $("gr-pob-empty-actions");
+  const kpis = $("gr-pob-kpis");
+  const grid = $("gr-pob-grid");
+  const tips = $("gr-pob-tips");
+  const installBtn = $("gr-pob-install");
+  const recalcBtn = $("gr-pob-recalc");
+  if (!badge) return;
+
+  installBtn.disabled = pobInstallBusy;
+  setText(installBtn, pobInstallBusy ? "Installing..." : "Install PoB2 engine");
+  recalcBtn.disabled = pobBusy;
+  setText(recalcBtn, pobBusy ? "Calculating..." : "Recalculate");
+
+  const st = pobStatus;
+  if (!st) {
+    setText(badge, "Checking...");
+    setData(badge, "tone", "neutral");
+    controls.hidden = true;
+    kpis.hidden = true;
+    grid.hidden = true;
+    tips.hidden = true;
+    empty.hidden = false;
+    emptyActions.hidden = true;
+    setText(emptyMsg, "Checking PoB2 calculation engine...");
+    return;
+  }
+
+  if (!st.available) {
+    setText(badge, "Engine missing");
+    setData(badge, "tone", "pending");
+    controls.hidden = true;
+    kpis.hidden = true;
+    grid.hidden = true;
+    tips.hidden = true;
+    empty.hidden = false;
+    emptyActions.hidden = false;
+    setText(emptyMsg, pobError || "Install the headless PoB2 calculation engine or point Settings to an existing Path of Building Community (PoE2) folder.");
+    return;
+  }
+
+  const calc = st.calc ?? null;
+  if (!st.hasSnapshotXml) {
+    setText(badge, st.runtimeVersion ? `PoB2 ${st.runtimeVersion}` : "Engine ready");
+    setData(badge, "tone", "neutral");
+    controls.hidden = true;
+    kpis.hidden = true;
+    grid.hidden = true;
+    tips.hidden = true;
+    empty.hidden = false;
+    emptyActions.hidden = true;
+    setText(emptyMsg, "Paste a PoB2 share code above or select a PoB2 build to calculate full DPS and defenses.");
+    return;
+  }
+
+  controls.hidden = false;
+  if (calc) {
+    if (pobOptions.skillGroup == null && finite(calc.mainSocketGroup) && calc.mainSocketGroup > 0) {
+      pobOptions.skillGroup = calc.mainSocketGroup;
+    }
+    if (pobOptions.weaponSet == null && finite(calc.weaponSet) && calc.weaponSet > 0) {
+      pobOptions.weaponSet = calc.weaponSet;
+    }
+    if (pobOptions.bossMode == null && typeof calc.bossMode === "string" && calc.bossMode) {
+      pobOptions.bossMode = calc.bossMode;
+    }
+  }
+  const skillSel = $("gr-pob-skill");
+  const groups = calc?.skillGroups ?? [];
+  renderIf("pob-skills", JSON.stringify([groups, pobOptions.skillGroup ?? calc?.mainSocketGroup ?? 1]), () => {
+    skillSel.replaceChildren(...groups.map((g) => h("option", { value: String(g.index) }, g.label || `Group ${g.index}`)));
+    const wanted = String(pobOptions.skillGroup ?? calc?.mainSocketGroup ?? 1);
+    if (groups.some((g) => String(g.index) === wanted)) skillSel.value = wanted;
+  });
+  skillSel.hidden = groups.length === 0;
+  skillSel.disabled = pobBusy;
+
+  const wsCount = calc?.weaponSetCount ?? 2;
+  const activeWs = pobOptions.weaponSet ?? calc?.weaponSet ?? 1;
+  $("gr-pob-ws-3").hidden = wsCount < 3;
+  for (const btn of $("gr-pob-ws").querySelectorAll("button[data-ws]")) {
+    btn.setAttribute("aria-pressed", String(Number(btn.dataset.ws) === activeWs));
+    btn.disabled = pobBusy;
+  }
+  const bossSel = $("gr-pob-boss");
+  if (document.activeElement !== bossSel) bossSel.value = pobOptions.bossMode || "Pinnacle";
+  bossSel.disabled = pobBusy;
+
+  if (pobBusy && !calc) {
+    setText(badge, "Calculating...");
+    setData(badge, "tone", "accent");
+    empty.hidden = false;
+    emptyActions.hidden = true;
+    kpis.hidden = true;
+    grid.hidden = true;
+    tips.hidden = true;
+    setText(emptyMsg, "Running Path of Building 2 calculations...");
+    return;
+  }
+
+  if (!calc) {
+    const err = pobError || st.error || "";
+    setText(badge, err ? "Error" : "Ready");
+    setData(badge, "tone", err ? "danger" : "neutral");
+    empty.hidden = false;
+    emptyActions.hidden = true;
+    kpis.hidden = true;
+    grid.hidden = true;
+    tips.hidden = true;
+    setText(emptyMsg, err || "Click Recalculate to compute DPS, EHP, and resistances with PoB2.");
+    return;
+  }
+
+  const versionLabel = calc.runtimeVersion || st.runtimeVersion || "";
+  setText(badge, pobBusy ? "Calculating..." : (versionLabel ? `PoB2 ${versionLabel}` : "PoB2 ready"));
+  setData(badge, "tone", pobBusy ? "accent" : (pobError || st.error ? "danger" : "success"));
+  empty.hidden = !(pobError || st.error);
+  emptyActions.hidden = true;
+  if (pobError || st.error) setText(emptyMsg, pobError || st.error);
+
+  const primaryDps = finite(calc.fullDps) && calc.fullDps > 0 ? calc.fullDps : calc.combinedDps;
+  const dpsLabel = calc.dpsMetricLabel || (finite(calc.fullDps) && calc.fullDps > 0 ? "Full DPS" : "Combined DPS");
+
+  kpis.hidden = false;
+  grid.hidden = false;
+  renderIf("pob-body", JSON.stringify(calc), () => {
+    kpis.replaceChildren(
+      h("div", { class: "gr-pob-kpi" },
+        h("span", { class: "gr-pob-kpi-label" }, dpsLabel),
+        h("b", { class: "gr-pob-kpi-val" }, compact(primaryDps)),
+        h("span", { class: "gr-pob-kpi-sub" }, calc.activeSkillName || "Active skill")),
+      h("div", { class: "gr-pob-kpi" },
+        h("span", { class: "gr-pob-kpi-label" }, "Effective HP"),
+        h("b", { class: "gr-pob-kpi-val" }, compact(calc.ehp)),
+        h("span", { class: "gr-pob-kpi-sub" }, `Phys max hit ${compact(calc.physMaxHit)}`)),
+      h("div", { class: "gr-pob-kpi" },
+        h("span", { class: "gr-pob-kpi-label" }, "Life / ES"),
+        h("b", { class: "gr-pob-kpi-val" }, `${num(calc.life)} / ${num(calc.energyShield)}`),
+        h("span", { class: "gr-pob-kpi-sub" }, `Mana ${num(calc.mana)}`)),
+      h("div", { class: "gr-pob-kpi" },
+        h("span", { class: "gr-pob-kpi-label" }, "Spirit"),
+        h("b", { class: "gr-pob-kpi-val" }, `${num(calc.spiritUnreserved)} / ${num(calc.spirit)}`),
+        h("span", { class: "gr-pob-kpi-sub" }, "Unreserved / total")),
+    );
+
+    const offenseRows = [
+      pobKvRow("Hit DPS", compact(calc.hitDps)),
+      pobKvRow("DoT DPS", compact(calc.dotDps)),
+      pobKvRow("Average Hit", compact(calc.averageDamage)),
+      pobKvRow("Speed", finite(calc.speed) ? `${calc.speed.toFixed(2)}/s` : "-"),
+      pobKvRow("Crit Chance / Multi", `${finite(calc.critChance) ? calc.critChance.toFixed(1) : "0.0"}% / ${finite(calc.critMultiplier) ? Math.round(calc.critMultiplier * 100) : 0}%`),
+      pobKvRow("Hit Chance", `${finite(calc.hitChance) ? calc.hitChance.toFixed(1) : "0.0"}%`),
+      pobKvRow("Mana Cost", finite(calc.manaCost) ? String(Math.round(calc.manaCost)) : "0"),
+    ];
+    if (finite(calc.minionDps) && calc.minionDps > 0) {
+      offenseRows.push(pobKvRow("Minion DPS", compact(calc.minionDps)));
+    }
+
+    const movePct = finite(calc.movementSpeedMod) ? `${Math.round(calc.movementSpeedMod * 100)}%` : "0%";
+    const defenseRows = [
+      pobKvRow("Armour / Evasion", `${compact(calc.armour)} / ${compact(calc.evasion)}`),
+      pobKvRow("Block Chance", `${finite(calc.blockChance) ? calc.blockChance.toFixed(0) : "0"}%`),
+      pobKvRow("Fire / Cold / Light Max", `${compact(calc.fireMaxHit)} / ${compact(calc.coldMaxHit)} / ${compact(calc.lightningMaxHit)}`),
+      pobKvRow("Chaos Max Hit", compact(calc.chaosMaxHit)),
+      pobKvRow("Str / Dex / Int", `${num(calc.strength)} / ${num(calc.dexterity)} / ${num(calc.intelligence)}`),
+      pobKvRow("Movement Speed", movePct),
+    ];
+
+    grid.replaceChildren(
+      h("section", { class: "gr-pob-card", "aria-label": "Offense" },
+        h("h4", null, "Offense"),
+        h("dl", { class: "gr-pob-kv" }, ...offenseRows)),
+      h("section", { class: "gr-pob-card", "aria-label": "Defense" },
+        h("h4", null, "Defense"),
+        h("div", { class: "gr-pob-res-row" },
+          pobResChip("Fire", calc.fireRes, calc.fireResOverCap, calc.fireResMax),
+          pobResChip("Cold", calc.coldRes, calc.coldResOverCap, calc.coldResMax),
+          pobResChip("Light", calc.lightningRes, calc.lightningResOverCap, calc.lightningResMax),
+          pobResChip("Chaos", calc.chaosRes, calc.chaosResOverCap, calc.chaosResMax)),
+        h("dl", { class: "gr-pob-kv" }, ...defenseRows)),
+    );
+
+    const tipList = calc.tips ?? [];
+    tips.hidden = tipList.length === 0;
+    tips.replaceChildren(...tipList.map((tip) => h("div", { class: "gr-pob-tip", dataset: { tone: tip.tone || "accent" } },
+      h("b", null, tip.title),
+      h("span", null, tip.detail))));
+  });
+}
+
+async function refreshPobStatus() {
+  const next = await tauriInvoke("pob_status", {}).catch(() => null);
+  if (next) {
+    applyPobStatus(next);
+    renderPob();
+    if (snap) renderSettings();
+  }
+}
+
+async function runPobCalc(patch = {}) {
+  pobOptions = { ...pobOptions, ...patch };
+  pobBusy = true;
+  pobError = "";
+  renderPob();
+  try {
+    const next = await tauriInvoke("pob_calc", {
+      options: {
+        skillGroup: pobOptions.skillGroup ?? null,
+        weaponSet: pobOptions.weaponSet ?? null,
+        bossMode: pobOptions.bossMode ?? "",
+      },
+    });
+    if (next) applyPobStatus(next);
+  } catch (err) {
+    pobError = errorText(err);
+  } finally {
+    pobBusy = false;
+    renderPob();
+    if (snap) renderSettings();
+  }
+}
+
 function renderGear() {
+  renderPob();
   const url = snap.linkedPoeninjaUrl ?? "";
   const linked = snap.linkedCharacter ?? null;
   const gearKey = JSON.stringify([url, linked?.fetchedTsMs ?? 0]);
@@ -2461,6 +2760,7 @@ function route() {
     syncView();
   });
   if (view === "tree") treeCtrl.activate();
+  if (view === "gear") refreshPobStatus();
 }
 
 function bindJourney() {
@@ -2842,7 +3142,7 @@ function bindVetting() {
 }
 
 function bindSettings() {
-  for (const id of ["st-game", "st-docs", "st-pob", "sy-server"]) $(id).addEventListener("input", () => dirtyInputs.add(id));
+  for (const id of ["st-game", "st-docs", "st-pob", "st-pob-runtime", "sy-server"]) $(id).addEventListener("input", () => dirtyInputs.add(id));
   const patchSettings = async (patch) => applySnapshot(await call("set_settings", { patch }));
   const uploadSaved = () => ({
     ...snap.settings.upload,
@@ -2871,13 +3171,20 @@ function bindSettings() {
     fill("st-game", found.gameDir);
     fill("st-docs", found.docsDir);
     fill("st-pob", found.pobDir);
+    fill("st-pob-runtime", found.pobRuntimeDir);
     toast("Folders detected. Review them, then save.");
   });
   $("st-save").addEventListener("click", async () => {
     const value = (id) => $(id).value.trim() || null;
-    const patch = { gameDir: value("st-game"), docsDir: value("st-docs"), pobDir: value("st-pob") };
-    for (const id of ["st-game", "st-docs", "st-pob"]) dirtyInputs.delete(id);
+    const patch = {
+      gameDir: value("st-game"),
+      docsDir: value("st-docs"),
+      pobDir: value("st-pob"),
+      pobRuntimeDir: value("st-pob-runtime"),
+    };
+    for (const id of ["st-game", "st-docs", "st-pob", "st-pob-runtime"]) dirtyInputs.delete(id);
     await patchSettings(patch);
+    refreshPobStatus();
     toast("Paths saved", { tone: "success" });
   });
   $("st-watch").addEventListener("change", (event) => patchSettings({ watch: event.target.checked }));
@@ -3033,13 +3340,81 @@ function bindGear() {
     }
   });
   $("gr-unlink-btn").addEventListener("click", async () => {
+    const typedBefore = $("gr-url").value;
     const next = await call("unlink_poeninja_character");
     if (next) {
-      dirtyInputs.delete("gr-url");
+      if ($("gr-url").value === typedBefore) dirtyInputs.delete("gr-url");
       gearFormOpen = false;
+      pobOptions = { skillGroup: null, weaponSet: null, bossMode: null };
       applySnapshot(next);
       setStatus("");
+      refreshPobStatus();
       toast("Character snapshot cleared", { tone: "success" });
+    }
+  });
+  $("gr-pob-skill").addEventListener("change", (event) => {
+    const idx = Number.parseInt(event.target.value, 10);
+    if (Number.isInteger(idx) && idx > 0) runPobCalc({ skillGroup: idx });
+  });
+  $("gr-pob-ws").addEventListener("click", (event) => {
+    const btn = event.target.closest("button[data-ws]");
+    if (!btn) return;
+    const ws = Number.parseInt(btn.dataset.ws, 10);
+    if (Number.isInteger(ws) && ws >= 1 && ws <= 3) runPobCalc({ weaponSet: ws });
+  });
+  $("gr-pob-boss").addEventListener("change", (event) => {
+    runPobCalc({ bossMode: event.target.value });
+  });
+  $("gr-pob-recalc").addEventListener("click", () => runPobCalc());
+  $("gr-pob-install").addEventListener("click", async () => {
+    pobInstallBusy = true;
+    pobError = "";
+    renderPob();
+    try {
+      const next = await tauriInvoke("install_pob_runtime", {});
+      if (next) pobStatus = next;
+      const appSnap = await call("app_state");
+      if (appSnap) applySnapshot(appSnap);
+      toast("PoB2 calculation engine installed", { tone: "success" });
+    } catch (err) {
+      pobError = errorText(err);
+    } finally {
+      pobInstallBusy = false;
+      renderPob();
+      if (snap) renderSettings();
+    }
+  });
+  $("gr-compare-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const raw = $("gr-compare-input").value.trim();
+    if (!raw) return;
+    $("gr-compare-btn").disabled = true;
+    try {
+      const grade = await tauriInvoke("grade_item_text", { raw });
+      if (grade) syncGrade(grade);
+      else {
+        lastGradeSig = "";
+        $("gr-compare-result").replaceChildren(gradeView(null));
+      }
+    } catch (err) {
+      toast(errorText(err), { tone: "danger" });
+    } finally {
+      $("gr-compare-btn").disabled = false;
+    }
+  });
+  $("gr-compare-clip").addEventListener("click", async () => {
+    $("gr-compare-clip").disabled = true;
+    try {
+      const grade = await tauriInvoke("grade_clipboard", {});
+      if (grade) syncGrade(grade);
+      else {
+        lastGradeSig = "";
+        $("gr-compare-result").replaceChildren(h("p", { class: "pw-empty" }, "Clipboard does not contain a PoE2 item."));
+      }
+    } catch (err) {
+      toast(errorText(err), { tone: "danger" });
+    } finally {
+      $("gr-compare-clip").disabled = false;
     }
   });
 }
@@ -3126,6 +3501,13 @@ async function boot() {
   await tauriListen("wayofexile:item-graded", (grade) => {
     syncGrade(grade);
   });
+  await tauriListen("wayofexile:pob-calc", (next) => {
+    if (next) {
+      applyPobStatus(next);
+      renderPob();
+      if (snap) renderSettings();
+    }
+  });
   await tauriListen("wayofexile:art-ready", onArtReady);
   await tauriListen("wayofexile:updater", (status) => {
     updater = status;
@@ -3135,9 +3517,15 @@ async function boot() {
     uploadView = view;
     renderUpload();
   });
-  const [data, state, syncStatus] = await Promise.all([call("get_game_data"), call("app_state"), call("upload_status")]);
+  const [data, state, syncStatus, pob] = await Promise.all([
+    call("get_game_data"),
+    call("app_state"),
+    call("upload_status"),
+    tauriInvoke("pob_status", {}).catch(() => null),
+  ]);
   if (data) game = indexGame(data);
   if (syncStatus) uploadView = syncStatus;
+  if (pob) pobStatus = pob;
   if (state) onState(state);
   treeCtrl.preload();
 }

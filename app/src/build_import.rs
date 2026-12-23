@@ -378,7 +378,9 @@ fn finish_maxroll(
     }
     let build = workspace.import_maxroll_build(&selected).map_err(text)?;
     art::trigger();
+    crate::pob_engine::invalidate_state(app);
     let snapshot = publish(app)?;
+    crate::pob_engine::trigger_background_calc(app);
     Ok(ImportBuildResult::Imported {
         build,
         snapshot: Box::new(snapshot),
@@ -387,7 +389,9 @@ fn finish_maxroll(
 
 fn finish_imported(app: &AppHandle, build: BuildSummary) -> Result<ImportBuildResult, String> {
     art::trigger();
+    crate::pob_engine::invalidate_state(app);
     let snapshot = publish(app)?;
+    crate::pob_engine::trigger_background_calc(app);
     Ok(ImportBuildResult::Imported {
         build,
         snapshot: Box::new(snapshot),
@@ -653,10 +657,13 @@ fn save_poeninja_snapshot(
     )
     .map_err(text)?;
     let saved = workspace
-        .save_linked_character(char_key, linked, only_if_url_matches)
+        .save_linked_character(char_key, linked, Some(xml), only_if_url_matches)
         .map_err(text)?;
     if saved {
-        publish(app)
+        crate::pob_engine::invalidate_state(app);
+        let snap = publish(app)?;
+        crate::pob_engine::trigger_background_calc(app);
+        Ok(snap)
     } else {
         crate::state::snapshot(app)
     }

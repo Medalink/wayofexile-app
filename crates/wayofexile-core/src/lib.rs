@@ -7,6 +7,8 @@ pub mod grader;
 pub mod import;
 pub mod model;
 pub mod parser;
+pub mod pob_calc;
+pub mod pob_worker;
 pub mod reducer;
 pub mod store;
 pub mod tail;

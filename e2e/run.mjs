@@ -11,7 +11,7 @@ import { CHARACTER, CLASS, BUILD_NAME, POB_NAME, CHAT_MARKERS, SERVER_IP, NOTICE
 
 const REPO = path.resolve(import.meta.dirname, "..");
 const WINDOWS = process.platform === "win32";
-const APP_LANES = ["journey", "builds", "act2"];
+const APP_LANES = ["journey", "builds", "act2", "pob"];
 const USAGE = `usage: node e2e/run.mjs [--only cli|app|${APP_LANES.join("|")}] [--no-build] [--keep <dir>] [--shots <dir>]`;
 
 const LATEST_FEED_VERSION = "9.9.9-beta";
@@ -3046,6 +3046,422 @@ async function catchUpAppLane(ctx) {
   }
 }
 
+function crc32(buf) {
+  let crc = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    crc ^= buf[i];
+    for (let j = 0; j < 8; j++) crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function makeStoredZip(files) {
+  const locals = [];
+  const centrals = [];
+  let offset = 0;
+  for (const [name, content] of Object.entries(files)) {
+    const nameBuf = Buffer.from(name, "utf8");
+    const dataBuf = Buffer.isBuffer(content) ? content : Buffer.from(content, "utf8");
+    const crc = crc32(dataBuf);
+    const local = Buffer.alloc(30 + nameBuf.length);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(0, 6);
+    local.writeUInt16LE(0, 8);
+    local.writeUInt32LE(0, 10);
+    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(dataBuf.length, 18);
+    local.writeUInt32LE(dataBuf.length, 22);
+    local.writeUInt16LE(nameBuf.length, 26);
+    local.writeUInt16LE(0, 28);
+    nameBuf.copy(local, 30);
+    locals.push(local, dataBuf);
+
+    const central = Buffer.alloc(46 + nameBuf.length);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(0, 8);
+    central.writeUInt16LE(0, 10);
+    central.writeUInt32LE(0, 12);
+    central.writeUInt32LE(crc, 16);
+    central.writeUInt32LE(dataBuf.length, 20);
+    central.writeUInt32LE(dataBuf.length, 24);
+    central.writeUInt16LE(nameBuf.length, 28);
+    central.writeUInt16LE(0, 30);
+    central.writeUInt16LE(0, 32);
+    central.writeUInt16LE(0, 34);
+    central.writeUInt16LE(0, 36);
+    central.writeUInt32LE(0, 38);
+    central.writeUInt32LE(offset, 42);
+    nameBuf.copy(central, 46);
+    centrals.push(central);
+
+    offset += local.length + dataBuf.length;
+  }
+  const cdBuf = Buffer.concat(centrals);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(centrals.length, 8);
+  eocd.writeUInt16LE(centrals.length, 10);
+  eocd.writeUInt32LE(cdBuf.length, 12);
+  eocd.writeUInt32LE(offset, 16);
+  eocd.writeUInt16LE(0, 20);
+  return Buffer.concat([...locals, cdBuf, eocd]);
+}
+
+async function mockPobReleaseServer() {
+  const zipBytes = makeStoredZip({
+    "PoB2-Test/Launch.lua": "-- stub launch\n",
+    "PoB2-Test/Modules/Main.lua": "-- stub main\n",
+    "PoB2-Test/Classes/CalcsTab.lua": "-- stub calcs\n",
+    "PoB2-Test/lua51.dll": Buffer.from("MZ-stub-dll"),
+    "PoB2-Test/Assets/skip.png": Buffer.from("should-be-skipped"),
+  });
+  let serverUrl = "";
+  const server = http.createServer((req, res) => {
+    if (req.url === "/repos/PathOfBuildingCommunity/PathOfBuilding-PoE2/releases/latest") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        assets: [
+          {
+            name: "PathOfBuilding-PoE2-portable.zip",
+            browser_download_url: `${serverUrl}/assets/PathOfBuilding-PoE2-portable.zip`,
+          },
+        ],
+      }));
+      return;
+    }
+    if (req.url === "/assets/PathOfBuilding-PoE2-portable.zip") {
+      res.writeHead(200, { "content-type": "application/zip" });
+      res.end(zipBytes);
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  serverUrl = `http://127.0.0.1:${port}`;
+  return {
+    base: serverUrl,
+    env: { WAYOFEXILE_POB_RELEASE_BASE: serverUrl },
+    close: () => new Promise((resolve) => server.close(resolve)),
+  };
+}
+
+function encodePobShareCode(xml) {
+  return zlib.deflateSync(Buffer.from(xml, "utf8"))
+    .toString("base64")
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_");
+}
+
+function syntheticPob2BuildXml() {
+  return `<?xml version="1.0" encoding="UTF-8"?>
+<PathOfBuilding2>
+  <Build level="75" targetVersion="0_1" className="Ranger" ascendClassName="Deadeye" mainSocketGroup="1"/>
+  <Tree activeSpec="1">
+    <Spec title="Default" treeVersion="0_1" classId="2" ascendClassId="1" nodes=""/>
+  </Tree>
+  <Skills activeSkillSet="1">
+    <SkillSet id="1">
+      <Skill enabled="true" slot="Weapon 1" mainActiveSkill="1">
+        <Gem gemId="Metadata/Items/Gems/SkillGemLightningArrow" nameSpec="Lightning Arrow" level="16" quality="0" enabled="true"/>
+        <Gem gemId="Metadata/Items/Gems/SupportGemMartialTempo" nameSpec="Martial Tempo" level="1" quality="0" enabled="true"/>
+      </Skill>
+    </SkillSet>
+  </Skills>
+  <Items activeItemSet="1">
+    <Item id="1">
+Rarity: RARE
+Tempest Arc
+Dualstring Bow
+Item Level: 75
+Implicits: 0
+Adds 24 to 48 Physical Damage
+Adds 15 to 95 Lightning Damage
+18% increased Attack Speed
++20% to Critical Damage Bonus
+    </Item>
+    <Item id="2">
+Rarity: RARE
+Bramble Ward
+Strider Vest
+Item Level: 70
+Implicits: 0
++85 to maximum Life
++35% to Fire Resistance
++28% to Cold Resistance
+    </Item>
+    <Item id="3">
+Rarity: RARE
+Storm Band
+Iron Ring
+Item Level: 68
+Implicits: 0
++35 to maximum Life
++12% to Fire Resistance
+    </Item>
+    <ItemSet id="1" useSecondWeaponSet="false">
+      <Slot name="Weapon 1" itemId="1"/>
+      <Slot name="Body Armour" itemId="2"/>
+      <Slot name="Ring 1" itemId="3"/>
+    </ItemSet>
+  </Items>
+  <Config activeConfigSet="1">
+    <ConfigSet id="1" title="Default"/>
+  </Config>
+</PathOfBuilding2>`;
+}
+
+const SYNTHETIC_UPGRADE_RING = [
+  "Item Class: Rings",
+  "Rarity: Rare",
+  "Galeforce Coil",
+  "Topaz Ring",
+  "--------",
+  "Item Level: 75",
+  "--------",
+  "+28% to Lightning Resistance (implicit)",
+  "--------",
+  "Adds 12 to 24 Physical Damage to Attacks",
+  "Adds 10 to 55 Lightning Damage to Attacks",
+  "+85 to maximum Life",
+  "+38% to Lightning Resistance",
+  "+25% to Fire Resistance",
+  "+18 to Dexterity",
+  "",
+].join("\n");
+
+const SYNTHETIC_MANA_FLASK = [
+  "Item Class: Mana Flasks",
+  "Rarity: Magic",
+  "Transcendent Mana Flask",
+  "--------",
+  "Item Level: 75",
+  "--------",
+  "Recovers 180 Mana over 2.50 Seconds",
+  "",
+].join("\n");
+
+function listWorkerScratchDirs() {
+  try {
+    return new Set(
+      fs.readdirSync(os.tmpdir()).filter((name) => name.startsWith("wayofexile-pob-worker-")),
+    );
+  } catch {
+    return new Set();
+  }
+}
+
+async function pobAppLane(ctx) {
+  const scratchBefore = listWorkerScratchDirs();
+  const root = path.join(ctx.root, "app-pob");
+  const fx = writeFixture(root, actTwoCatchUpLog);
+  const home = path.join(root, "home");
+  fs.mkdirSync(home, { recursive: true });
+  fs.writeFileSync(path.join(home, "settings.json"), JSON.stringify({
+    gameDir: fx.game,
+    docsDir: fx.docs,
+    pobDir: fx.pob,
+    pobRuntimeDir: path.join(home, "missing-runtime"),
+    watch: true,
+    track: "beta",
+  }));
+  const releaseSrv = await mockPobReleaseServer();
+  const emptyAppData = path.join(root, "empty-appdata");
+  const emptyLocalAppData = path.join(root, "empty-localappdata");
+  fs.mkdirSync(emptyAppData, { recursive: true });
+  fs.mkdirSync(emptyLocalAppData, { recursive: true });
+  const hostRuntime = process.env.APPDATA
+    ? path.join(process.env.APPDATA, "Path of Building Community (PoE2)")
+    : "";
+  let app = null;
+  const shot = async (name) => {
+    if (ctx.shots) await app.screenshot(path.join(ctx.shots, `${name}.png`));
+  };
+  try {
+    await check("app: install_pob_runtime downloads and extracts headless PoB2 runtime from loopback server", async () => {
+      app = await launch({
+        exe: ctx.appExe,
+        home,
+        env: {
+          WAYOFEXILE_ART_OFFLINE: "1",
+          APPDATA: emptyAppData,
+          LOCALAPPDATA: emptyLocalAppData,
+          ...releaseSrv.env,
+        },
+      });
+      await app.until(`document.body.dataset.view === "journey"`, "PoB lane starts", STARTUP_MS);
+      await app.evaluate(`location.hash = "#gear"`);
+      await app.until(`document.body.dataset.view === "gear" && document.getElementById("gr-pob-install") && !document.getElementById("gr-pob-empty-actions").hidden`, "Gear shows Install PoB2 engine button when runtime is missing", 10_000);
+      await app.evaluate(click("#gr-pob-install"));
+      await waitFile(() => fs.existsSync(path.join(home, "pob-runtime", "Launch.lua")), "pob-runtime/Launch.lua extracted", 10_000);
+      expectTrue("Modules/Main.lua extracted", fs.existsSync(path.join(home, "pob-runtime", "Modules", "Main.lua")));
+      expectTrue("Classes/CalcsTab.lua extracted", fs.existsSync(path.join(home, "pob-runtime", "Classes", "CalcsTab.lua")));
+      expectTrue("lua51.dll extracted", fs.existsSync(path.join(home, "pob-runtime", "lua51.dll")));
+      expectEqual("Assets/skip.png skipped", fs.existsSync(path.join(home, "pob-runtime", "Assets", "skip.png")), false);
+      const settings = readJson(path.join(home, "settings.json"));
+      expectEqual("settings.pobRuntimeDir updated", path.resolve(settings.pobRuntimeDir), path.resolve(path.join(home, "pob-runtime")));
+    });
+
+    const hasRealRuntime = Boolean(
+      hostRuntime
+      && fs.existsSync(path.join(hostRuntime, "Launch.lua"))
+      && fs.existsSync(path.join(hostRuntime, "lua51.dll")),
+    );
+    if (!hasRealRuntime) {
+      process.stdout.write("skip PoB2 live calculation checks (no local PoB2 runtime found)\n");
+      return;
+    }
+
+    await check("app: PoB2 engine calculates full DPS, EHP, tips, and real Ctrl+C item deltas on Gear and Overlay", async () => {
+      await app.evaluate(`window.__TAURI__.core.invoke("set_settings", { patch: { pobRuntimeDir: ${js(hostRuntime)} } })`);
+      const shareCode = encodePobShareCode(syntheticPob2BuildXml());
+      await app.evaluate(`(() => {
+        const el = document.getElementById("gr-url");
+        el.value = ${js(shareCode)};
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+        document.getElementById("gr-link-form").requestSubmit();
+        return true;
+      })()`);
+      await app.until(`${text("#gr-pob-badge")}.startsWith("PoB2 ") && !document.getElementById("gr-pob-kpis").hidden`, "Gear displays real PoB2 calculation KPIs", 45_000);
+      const badge = await app.evaluate(text("#gr-pob-badge"));
+      expectTrue(`badge shows PoB2 version (${badge})`, /^PoB2 \S+/.test(badge));
+      const initialCalc = await app.evaluate(`window.__TAURI__.core.invoke("pob_status")`);
+      expectTrue("initial calc has positive DPS", (initialCalc.calc?.combinedDps ?? 0) > 0 || (initialCalc.calc?.fullDps ?? 0) > 0);
+      expectTrue("initial calc has positive EHP", (initialCalc.calc?.ehp ?? 0) > 0);
+      expectTrue("initial calc has positive Life", (initialCalc.calc?.life ?? 0) > 0);
+      expectTrue("initial calc produces character tips", (initialCalc.calc?.tips?.length ?? 0) > 0);
+      expectTrue("#gr-pob-tips renders tip cards", (await app.evaluate(count("#gr-pob-tips .gr-pob-tip"))) > 0);
+
+      const initialDps = initialCalc.calc.fullDps > 0 ? initialCalc.calc.fullDps : initialCalc.calc.combinedDps;
+      await app.evaluate(`(() => {
+        const sel = document.getElementById("gr-pob-boss");
+        sel.value = "Boss";
+        sel.dispatchEvent(new Event("change", { bubbles: true }));
+        return true;
+      })()`);
+      await app.until(`document.getElementById("gr-pob-recalc").disabled === false && document.getElementById("gr-pob-boss").value === "Boss" && ${text("#gr-pob-badge")}.startsWith("PoB2 ")`, "boss recalculation finishes", 30_000);
+      const bossCalc = await app.evaluate(`window.__TAURI__.core.invoke("pob_status")`);
+      const bossDps = bossCalc.calc.fullDps > 0 ? bossCalc.calc.fullDps : bossCalc.calc.combinedDps;
+      expectEqual("boss preset updated to Boss", bossCalc.calc.bossMode, "Boss");
+
+      await app.evaluate(`(() => {
+        const sel = document.getElementById("gr-pob-boss");
+        sel.value = "None";
+        sel.dispatchEvent(new Event("change", { bubbles: true }));
+        return true;
+      })()`);
+      await app.until(`document.getElementById("gr-pob-recalc").disabled === false && document.getElementById("gr-pob-boss").value === "None" && ${text("#gr-pob-badge")}.startsWith("PoB2 ")`, "normal recalculation finishes", 30_000);
+      const normalCalc = await app.evaluate(`window.__TAURI__.core.invoke("pob_status")`);
+      const normalDps = normalCalc.calc.fullDps > 0 ? normalCalc.calc.fullDps : normalCalc.calc.combinedDps;
+      expectEqual("normal preset updated to None", normalCalc.calc.bossMode, "None");
+      expectTrue(`normal preset changes DPS vs boss (normal=${normalDps.toFixed(1)}, boss=${bossDps.toFixed(1)}, initial=${initialDps.toFixed(1)})`, Math.abs(normalDps - bossDps) > 0.1 || Math.abs(normalDps - initialDps) > 0.1);
+
+      await app.evaluate(`(() => {
+        const input = document.getElementById("gr-compare-input");
+        input.value = ${js(SYNTHETIC_UPGRADE_RING)};
+        document.getElementById("gr-compare-form").requestSubmit();
+        return true;
+      })()`);
+      await app.until(`Boolean(document.querySelector("#gr-compare-result .pw-grade-impact"))`, "Item compare renders real PoB2 impact", 20_000);
+      const cmpText = await app.evaluate(text("#gr-compare-result"));
+      expectTrue("compare shows Upgrade verdict", cmpText.includes("Upgrade"));
+      expectTrue("compare shows % DPS delta", cmpText.includes("% Full DPS") || cmpText.includes("% Combined DPS"));
+      expectTrue("compare shows % EHP delta", cmpText.includes("% EHP"));
+      expectTrue("compare identifies Ring 2 slot", cmpText.includes("Ring 2"));
+      expectTrue("compare mentions Lightning Res", cmpText.includes("Lightning Res"));
+
+      await app.evaluate(`document.getElementById("gr-pob-panel").scrollIntoView({ block: "start" })`);
+      await sleep(200);
+      await shot("gear-pob-calc");
+      await app.evaluate(`document.getElementById("gr-compare-panel").scrollIntoView({ block: "center" })`);
+      await sleep(200);
+      await shot("gear-pob-compare");
+
+      await app.evaluate(`(() => {
+        const input = document.getElementById("gr-compare-input");
+        input.value = "not a real item";
+        document.getElementById("gr-compare-form").requestSubmit();
+        return true;
+      })()`);
+      await app.until(`${text("#gr-compare-result")}.includes("Not a PoE2 item")`, "invalid item text shows error", 10_000);
+      await app.evaluate(`(() => {
+        const input = document.getElementById("gr-compare-input");
+        input.value = ${js(SYNTHETIC_UPGRADE_RING)};
+        document.getElementById("gr-compare-form").requestSubmit();
+        return true;
+      })()`);
+      await app.until(`Boolean(document.querySelector("#gr-compare-result .pw-grade-impact")) && !${text("#gr-compare-result")}.includes("Not a PoE2 item")`, "re-submitting valid item A clears error and re-renders impact", 20_000);
+
+      const manaFlaskImpact = await app.evaluate(`window.__TAURI__.core.invoke("pob_compare_item", { raw: ${js(SYNTHETIC_MANA_FLASK)} })`);
+      expectEqual("mana flask compares against Flask 2", manaFlaskImpact?.slot, "Flask 2");
+
+      if (
+        (normalCalc.calc.fireRes ?? 0) + 0.05 >= (normalCalc.calc.fireResMax ?? 75)
+      ) {
+        const capRing = [
+          "Item Class: Rings",
+          "Rarity: Rare",
+          "Cinder Signet",
+          "Iron Ring",
+          "--------",
+          "Item Level: 75",
+          "--------",
+          "+5% to Maximum Fire Resistance",
+          "",
+        ].join("\n");
+        const capImpact = await app.evaluate(`window.__TAURI__.core.invoke("pob_compare_item", { raw: ${js(capRing)} })`);
+        expectTrue(
+          "cap-break ring reports Drops Fire Res below",
+          (capImpact?.tips ?? []).some((tip) => tip.includes("Drops Fire Res below")),
+        );
+      } else {
+        process.stdout.write(`skip live Fire Res cap-break check (fixture Fire Res is ${normalCalc.calc.fireRes}/${normalCalc.calc.fireResMax})\n`);
+      }
+
+      await app.evaluate(`location.hash = "#overlay"`);
+      await app.until(`document.body.dataset.view === "overlay" && document.querySelector('#pw-stage [data-widget="item"] .pw-item-verdict')`, "Overlay preview renders item widget", 10_000);
+      const ovItemText = await app.evaluate(text('#pw-stage [data-widget="item"]'));
+      expectTrue("overlay item widget shows Upgrade", ovItemText.includes("Upgrade"));
+      expectTrue("overlay item widget shows % DPS delta", ovItemText.includes("% Full DPS") || ovItemText.includes("% Combined DPS"));
+      expectTrue("overlay item widget shows % EHP delta", ovItemText.includes("% EHP"));
+
+      await app.evaluate(`location.hash = "#gear"`);
+      await app.until(`document.body.dataset.view === "gear" && !document.getElementById("gr-pob-kpis").hidden`, "Gear returns with active PoB2 KPIs", 10_000);
+      const switchedSnap = await app.evaluate(`window.__TAURI__.core.invoke("select_character", { name: "NoXmlExile" })`);
+      expectEqual("switching to NoXmlExile clears lastGradedItem", switchedSnap.lastGradedItem, null);
+      await app.until(`document.getElementById("gr-pob-kpis").hidden && !document.getElementById("gr-pob-empty").hidden && !document.querySelector("#gr-compare-result .pw-grade-impact")`, "switching to character with no XML clears #gr-pob-panel and #gr-compare-result immediately", 10_000);
+
+      await app.evaluate(`window.__TAURI__.core.invoke("grade_item_text", { raw: ${js(SYNTHETIC_UPGRADE_RING)} })`);
+      await app.until(`Boolean(document.querySelector("#gr-compare-result .pw-grade-card"))`, "grading item populates compare result on NoXmlExile", 10_000);
+      const unpinnedSnap = await app.evaluate(`window.__TAURI__.core.invoke("set_pinned_character", { name: null })`);
+      expectEqual("set_pinned_character clears lastGradedItem", unpinnedSnap.lastGradedItem, null);
+      await app.until(`!document.querySelector("#gr-compare-result .pw-grade-card")`, "set_pinned_character clears #gr-compare-result", 10_000);
+
+      const banner = await app.evaluate(`(() => { const b = document.getElementById("banner"); return b.hidden ? "" : b.textContent.trim(); })()`);
+      expectEqual("pob lane error banner", banner, "");
+      expectEqual("pob lane problems", app.problems, []);
+      expectTrue("no window leak on active desktop", app.exitCode() !== EXIT_WINDOW_ON_ACTIVE_DESKTOP);
+      const pid = app.pid;
+      const code = await app.close();
+      expectEqual("pob app closes with exit 0", code, 0);
+      await waitFile(() => !processAlive(pid), "pob app process is gone", 3000);
+      app = null;
+      const scratchAfter = listWorkerScratchDirs();
+      const leaked = [...scratchAfter].filter((name) => !scratchBefore.has(name));
+      expectEqual("no leftover worker scratch dirs created by pob lane", leaked, []);
+    });
+  } finally {
+    if (app) await app.close().catch(() => null);
+    await releaseSrv.close();
+  }
+}
+
 function processAlive(pid) {
   try {
     process.kill(pid, 0);
@@ -3125,7 +3541,7 @@ async function main() {
     if (runAppLane) {
       for (const lane of APP_LANES) {
         if (!values.only || values.only === "app" || values.only === lane) {
-          lanes.push(lane === "act2" ? catchUpAppLane(ctx) : appLane(ctx, lane));
+          lanes.push(lane === "act2" ? catchUpAppLane(ctx) : lane === "pob" ? pobAppLane(ctx) : appLane(ctx, lane));
         }
       }
     }

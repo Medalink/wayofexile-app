@@ -23,6 +23,8 @@ const VETTING_REPORT_FILE: &str = "vetting-report.json";
 const UPLOAD_STATE_FILE: &str = "upload-state.json";
 const ART_DIR: &str = "art";
 const BUILDS_DIR: &str = "builds";
+const SNAPSHOTS_DIR: &str = "snapshots";
+const POB_RUNTIME_DIR: &str = "pob-runtime";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Paths {
@@ -92,6 +94,19 @@ impl Paths {
 
     pub fn builds_dir(&self) -> PathBuf {
         self.data_dir.join(BUILDS_DIR)
+    }
+
+    pub fn snapshots_dir(&self) -> PathBuf {
+        self.data_dir.join(SNAPSHOTS_DIR)
+    }
+
+    pub fn pob_runtime_dir(&self) -> PathBuf {
+        self.data_dir.join(POB_RUNTIME_DIR)
+    }
+
+    pub fn snapshot_xml(&self, char_key: &str) -> PathBuf {
+        self.snapshots_dir()
+            .join(format!("{}.xml", crate::builds::short_hash(char_key)))
     }
 }
 

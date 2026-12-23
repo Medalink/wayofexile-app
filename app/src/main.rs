@@ -10,6 +10,7 @@ mod home;
 mod hotkey;
 mod overlay;
 mod platform;
+mod pob_engine;
 mod runtime;
 mod state;
 mod tls;
@@ -35,16 +36,29 @@ fn discover_first_run(workspace: &Workspace) {
     let Ok(settings) = workspace.load_settings() else {
         return;
     };
-    if settings.game_dir.is_some() {
+    if settings.game_dir.is_some() && settings.pob_runtime_dir.is_some() {
         return;
     }
     let found = workspace.discover_paths();
     let path_text = |path: std::path::PathBuf| Some(path.to_string_lossy().into_owned());
-    let patch = SettingsPatch {
-        game_dir: found.game_dir.map(path_text),
-        docs_dir: found.docs_dir.map(path_text),
-        pob_dir: found.pob_dir.map(path_text),
-        ..SettingsPatch::default()
+    let patch = if settings.game_dir.is_none() {
+        SettingsPatch {
+            game_dir: found.game_dir.map(path_text),
+            docs_dir: found.docs_dir.map(path_text),
+            pob_dir: found.pob_dir.map(path_text),
+            pob_runtime_dir: settings
+                .pob_runtime_dir
+                .is_none()
+                .then_some(found.pob_runtime_dir)
+                .flatten()
+                .map(path_text),
+            ..SettingsPatch::default()
+        }
+    } else {
+        SettingsPatch {
+            pob_runtime_dir: found.pob_runtime_dir.map(path_text),
+            ..SettingsPatch::default()
+        }
     };
     best_effort(workspace.update_settings(patch));
 }
@@ -79,6 +93,7 @@ fn on_window_event(window: &tauri::Window, event: &WindowEvent) {
         WindowEvent::Destroyed => {
             window_state::flush_now();
             hotkey::stop();
+            pob_engine::shutdown(window.app_handle());
             overlay::close(window.app_handle());
             window.app_handle().exit(0);
         }
@@ -87,6 +102,10 @@ fn on_window_event(window: &tauri::Window, event: &WindowEvent) {
 }
 
 fn main() {
+    if let Some((runtime_dir, scratch_dir)) = pob_engine::worker_mode_arg() {
+        pob_engine::run_worker_process(&runtime_dir, scratch_dir.as_deref());
+        return;
+    }
     home::from_args();
     home::redirect_temp();
 
@@ -115,6 +134,7 @@ fn main() {
     }
     let built = builder
         .manage(workspace)
+        .manage(pob_engine::PobEngine::new())
         .invoke_handler(tauri::generate_handler![
             commands::get_game_data,
             commands::app_state,
@@ -162,6 +182,10 @@ fn main() {
             commands::unlink_poeninja_character,
             commands::inspect_loot_filters,
             commands::write_level_loot_filter,
+            commands::pob_status,
+            commands::pob_calc,
+            commands::pob_compare_item,
+            commands::install_pob_runtime,
             runtime::runtime_stats,
         ])
         .on_window_event(on_window_event)

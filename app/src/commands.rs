@@ -1,17 +1,60 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
+
 use fleet_updater::Track;
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 use wayofexile_core::game_data::GameDataView;
+use wayofexile_core::grader;
 use wayofexile_core::model::{
     AppSnapshot, BuildSummary, DiscoveredPaths, ItemGrade, LootFilterReport, OverlayConfig,
-    SettingsPatch, UpdaterStatus,
+    PobCalcOptions, PobEngineStatus, PobItemImpact, SettingsPatch, UpdaterStatus,
 };
 use wayofexile_core::upload::{UploadStatusView, validate_server};
 use wayofexile_core::{GameData, Workspace};
 
 use crate::build_import::{self, ImportBuildResult};
 use crate::state::{apply_overlay_now, publish, snapshot, text};
-use crate::{art, clipboard, hotkey, overlay, updater, upload, watch};
+use crate::{art, clipboard, hotkey, overlay, pob_engine, updater, upload, watch};
+
+static GRADE_SEQ: AtomicU64 = AtomicU64::new(0);
+static GRADE_COMMIT_LOCK: Mutex<()> = Mutex::new(());
+
+pub fn next_grade_seq() -> u64 {
+    GRADE_SEQ.fetch_add(1, Ordering::AcqRel) + 1
+}
+
+pub fn is_grade_seq_current(seq: u64) -> bool {
+    GRADE_SEQ.load(Ordering::Acquire) == seq
+}
+
+pub fn clear_grade_and_bump_seq(app: &AppHandle) {
+    let _guard = GRADE_COMMIT_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    GRADE_SEQ.fetch_add(1, Ordering::AcqRel);
+    let _ = app.state::<Workspace>().clear_last_graded_item();
+}
+
+pub fn commit_grade_if_current(
+    app: &AppHandle,
+    seq: u64,
+    pob_gen: u64,
+    grade: &ItemGrade,
+) -> Result<bool, String> {
+    let guard = GRADE_COMMIT_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if GRADE_SEQ.load(Ordering::Acquire) != seq || pob_engine::current_generation(app) != pob_gen {
+        return Ok(false);
+    }
+    app.state::<Workspace>()
+        .save_last_graded_item(grade)
+        .map_err(text)?;
+    drop(guard);
+    publish_grade(app, grade)?;
+    Ok(true)
+}
 
 fn publish_after<T>(
     app: &AppHandle,
@@ -21,14 +64,75 @@ fn publish_after<T>(
     publish(app)
 }
 
+fn finish_context_change<T>(
+    app: &AppHandle,
+    outcome: wayofexile_core::Result<T>,
+) -> Result<AppSnapshot, String> {
+    outcome.map_err(text)?;
+    pob_engine::invalidate_state(app);
+    let snap = publish(app)?;
+    pob_engine::trigger_background_calc(app);
+    Ok(snap)
+}
+
+pub fn apply_pob_enrichment(
+    app: &AppHandle,
+    raw: &str,
+    mut grade: Option<ItemGrade>,
+) -> Option<ItemGrade> {
+    if !pob_engine::is_ready_for_compare(app) {
+        return grade;
+    }
+    match pob_engine::compare_item(app, raw) {
+        Ok(Some(impact)) => match grade.take() {
+            Some(mut existing) => {
+                existing.verdict = impact.verdict;
+                existing.pob_impact = Some(impact);
+                existing.pob_note = None;
+                Some(existing)
+            }
+            None => grader::parse_item(raw).map(|item| ItemGrade {
+                name: item.name,
+                base: item.base,
+                item_class: item.item_class,
+                rarity: item.rarity,
+                item_level: item.item_level,
+                slot: impact.slot.clone(),
+                score_pct: 0,
+                verdict: impact.verdict,
+                matched_mods: Vec::new(),
+                pob_impact: Some(impact),
+                pob_note: None,
+            }),
+        },
+        Ok(None) => grade,
+        Err(err) => {
+            if !err.contains("superseded")
+                && let Some(ref mut existing) = grade
+            {
+                existing.pob_note = Some(format!("PoB2 compare unavailable: {err}"));
+            }
+            grade
+        }
+    }
+}
+
+pub fn publish_grade(app: &AppHandle, grade: &ItemGrade) -> Result<(), String> {
+    let _ = app.emit("wayofexile:item-graded", grade);
+    publish(app)?;
+    Ok(())
+}
+
 pub fn grade_and_publish(app: &AppHandle, raw: &str) -> Result<Option<ItemGrade>, String> {
-    let grade = app
-        .state::<Workspace>()
-        .grade_item_text(raw)
-        .map_err(text)?;
-    if let Some(grade) = &grade {
-        let _ = app.emit("wayofexile:item-graded", grade);
-        publish(app)?;
+    let seq = next_grade_seq();
+    let pob_gen = pob_engine::current_generation(app);
+    let workspace = app.state::<Workspace>();
+    let heuristic = workspace.grade_item_only(raw).map_err(text)?;
+    let grade = apply_pob_enrichment(app, raw, heuristic);
+    if let Some(ref g) = grade
+        && !commit_grade_if_current(app, seq, pob_gen, g)?
+    {
+        return Ok(None);
     }
     Ok(grade)
 }
@@ -62,6 +166,7 @@ pub fn set_settings(
     mut patch: SettingsPatch,
 ) -> Result<AppSnapshot, String> {
     let upload_touched = patch.upload.is_some();
+    let pob_runtime_touched = patch.pob_runtime_dir.is_some();
     if let Some(cfg) = patch.upload.as_mut() {
         if cfg.enabled {
             cfg.server = validate_server(&cfg.server).map_err(text)?;
@@ -74,16 +179,35 @@ pub fn set_settings(
     let outcome = state.update_settings(patch);
     watch::wake();
     art::trigger();
-    let snap = publish_after(&app, outcome)?;
+    outcome.map_err(text)?;
+    if pob_runtime_touched {
+        pob_engine::invalidate_state(&app);
+    }
+    let snap = publish(&app)?;
     if upload_touched {
         upload::on_settings_changed(&app);
+    }
+    if pob_runtime_touched {
+        pob_engine::trigger_background_calc(&app);
     }
     Ok(snap)
 }
 
 #[tauri::command(async)]
 pub fn ingest_now(app: AppHandle, state: State<'_, Workspace>) -> Result<AppSnapshot, String> {
-    let snapshot = publish_after(&app, state.ingest_now())?;
+    let before_char = state.active_character_key().ok();
+    let before_build = state.active_build().ok().flatten().map(|b| b.id);
+    state.ingest_now().map_err(text)?;
+    let after_char = state.active_character_key().ok();
+    let after_build = state.active_build().ok().flatten().map(|b| b.id);
+    let context_changed = before_char != after_char || before_build != after_build;
+    if context_changed {
+        pob_engine::invalidate_state(&app);
+    }
+    let snapshot = publish(&app)?;
+    if context_changed {
+        pob_engine::trigger_background_calc(&app);
+    }
     if snapshot.active_build.is_some() {
         art::trigger();
     }
@@ -96,9 +220,9 @@ pub fn select_build(
     state: State<'_, Workspace>,
     build_id: String,
 ) -> Result<AppSnapshot, String> {
-    let outcome = state.select_build(&build_id);
+    let snap = finish_context_change(&app, state.select_build(&build_id))?;
     art::trigger();
-    publish_after(&app, outcome)
+    Ok(snap)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -128,7 +252,9 @@ pub fn import_build_file(
 ) -> Result<ImportFileResult, String> {
     let (builds, selected) = state.import_file_bytes(&file_name, &bytes).map_err(text)?;
     art::trigger();
+    pob_engine::invalidate_state(&app);
     let snapshot = publish(&app)?;
+    pob_engine::trigger_background_calc(&app);
     Ok(ImportFileResult {
         builds,
         selected,
@@ -142,7 +268,7 @@ pub fn delete_imported_build(
     state: State<'_, Workspace>,
     build_id: String,
 ) -> Result<AppSnapshot, String> {
-    publish_after(&app, state.delete_imported_build(&build_id))
+    finish_context_change(&app, state.delete_imported_build(&build_id))
 }
 
 #[tauri::command(async)]
@@ -218,7 +344,16 @@ pub fn set_manual_level(
     state: State<'_, Workspace>,
     level: Option<u8>,
 ) -> Result<AppSnapshot, String> {
-    publish_after(&app, state.set_manual_level(level))
+    let prev_build = state.load_progress().ok().and_then(|p| p.selected_build_id);
+    let progress = state.set_manual_level(level).map_err(text)?;
+    if progress.selected_build_id != prev_build {
+        pob_engine::invalidate_state(&app);
+        let snap = publish(&app)?;
+        pob_engine::trigger_background_calc(&app);
+        Ok(snap)
+    } else {
+        publish(&app)
+    }
 }
 
 #[tauri::command(async)]
@@ -227,7 +362,7 @@ pub fn set_pinned_character(
     state: State<'_, Workspace>,
     name: Option<String>,
 ) -> Result<AppSnapshot, String> {
-    publish_after(&app, state.set_pinned_character(name))
+    finish_context_change(&app, state.set_pinned_character(name))
 }
 
 #[tauri::command(async)]
@@ -236,9 +371,9 @@ pub fn select_character(
     state: State<'_, Workspace>,
     name: String,
 ) -> Result<AppSnapshot, String> {
-    let outcome = state.select_character(&name);
+    let snap = finish_context_change(&app, state.select_character(&name))?;
     art::trigger();
-    publish_after(&app, outcome)
+    Ok(snap)
 }
 
 #[tauri::command(async)]
@@ -246,7 +381,7 @@ pub fn clear_active_character(
     app: AppHandle,
     state: State<'_, Workspace>,
 ) -> Result<AppSnapshot, String> {
-    publish_after(&app, state.clear_active_character())
+    finish_context_change(&app, state.clear_active_character())
 }
 
 #[tauri::command(async)]
@@ -255,12 +390,12 @@ pub fn remove_character(
     state: State<'_, Workspace>,
     name: String,
 ) -> Result<AppSnapshot, String> {
-    publish_after(&app, state.remove_character(&name))
+    finish_context_change(&app, state.remove_character(&name))
 }
 
 #[tauri::command(async)]
 pub fn reset_progress(app: AppHandle, state: State<'_, Workspace>) -> Result<AppSnapshot, String> {
-    publish_after(&app, state.reset_progress())
+    finish_context_change(&app, state.reset_progress())
 }
 
 #[tauri::command(async)]
@@ -426,7 +561,30 @@ pub fn unlink_poeninja_character(
     app: AppHandle,
     state: State<'_, Workspace>,
 ) -> Result<AppSnapshot, String> {
-    publish_after(&app, state.unlink_poeninja_character())
+    finish_context_change(&app, state.unlink_poeninja_character())
+}
+
+#[tauri::command(async)]
+pub fn pob_status(app: AppHandle) -> PobEngineStatus {
+    pob_engine::status(&app)
+}
+
+#[tauri::command(async)]
+pub fn pob_calc(
+    app: AppHandle,
+    options: Option<PobCalcOptions>,
+) -> Result<PobEngineStatus, String> {
+    pob_engine::calculate(&app, options)
+}
+
+#[tauri::command(async)]
+pub fn pob_compare_item(app: AppHandle, raw: String) -> Result<Option<PobItemImpact>, String> {
+    pob_engine::compare_item(&app, &raw)
+}
+
+#[tauri::command]
+pub async fn install_pob_runtime(app: AppHandle) -> Result<PobEngineStatus, String> {
+    pob_engine::install_runtime(&app).await
 }
 
 #[tauri::command(async)]

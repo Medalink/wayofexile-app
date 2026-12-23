@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{AppHandle, Manager};
 use wayofexile_core::{Workspace, client_log_path};
 
-use crate::{build_import, state};
+use crate::{build_import, pob_engine, state};
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 
@@ -24,6 +24,8 @@ fn sync(app: &AppHandle, mark: &mut Option<LogMark>, force: bool) {
         return;
     };
     let mut changed = force;
+    let before_char = workspace.active_character_key().ok();
+    let before_build = workspace.active_build().ok().flatten().map(|b| b.id);
     if settings.watch
         && let Some(path) = client_log_path(&settings)
         && let Ok(meta) = fs::metadata(&path)
@@ -40,12 +42,23 @@ fn sync(app: &AppHandle, mark: &mut Option<LogMark>, force: bool) {
             }
         }
     }
-    if changed
-        && let Ok(snapshot) = state::publish(app)
-        && let Some(level) = snapshot.run.level
-        && snapshot.linked_poeninja_url.is_some()
-    {
-        build_import::maybe_refresh_linked_on_level_up(app, level);
+    if changed {
+        let after_char = workspace.active_character_key().ok();
+        let after_build = workspace.active_build().ok().flatten().map(|b| b.id);
+        let context_changed = before_char != after_char || before_build != after_build;
+        if context_changed {
+            pob_engine::invalidate_state(app);
+        }
+        let published = state::publish(app);
+        if context_changed {
+            pob_engine::trigger_background_calc(app);
+        }
+        if let Ok(snapshot) = published
+            && let Some(level) = snapshot.run.level
+            && snapshot.linked_poeninja_url.is_some()
+        {
+            build_import::maybe_refresh_linked_on_level_up(app, level);
+        }
     }
 }
 

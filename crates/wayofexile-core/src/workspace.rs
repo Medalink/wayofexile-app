@@ -3,6 +3,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
+
 use crate::builds::{self, BuildCatalog};
 use crate::discover;
 use crate::error::{Error, Result};
@@ -24,6 +26,13 @@ const MAX_ART_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_ART_KEY_CHARS: usize = 128;
 const MAX_LEVEL: u8 = 100;
 const BASE64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum StoredGradedItem {
+    Tagged { context: String, grade: ItemGrade },
+    Legacy(ItemGrade),
+}
 
 #[derive(Default)]
 struct JournalCache {
@@ -711,6 +720,19 @@ impl Workspace {
                 .unwrap_or_else(PoisonError::into_inner)
                 .gem_progression(active, &builds)
         });
+        let current_ctx = self.grade_context_key(&progress, &run);
+        let last_graded_item =
+            match store::read_json_opt::<StoredGradedItem>(&self.paths.last_item())? {
+                Some(StoredGradedItem::Tagged { context, grade }) if context == current_ctx => {
+                    Some(grade)
+                }
+                Some(StoredGradedItem::Legacy(grade))
+                    if grade.pob_impact.is_none() && grade.pob_note.is_none() =>
+                {
+                    Some(grade)
+                }
+                _ => None,
+            };
         Ok(AppSnapshot {
             health,
             updater: UpdaterStatus::baseline(settings.track.as_deref()),
@@ -721,7 +743,7 @@ impl Workspace {
             gem_progression,
             progress,
             overlay: self.load_overlay()?,
-            last_graded_item: store::read_json_opt(&self.paths.last_item())?,
+            last_graded_item,
             character_loaded,
             active_character,
             characters,
@@ -1413,6 +1435,7 @@ impl Workspace {
         progress.unticked_steps.remove(name);
         if !name.is_empty() {
             progress.hidden_characters.insert(name.to_owned());
+            let _ = fs::remove_file(self.paths.snapshot_xml(name));
         }
         if progress.pinned_character.as_deref() == Some(name) {
             progress.pinned_character = None;
@@ -1434,6 +1457,7 @@ impl Workspace {
             selected_build_id: previous.selected_build_id,
             ..ProgressState::default()
         };
+        let _ = fs::remove_dir_all(self.paths.snapshots_dir());
         self.save_progress(&progress)?;
         Ok(progress)
     }
@@ -1453,6 +1477,7 @@ impl Workspace {
         &self,
         char_key: &str,
         linked: LinkedCharacter,
+        xml: Option<&str>,
         only_if_url_matches: Option<&str>,
     ) -> Result<bool> {
         let _guard = self.guard();
@@ -1501,7 +1526,12 @@ impl Workspace {
         } else {
             progress.poeninja_links.remove(&target_key);
         }
-        progress.linked_characters.insert(target_key, linked);
+        progress
+            .linked_characters
+            .insert(target_key.clone(), linked);
+        if let Some(raw_xml) = xml.filter(|text| !text.trim().is_empty()) {
+            store::write_atomic(&self.paths.snapshot_xml(&target_key), raw_xml.as_bytes())?;
+        }
         self.save_progress(&progress)?;
         Ok(true)
     }
@@ -1514,8 +1544,82 @@ impl Workspace {
         let char_key = loaded_character_key(&progress, &run);
         progress.poeninja_links.remove(&char_key);
         progress.linked_characters.remove(&char_key);
+        let _ = fs::remove_file(self.paths.snapshot_xml(&char_key));
         self.save_progress(&progress)?;
         Ok(progress)
+    }
+
+    pub fn active_pob_xml(&self) -> Result<Option<(String, String)>> {
+        let settings = self.load_settings()?;
+        let progress = self.load_progress()?;
+        let events = self.load_events()?;
+        let run = reducer::reduce(&events, self.game, &progress, self.log_now_ms());
+        let char_key = loaded_character_key(&progress, &run);
+        let snap_path = self.paths.snapshot_xml(&char_key);
+        if snap_path.is_file()
+            && let Ok(xml) = fs::read_to_string(&snap_path)
+            && !xml.trim().is_empty()
+        {
+            return Ok(Some(("character".to_owned(), xml)));
+        }
+        let builds = self.refresh_builds_for(&settings);
+        if let Some(build_id) = progress.selected_build_id.as_deref()
+            && let Some(summary) = builds.iter().find(|entry| entry.id == build_id)
+            && summary.format == BuildFormat::Pob2
+            && let Ok(xml) = fs::read_to_string(&summary.path)
+            && !xml.trim().is_empty()
+        {
+            return Ok(Some(("build".to_owned(), xml)));
+        }
+        Ok(None)
+    }
+
+    pub fn resolved_pob_runtime(&self) -> Option<PathBuf> {
+        if let Ok(settings) = self.load_settings()
+            && let Some(raw) = settings.pob_runtime_dir.as_deref()
+        {
+            let configured = PathBuf::from(raw);
+            if discover::is_valid_pob_runtime(&configured) {
+                return Some(configured);
+            }
+        }
+        discover::find_pob_runtime(Some(&self.paths.pob_runtime_dir()))
+    }
+
+    fn grade_context_key(&self, progress: &ProgressState, run: &RunState) -> String {
+        let char_key = loaded_character_key(progress, run);
+        let build_id = progress.selected_build_id.as_deref().unwrap_or("");
+        let fetched_ts = progress
+            .linked_characters
+            .get(&char_key)
+            .map_or(0, |linked| linked.fetched_ts_ms);
+        let has_xml = self.paths.snapshot_xml(&char_key).is_file();
+        format!("{char_key}|{build_id}|{fetched_ts}|{has_xml}")
+    }
+
+    pub fn save_last_graded_item(&self, grade: &ItemGrade) -> Result<()> {
+        let _guard = self.guard();
+        let progress = self.load_progress()?;
+        let events = self.load_events()?;
+        let run = reducer::reduce(&events, self.game, &progress, self.log_now_ms());
+        let context = self.grade_context_key(&progress, &run);
+        let stored = StoredGradedItem::Tagged {
+            context,
+            grade: grade.clone(),
+        };
+        store::write_json(&self.paths.last_item(), &stored)
+    }
+
+    pub fn clear_last_graded_item(&self) -> Result<()> {
+        let _guard = self.guard();
+        match fs::remove_file(self.paths.last_item()) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(Error::io(
+                format!("removing {}", self.paths.last_item().display()),
+                err,
+            )),
+        }
     }
 
     pub fn toggle_passive_node(&self, graph_id: u32, allocated: bool) -> Result<ProgressState> {
@@ -1667,7 +1771,7 @@ impl Workspace {
         )
     }
 
-    pub fn grade_item_text(&self, raw: &str) -> Result<Option<ItemGrade>> {
+    pub fn grade_item_only(&self, raw: &str) -> Result<Option<ItemGrade>> {
         let Some(item) = grader::parse_item(raw) else {
             return Ok(None);
         };
@@ -1679,9 +1783,15 @@ impl Workspace {
             .selected_build_id
             .as_deref()
             .and_then(|id| self.catalog_active(id));
-        let grade = grader::grade(&item, active.as_ref());
-        store::write_json(&self.paths.last_item(), &grade)?;
-        Ok(Some(grade))
+        Ok(Some(grader::grade(&item, active.as_ref())))
+    }
+
+    pub fn grade_item_text(&self, raw: &str) -> Result<Option<ItemGrade>> {
+        let grade = self.grade_item_only(raw)?;
+        if let Some(ref value) = grade {
+            self.save_last_graded_item(value)?;
+        }
+        Ok(grade)
     }
 
     pub fn vetting_report(&self) -> Result<VettingReport> {

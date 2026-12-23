@@ -13,7 +13,7 @@ mod imp {
         GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
     };
 
-    use crate::{commands, home};
+    use crate::{commands, home, pob_engine};
 
     const CF_UNICODETEXT: u32 = 13;
     const POLL: Duration = Duration::from_millis(400);
@@ -157,7 +157,32 @@ mod imp {
                 if let Some(text) =
                     read_text().filter(|text| text.trim_start().starts_with(ITEM_PREFIX))
                 {
-                    let _ = commands::grade_and_publish(&app, &text);
+                    let seq = commands::next_grade_seq();
+                    let pob_gen = pob_engine::current_generation(&app);
+                    let workspace = app.state::<Workspace>();
+                    let heuristic = workspace.grade_item_only(&text).ok().flatten();
+                    if let Some(ref grade) = heuristic {
+                        let _ = commands::commit_grade_if_current(&app, seq, pob_gen, grade);
+                    }
+                    if pob_engine::is_ready_for_compare(&app) {
+                        let handle = app.clone();
+                        let _ = std::thread::Builder::new()
+                            .name("pob-clip-compare".to_owned())
+                            .spawn(move || {
+                                if !commands::is_grade_seq_current(seq)
+                                    || pob_engine::current_generation(&handle) != pob_gen
+                                {
+                                    return;
+                                }
+                                let enriched =
+                                    commands::apply_pob_enrichment(&handle, &text, heuristic);
+                                if let Some(ref grade) = enriched {
+                                    let _ = commands::commit_grade_if_current(
+                                        &handle, seq, pob_gen, grade,
+                                    );
+                                }
+                            });
+                    }
                 }
             }
         });

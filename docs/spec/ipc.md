@@ -8,7 +8,7 @@ Isolated under `WAYOFEXILE_HOME` when set, next to the exe when portable (`setti
 
 Each actor owns its own file (no mixed writes):
 
-- `settings.json`: `Settings` (game dir, docs dir, pob2 dir, data dir, watch on/off, clipboard grading on/off, update track, window placement, `upload` config).
+- `settings.json`: `Settings` (game dir, docs dir, pob2 dir, `pobRuntimeDir`, data dir, watch on/off, clipboard grading on/off, update track, window placement, `upload` config).
 - `tail-state.json`: `TailState` (`logPath`, `byteOffset`, `fileLen`, `lastLineTs`, `lastLineText`).
 - `journal.jsonl`: Append-only newline-delimited `LogEvent` records (privacy-clean: never stores global/trade/whisper/guild/party chat or server IPs). Other players' names appear only in level-up, death, `/whois` and joined/left-the-area records, stay on this machine, and are never uploaded.
 - `vetting.jsonl`: Append-only `VettingEntry` records (matched gameplay signal categories + unmatched `: ` system lines for beta testing on new patches; chat channels and instance server lines are excluded).
@@ -17,6 +17,8 @@ Each actor owns its own file (no mixed writes):
 - `overlay.json`: `OverlayConfig` (`visible`, `editMode`, `opacity`, `snapGrid`, `widgets` map of `id -> { enabled, x, y, width, ignoreClicks }`, `layout`, `fittedHeight`). `x`/`y` are screen percentages of each widget's anchor: top-left for most, bottom-centre for `xp` and `xprisk`, bottom-left for `gems`, bottom-right for `gear`, top-right for `vendor` and `passive`. No default position sits in the middle of the screen (25–75% across, 15–85% down). `xprisk` (`x: 50, y: 99.6, width: 36`) aligns over PoE2's bottom-center 10-segment XP bar and shows only during endgame combat or in edit mode. `passive` (the next passive after a level-up: the last three nodes on your path and the next one, held 10 s after it lands) `bonus` (the campaign bonus when you enter its zone, held 20 s) and `trial` (open Trials of Ascendancy when an unascended character enters town, held 20 s) show only during their moment, or in edit mode. A level-up also animates the newly due gems and gear into the `gems` and `gear` strips. `gems`, `gear`, `item` and `vendor` take clicks by default; the `vendor` widget is a Copy Regex button shown in town. When `layout` is below the current layout (4), loading resets every widget's position to the defaults (preserving default `width` values such as `xprisk`'s `36`), keeps its on/off and click settings, and drops widgets that no longer exist. The first time the overlay is shown and `fittedHeight` is null, the app sets `fontScale` from the screen height (1440 logical px = 100%, rounded to 5, clamped to 75–150) and records that height in `fittedHeight`; it never refits after that. The height comes from `[DISPLAY] resolution_height` in `poe2_production_Config.ini` (divided by the Windows display scale) when the game is not in borderless windowed mode, otherwise from the primary monitor. A `fontScale` other than 100 counts as the player's own choice and is kept.
 - `art/`: Cached official PoE2 icons (`ggg/` trade data and signed URL index, `items/` cached `web.poecdn.com` PNGs) plus optional local overrides. Dark-masked zone banners live in `app/ui/art/zones/`; passive tree data and art are bundled in `app/ui/art/tree/` (`data.json`, `atlas.json`, WebP sheets) and read by the UI directly.
 - `builds/`: Imported builds (`.xml` PoB2 exports, `.build` Build Planner files, `.maxroll.json` Maxroll profiles) plus `cache/` (24h local cache for fetched Maxroll guides/planners, `poe.ninja` characters/PoBs, and `pobb.in` pastes).
+- `snapshots/`: Per-character raw PoB2 XML snapshots (`<short_hash(char_key)>.xml`) saved on character import/refresh for real PoB2 calculations and deleted on unlink, character removal, or progress reset.
+- `pob-runtime/`: Optional headless Path of Building 2 runtime installed on demand by `install_pob_runtime` (`Launch.lua`, `GameVersions.lua`, `manifest.xml`, `lua51.dll`, `lua-utf8.dll`, and `.lua`/`.json` files under `lua/`, `Classes/`, `Data/`, `Modules/`, `TreeData/`).
 
 ## Game data (`GameData` embedded in `wayofexile-core`)
 
@@ -38,6 +40,7 @@ Each actor owns its own file (no mixed writes):
     "gameDir": "string | null",
     "docsDir": "string | null",
     "pobDir": "string | null",
+    "pobRuntimeDir": "string | null",
     "dataDir": "string",
     "watch": true,
     "clipboardGrade": true,
@@ -230,7 +233,30 @@ Each actor owns its own file (no mixed writes):
     "slot": "Weapon1",
     "scorePct": 84,
     "verdict": "Upgrade | Sidegrade | Keep | Low match",
-    "matchedMods": [{ "target": "string", "actual": "string", "matched": true }]
+    "matchedMods": [{ "target": "string", "actual": "string", "matched": true }],
+    "pobNote": "string | undefined (optional note when PoB2 comparison was unavailable)",
+    "pobImpact": {
+      "slot": "Ring 2",
+      "dpsMetricLabel": "Full DPS | Combined DPS",
+      "dpsDelta": 1240,
+      "dpsDeltaPct": 27.8,
+      "ehpDelta": 1820,
+      "ehpDeltaPct": 19.8,
+      "lifeDelta": 80,
+      "esDelta": 0,
+      "armourDelta": 0,
+      "evasionDelta": 0,
+      "spiritDelta": 0,
+      "fireResDelta": 0,
+      "coldResDelta": 0,
+      "lightningResDelta": 35,
+      "chaosResDelta": 0,
+      "strDelta": 0,
+      "dexDelta": 0,
+      "intDelta": 0,
+      "verdict": "Upgrade",
+      "tips": ["+27.8% DPS (+1.24K)"]
+    }
   },
   "characters": [
     {
@@ -353,6 +379,10 @@ A `suggested` vendor regex has two quoted groups, and the game shows only items 
 - `unlink_poeninja_character() -> AppSnapshot` (clears the linked `poe.ninja` URL and cached gear/passive snapshot for the active character)
 - `inspect_loot_filters() -> LootFilterReport` (reads local `*.filter` and subscribed `OnlineFilters/*` files, checks strictness vs current level, evaluates active build item bases, and produces a level-synced `.filter` override block)
 - `write_level_loot_filter(include_active_base: bool) -> WriteFilterResult` (`{ writtenPath, snapshot }`; writes `<docs>/wayofexile-level-sync.filter` atomically without modifying existing user filters)
+- `pob_status() -> PobEngineStatus` (`{ available, runtimeDir, runtimeVersion, hasSnapshotXml, source, error, calc }`; non-blocking status and cached calculation summary matching the active PoB2 XML; `calc` includes `dpsMetricLabel`, `accuracyHitChance`, `isAttack`, dynamic `fireResMax`/`coldResMax`/`lightningResMax`/`chaosResMax`, and `missingFireRes`/`missingColdRes`/`missingLightningRes`)
+- `pob_calc(options: Option<PobCalcOptions>) -> Result<PobEngineStatus, String>` (runs the persistent PoB2 worker process with optional `{ skillGroup, weaponSet, bossMode }`, caches the summary, emits `wayofexile:pob-calc`, and returns status)
+- `pob_compare_item(raw: String) -> Result<Option<PobItemImpact>, String>` (ensures the active build XML is loaded on the warm PoB2 worker and returns real DPS, EHP, defense, resist, attribute deltas, verdict, and tips)
+- `install_pob_runtime() -> Result<PobEngineStatus, String>` (downloads the latest PoB2 portable release ZIP from GitHub Releases or `WAYOFEXILE_POB_RELEASE_BASE` loopback override, extracts only headless runtime files into `<data>/pob-runtime/`, saves `settings.pobRuntimeDir`, and returns status)
 - `runtime_stats() -> RuntimeStats` (`cpuPercent` core-normalized 0..100, `residentBytes`, `virtualBytes`, `threads`, `uptimeSecs`, `readBytes`, `writeBytes` summed across the host and WebView2 descendant process tree)
 
 ## Tauri Events
@@ -360,6 +390,7 @@ A `suggested` vendor regex has two quoted groups, and the game shows only items 
 - `wayofexile:state`: emits `AppSnapshot` whenever live tailing, settings, progress, or builds change.
 - `wayofexile:overlay`: emits `OverlayConfig` whenever overlay settings or edit mode change.
 - `wayofexile:item-graded`: emits `ItemGrade` whenever clipboard grading parses a valid PoE2 item.
+- `wayofexile:pob-calc`: emits `PobEngineStatus` whenever PoB2 calculation completes, fails, or runtime installation finishes.
 - `wayofexile:updater`: emits `UpdaterStatus` whenever update check/install status changes.
 - `wayofexile:upload`: emits `UploadStatusView` whenever opt-in website sync status or activity changes.
 - `wayofexile:art-ready`: emits `{ kind: "item", key: String }` per cached `web.poecdn.com` icon.

@@ -276,6 +276,10 @@ commands! {
     Desktop "upload_unlink" (_host, _args) { desktop_only("Website sync") }
     Desktop "link_poeninja_character" (_host, _args) { desktop_only("Linking a poe.ninja character") }
     Desktop "refresh_poeninja_character" (_host, _args) { desktop_only("Refreshing a poe.ninja character") }
+    Desktop "pob_status" (_host, _args) { desktop_only("PoB2 calculation engine") }
+    Desktop "pob_calc" (_host, _args) { desktop_only("PoB2 calculation engine") }
+    Desktop "pob_compare_item" (_host, _args) { desktop_only("PoB2 item comparison") }
+    Desktop "install_pob_runtime" (_host, _args) { desktop_only("Installing PoB2 runtime") }
     Desktop "runtime_stats" (_host, _args) { desktop_only("Process statistics") }
 }
 

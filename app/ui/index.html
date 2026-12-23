@@ -415,6 +415,52 @@
           <p class="pw-import-status" id="gr-status" role="status" aria-live="polite" hidden></p>
           <div class="gr-summary" id="gr-summary" hidden></div>
         </section>
+        <section class="pw-panel" id="gr-pob-panel" aria-labelledby="gr-pob-h">
+          <header class="pw-panel-head">
+            <div class="pw-panel-title">
+              <h3 id="gr-pob-h">Character calculations</h3>
+              <span class="sd-badge" id="gr-pob-badge" data-tone="neutral">Checking...</span>
+            </div>
+            <div class="gr-pob-controls" id="gr-pob-controls" hidden>
+              <select class="sd-input gr-pob-select" id="gr-pob-skill" aria-label="Main skill"></select>
+              <div class="sd-btn-group" id="gr-pob-ws" role="group" aria-label="Weapon set">
+                <button class="sd-btn sd-btn-sm" type="button" data-ws="1" aria-pressed="true">Set 1</button>
+                <button class="sd-btn sd-btn-sm" type="button" data-ws="2" aria-pressed="false">Set 2</button>
+                <button class="sd-btn sd-btn-sm" type="button" id="gr-pob-ws-3" data-ws="3" aria-pressed="false" hidden>Set 3</button>
+              </div>
+              <select class="sd-input gr-pob-select" id="gr-pob-boss" aria-label="Boss preset">
+                <option value="None">Normal</option>
+                <option value="Boss">Map Boss</option>
+                <option value="Pinnacle">Pinnacle</option>
+              </select>
+              <button class="sd-btn sd-btn-sm" type="button" id="gr-pob-recalc">Recalculate</button>
+            </div>
+          </header>
+          <div class="gr-pob-empty" id="gr-pob-empty">
+            <p id="gr-pob-empty-msg">Checking PoB2 calculation engine...</p>
+            <div class="sd-actions" id="gr-pob-empty-actions" hidden>
+              <button class="sd-btn sd-btn-primary sd-btn-sm" type="button" id="gr-pob-install">Install PoB2 engine</button>
+              <a class="sd-btn sd-btn-ghost sd-btn-sm" href="#settings">Open Settings</a>
+            </div>
+          </div>
+          <div class="gr-pob-kpis" id="gr-pob-kpis" hidden></div>
+          <div class="gr-pob-grid" id="gr-pob-grid" hidden></div>
+          <div class="gr-pob-tips" id="gr-pob-tips" hidden></div>
+        </section>
+        <section class="pw-panel" id="gr-compare-panel" aria-labelledby="gr-compare-h">
+          <header class="pw-panel-head">
+            <div class="pw-panel-title">
+              <h3 id="gr-compare-h">Item compare</h3>
+              <span class="pw-panel-meta" id="gr-compare-meta">Paste an item or press Ctrl+C in-game</span>
+            </div>
+            <button class="sd-btn sd-btn-sm" type="button" id="gr-compare-clip">Grade clipboard</button>
+          </header>
+          <form class="gr-compare-form" id="gr-compare-form">
+            <textarea class="sd-input gr-compare-input" id="gr-compare-input" rows="2" spellcheck="false" autocomplete="off" aria-label="PoE2 item text to compare" placeholder="Paste PoE2 Ctrl+C item text to see real PoB2 DPS, EHP, and resist deltas..."></textarea>
+            <button class="sd-btn sd-btn-primary sd-btn-sm" type="submit" id="gr-compare-btn">Compare item</button>
+          </form>
+          <div id="gr-compare-result" aria-live="polite"></div>
+        </section>
         <section class="pw-panel" aria-labelledby="gr-items-h">
           <header class="pw-panel-head">
             <h3 id="gr-items-h">Equipped gear vs active build</h3>
@@ -584,6 +630,7 @@
               <div class="sd-field"><label class="sd-field-label" for="st-game">Game folder</label><input class="sd-input" id="st-game" type="text" autocomplete="off" spellcheck="false"><span class="sd-status" id="st-game-health" data-tone="pending"></span></div>
               <div class="sd-field"><label class="sd-field-label" for="st-docs">Documents folder</label><input class="sd-input" id="st-docs" type="text" autocomplete="off" spellcheck="false"><span class="sd-status" id="st-docs-health" data-tone="pending"></span><span class="sd-status" id="st-dialogue-health" data-tone="pending"></span></div>
               <div class="sd-field"><label class="sd-field-label" for="st-pob">PoB2 builds folder</label><input class="sd-input" id="st-pob" type="text" autocomplete="off" spellcheck="false"><span class="sd-status" id="st-pob-health" data-tone="pending"></span></div>
+              <div class="sd-field"><label class="sd-field-label" for="st-pob-runtime">PoB2 engine folder</label><input class="sd-input" id="st-pob-runtime" type="text" autocomplete="off" spellcheck="false" placeholder="Auto-detected or installed on demand"><span class="sd-status" id="st-pob-runtime-health" data-tone="pending"></span></div>
               <div class="sd-field"><label class="sd-field-label" for="st-data">Data folder</label><input class="sd-input" id="st-data" type="text" readonly><span class="sd-status" id="st-data-health" data-tone="pending"></span></div>
             </div>
           </section>

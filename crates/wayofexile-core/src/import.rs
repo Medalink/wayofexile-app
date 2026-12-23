@@ -1618,6 +1618,10 @@ pub fn suggest_vendor_regex(game: &GameData, steps: &[BuildStep]) -> Option<Vend
 const MAX_ZIP_ENTRIES: usize = 32;
 const MAX_ZIP_ENTRY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ZIP_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+const MAX_RUNTIME_ZIP_BYTES: usize = 220 * 1024 * 1024;
+const MAX_RUNTIME_ENTRY_BYTES: usize = 32 * 1024 * 1024;
+const MAX_RUNTIME_TOTAL_BYTES: usize = 128 * 1024 * 1024;
+const MAX_RUNTIME_ENTRIES: usize = 4096;
 
 fn read_u16_le(bytes: &[u8], offset: usize) -> Option<u16> {
     let slice = bytes.get(offset..offset + 2)?;
@@ -1808,6 +1812,249 @@ pub fn extract_zip_build_entries(bytes: &[u8]) -> Result<Vec<(String, String)>> 
         ));
     }
     Ok(extracted)
+}
+
+fn is_safe_zip_rel_path(raw: &str) -> Option<String> {
+    let normalized = raw.replace('\\', "/");
+    if normalized.is_empty()
+        || normalized.ends_with('/')
+        || normalized.starts_with('/')
+        || normalized.contains(':')
+        || normalized.contains('\0')
+    {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for seg in normalized.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return None;
+        }
+        parts.push(seg);
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(parts.join("/"))
+}
+
+fn is_pob_runtime_entry(rel: &str) -> bool {
+    let lower = rel.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "launch.lua" | "gameversions.lua" | "manifest.xml" | "lua51.dll" | "lua-utf8.dll"
+    ) {
+        return true;
+    }
+    let Some((dir, _)) = lower.split_once('/') else {
+        return false;
+    };
+    if !matches!(dir, "lua" | "classes" | "data" | "modules" | "treedata") {
+        return false;
+    }
+    std::path::Path::new(rel)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("lua") || ext.eq_ignore_ascii_case("json"))
+}
+
+struct ZipEntryMeta {
+    name: String,
+    method: u16,
+    comp_size: usize,
+    local_offset: usize,
+}
+
+fn parse_zip_central_dir(bytes: &[u8]) -> Result<Vec<ZipEntryMeta>> {
+    let eocd = find_eocd(bytes)
+        .ok_or_else(|| Error::message("Downloaded file is not a valid ZIP archive."))?;
+    let entry_count = usize::from(
+        read_u16_le(bytes, eocd + 10)
+            .ok_or_else(|| Error::message("Malformed ZIP central directory count."))?,
+    );
+    let cd_size = read_u32_le(bytes, eocd + 12)
+        .ok_or_else(|| Error::message("Malformed ZIP central directory size."))?
+        as usize;
+    let cd_offset = read_u32_le(bytes, eocd + 16)
+        .ok_or_else(|| Error::message("Malformed ZIP central directory offset."))?
+        as usize;
+    let cd_end = cd_offset
+        .checked_add(cd_size)
+        .filter(|&end| end <= bytes.len())
+        .ok_or_else(|| Error::message("ZIP central directory points outside archive."))?;
+
+    let mut pos = cd_offset;
+    let mut entries = Vec::with_capacity(entry_count.min(MAX_RUNTIME_ENTRIES));
+    for _ in 0..entry_count {
+        if pos >= cd_end {
+            break;
+        }
+        if bytes.get(pos..pos + 4) != Some(&[0x50, 0x4b, 0x01, 0x02]) {
+            return Err(Error::message("Malformed ZIP central directory header."));
+        }
+        let method = read_u16_le(bytes, pos + 10)
+            .ok_or_else(|| Error::message("Malformed ZIP compression method."))?;
+        let comp_size = read_u32_le(bytes, pos + 20)
+            .ok_or_else(|| Error::message("Malformed ZIP compressed size."))?
+            as usize;
+        let name_len = usize::from(
+            read_u16_le(bytes, pos + 28)
+                .ok_or_else(|| Error::message("Malformed ZIP entry name length."))?,
+        );
+        let extra_len = usize::from(
+            read_u16_le(bytes, pos + 30)
+                .ok_or_else(|| Error::message("Malformed ZIP entry extra length."))?,
+        );
+        let comment_len = usize::from(
+            read_u16_le(bytes, pos + 32)
+                .ok_or_else(|| Error::message("Malformed ZIP entry comment length."))?,
+        );
+        let local_offset = read_u32_le(bytes, pos + 42)
+            .ok_or_else(|| Error::message("Malformed ZIP local header offset."))?
+            as usize;
+        let name_end = pos
+            .checked_add(46)
+            .and_then(|start| start.checked_add(name_len))
+            .filter(|&end| end <= cd_end)
+            .ok_or_else(|| Error::message("Malformed ZIP entry name bounds."))?;
+        let name = String::from_utf8_lossy(&bytes[pos + 46..name_end]).into_owned();
+        pos = name_end
+            .checked_add(extra_len)
+            .and_then(|next| next.checked_add(comment_len))
+            .ok_or_else(|| Error::message("Malformed ZIP central directory advance."))?;
+        entries.push(ZipEntryMeta {
+            name,
+            method,
+            comp_size,
+            local_offset,
+        });
+    }
+    Ok(entries)
+}
+
+fn inflate_zip_entry(bytes: &[u8], entry: &ZipEntryMeta, entry_limit: usize) -> Result<Vec<u8>> {
+    if bytes.get(entry.local_offset..entry.local_offset + 4) != Some(&[0x50, 0x4b, 0x03, 0x04]) {
+        return Err(Error::message("Malformed ZIP local file header."));
+    }
+    let local_name_len = usize::from(
+        read_u16_le(bytes, entry.local_offset + 26)
+            .ok_or_else(|| Error::message("Malformed ZIP local name length."))?,
+    );
+    let local_extra_len = usize::from(
+        read_u16_le(bytes, entry.local_offset + 28)
+            .ok_or_else(|| Error::message("Malformed ZIP local extra length."))?,
+    );
+    let data_start = entry
+        .local_offset
+        .checked_add(30)
+        .and_then(|start| start.checked_add(local_name_len))
+        .and_then(|start| start.checked_add(local_extra_len))
+        .ok_or_else(|| Error::message("Malformed ZIP data offset."))?;
+    let data_end = data_start
+        .checked_add(entry.comp_size)
+        .filter(|&end| end <= bytes.len())
+        .ok_or_else(|| Error::message("ZIP entry data points outside archive."))?;
+    let raw_slice = &bytes[data_start..data_end];
+    match entry.method {
+        0 => {
+            if raw_slice.len() > entry_limit {
+                return Err(Error::message(format!(
+                    "ZIP entry {} exceeds size limit.",
+                    entry.name
+                )));
+            }
+            Ok(raw_slice.to_vec())
+        }
+        8 => {
+            let mut decoder = DeflateDecoder::new(raw_slice).take(entry_limit as u64 + 1);
+            let mut out = Vec::new();
+            decoder.read_to_end(&mut out).map_err(|_| {
+                Error::message(format!("Could not decompress {} from ZIP.", entry.name))
+            })?;
+            if out.len() > entry_limit {
+                return Err(Error::message(format!(
+                    "ZIP entry {} exceeds size limit.",
+                    entry.name
+                )));
+            }
+            Ok(out)
+        }
+        other => Err(Error::message(format!(
+            "Unsupported ZIP compression method {other} for {}.",
+            entry.name
+        ))),
+    }
+}
+
+pub fn extract_pob_runtime_zip(bytes: &[u8], dest: &std::path::Path) -> Result<usize> {
+    if bytes.len() > MAX_RUNTIME_ZIP_BYTES {
+        return Err(Error::message(
+            "PoB2 runtime archive exceeds 220 MB size limit.",
+        ));
+    }
+    let entries = parse_zip_central_dir(bytes)?;
+    let safe_entries: Vec<(String, &ZipEntryMeta)> = entries
+        .iter()
+        .filter_map(|entry| is_safe_zip_rel_path(&entry.name).map(|rel| (rel, entry)))
+        .collect();
+    let strip_prefix: String = safe_entries
+        .iter()
+        .find_map(|(rel, _)| {
+            let lower = rel.to_ascii_lowercase();
+            if lower == "launch.lua" {
+                Some(String::new())
+            } else {
+                lower
+                    .strip_suffix("/launch.lua")
+                    .map(|prefix| rel[..=prefix.len()].to_owned())
+            }
+        })
+        .unwrap_or_default();
+    let canonical_dest = {
+        std::fs::create_dir_all(dest)
+            .map_err(|err| Error::io(format!("creating {}", dest.display()), err))?;
+        std::fs::canonicalize(dest)
+            .map_err(|err| Error::io(format!("resolving {}", dest.display()), err))?
+    };
+
+    let mut total_uncompressed = 0_usize;
+    let mut count = 0_usize;
+    for (rel, entry) in safe_entries {
+        let Some(trimmed) = (if strip_prefix.is_empty() {
+            Some(rel.as_str())
+        } else {
+            rel.strip_prefix(strip_prefix.as_str())
+        }) else {
+            continue;
+        };
+        if !is_pob_runtime_entry(trimmed) {
+            continue;
+        }
+        if count >= MAX_RUNTIME_ENTRIES {
+            return Err(Error::message(
+                "PoB2 runtime archive contains too many files.",
+            ));
+        }
+        let target = canonical_dest.join(trimmed);
+        if !target.starts_with(&canonical_dest) {
+            return Err(Error::message(format!(
+                "Refused path traversal in PoB2 archive: {trimmed}"
+            )));
+        }
+        let payload = inflate_zip_entry(bytes, entry, MAX_RUNTIME_ENTRY_BYTES)?;
+        total_uncompressed = total_uncompressed.saturating_add(payload.len());
+        if total_uncompressed > MAX_RUNTIME_TOTAL_BYTES {
+            return Err(Error::message(
+                "Extracted PoB2 runtime exceeds 128 MB size limit.",
+            ));
+        }
+        crate::store::write_atomic(&target, &payload)?;
+        count += 1;
+    }
+    if count == 0 {
+        return Err(Error::message(
+            "PoB2 archive contained no headless runtime files.",
+        ));
+    }
+    Ok(count)
 }
 
 fn split_level_range_span(lower: &str) -> Option<(usize, usize, u8, u8)> {

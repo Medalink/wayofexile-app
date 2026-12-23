@@ -5,8 +5,9 @@ use std::process::ExitCode;
 
 mod ipc;
 
-use wayofexile_core::model::SettingsPatch;
-use wayofexile_core::{Error, Workspace};
+use wayofexile_core::discover::find_pob_runtime;
+use wayofexile_core::model::{PobCalcOptions, SettingsPatch};
+use wayofexile_core::{Error, Workspace, pob_calc, pob_worker};
 
 const USAGE: &str = "usage:
   wayofexile version
@@ -16,6 +17,8 @@ const USAGE: &str = "usage:
   wayofexile parse-item --out <dir>   (item text on stdin)
   wayofexile filter --out <dir> [--write] [--include-base]
   wayofexile export-vetting --out <dir>
+  wayofexile pob-worker --runtime <dir> [--scratch <dir>]
+  wayofexile pob-calc --xml <path> [--runtime <dir>] [--weapon-set <1|2|3>] [--skill-group <n>] [--boss <none|boss|pinnacle>] [--compare <item-txt-path>]
   wayofexile ipc --out <dir>   (JSON lines on stdin/stdout for the browser dev host)
   wayofexile ipc --list";
 
@@ -89,6 +92,8 @@ fn run(args: &[String]) -> CliResult {
         "parse-item" => parse_item(rest),
         "filter" => filter_cmd(rest),
         "export-vetting" => export_vetting(rest),
+        "pob-worker" => pob_worker_cmd(rest),
+        "pob-calc" => pob_calc_cmd(rest),
         "ipc" => ipc::run(rest),
         other => Err(CliError::Usage(format!("unknown command {other}"))),
     }
@@ -242,4 +247,100 @@ fn filter_cmd(args: &[String]) -> CliResult {
     emit_json(&serde_json::to_value(
         workspace.inspect_loot_filters(true)?,
     )?)
+}
+
+fn pob_worker_cmd(args: &[String]) -> CliResult {
+    let flags = parse_flags(args, &["--runtime", "--scratch"])?;
+    let runtime = match flags.get("--runtime") {
+        Some(dir) => absolute(dir),
+        None => find_pob_runtime(None).ok_or_else(|| {
+            CliError::Runtime("no PoB2 runtime found; pass --runtime <dir>".to_owned())
+        })?,
+    };
+    let scratch = flags.get("--scratch").map(|dir| absolute(dir));
+    Ok(pob_worker::run_worker_stdio(&runtime, scratch.as_deref())?)
+}
+
+fn pob_calc_cmd(args: &[String]) -> CliResult {
+    let flags = parse_flags(
+        args,
+        &[
+            "--xml",
+            "--runtime",
+            "--weapon-set",
+            "--skill-group",
+            "--boss",
+            "--compare",
+        ],
+    )?;
+    let xml_path = absolute(&required(&flags, "--xml")?);
+    let runtime = match flags.get("--runtime") {
+        Some(dir) => absolute(dir),
+        None => find_pob_runtime(None).ok_or_else(|| {
+            CliError::Runtime("no PoB2 runtime found; pass --runtime <dir>".to_owned())
+        })?,
+    };
+    let raw_build = std::fs::read_to_string(&xml_path)?;
+    let xml = pob_calc::decode_build_input(&raw_build)?;
+    let weapon_set = match flags.get("--weapon-set") {
+        Some(raw) => {
+            let parsed: u8 = raw
+                .parse()
+                .map_err(|_| CliError::Usage("--weapon-set must be 1, 2, or 3".to_owned()))?;
+            if !(1..=3).contains(&parsed) {
+                return Err(CliError::Usage(
+                    "--weapon-set must be 1, 2, or 3".to_owned(),
+                ));
+            }
+            Some(parsed)
+        }
+        None => None,
+    };
+    let skill_group = match flags.get("--skill-group") {
+        Some(raw) => Some(
+            raw.parse::<usize>()
+                .ok()
+                .filter(|val| *val >= 1)
+                .ok_or_else(|| {
+                    CliError::Usage("--skill-group must be a positive integer".to_owned())
+                })?,
+        ),
+        None => None,
+    };
+    let boss_mode = match flags.get("--boss") {
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "none" | "" => "None".to_owned(),
+            "boss" => "Boss".to_owned(),
+            "pinnacle" => "Pinnacle".to_owned(),
+            "uber" => "Uber".to_owned(),
+            _ => {
+                return Err(CliError::Usage(
+                    "--boss must be none, boss, pinnacle, or uber".to_owned(),
+                ));
+            }
+        },
+        None => String::new(),
+    };
+    let compare_text = match flags.get("--compare") {
+        Some(path) => Some(std::fs::read_to_string(absolute(path))?),
+        None => None,
+    };
+    let options = PobCalcOptions {
+        skill_group,
+        weapon_set,
+        boss_mode,
+    };
+    let source = xml_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("cli");
+    let output = pob_worker::calc_once(&runtime, &xml, source, &options, compare_text.as_deref())?;
+    emit_json(&serde_json::json!({
+        "runtimeVersion": output.runtime_version,
+        "bootMs": output.boot_ms,
+        "calcMs": output.calc_ms,
+        "compareMs": output.compare_ms,
+        "calc": output.calc,
+        "compare": output.compare,
+    }))
 }

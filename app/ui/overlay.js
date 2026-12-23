@@ -1,4 +1,4 @@
-import { WIDGETS, MOMENT_WIDGETS, h, ignoresClicks, tips, errorText, stepLists, tauriInvoke, tauriListen, indexGame, withWidget, createWidgetNode, fillWidget, placeWidgetNode, attachDrag, applyOverlayStyle } from "./shared.js";
+import { WIDGETS, MOMENT_WIDGETS, h, ignoresClicks, tips, errorText, stepLists, pobImpactSummary, tauriInvoke, tauriListen, indexGame, withWidget, createWidgetNode, fillWidget, placeWidgetNode, attachDrag, applyOverlayStyle } from "./shared.js";
 import { loadTreeModel, treeSpriteUrl } from "./tree-loader.js";
 import { classIndexFor, ascendancyIdFor, attributeChoices, choiceName, nodeView } from "./tree-model.js";
 import { nextPassiveRoute, passiveChain, planLevels } from "./tree-route.js";
@@ -24,6 +24,7 @@ let game = null;
 let snap = null;
 let cfg = null;
 let toastTimer = 0;
+let toastKind = null;
 const nodes = new Map();
 const moments = { passive: null, bonus: null, trial: null };
 let levelSeen = null;
@@ -115,6 +116,7 @@ function trackCursor(point) {
 function hideToast() {
   clearTimeout(toastTimer);
   toastTimer = 0;
+  toastKind = null;
   ovToast.hidden = true;
   ovToast.replaceChildren();
 }
@@ -129,14 +131,21 @@ function effectiveVisible() {
 function showItemToast(grade) {
   if (!grade || !effectiveVisible() || cfg?.transientItemToast === false || cfg?.widgets?.item?.enabled) return;
   const tone = grade.verdict === "Upgrade" ? "success" : grade.verdict === "Low match" ? "danger" : "pending";
-  const mods = (grade.matchedMods ?? []).slice(0, 4).map((mod) => h("li", { dataset: { matched: String(mod.matched) } }, mod.matched ? `${mod.actual || mod.target}` : `Missing: ${mod.target}`));
+  const impact = grade.pobImpact;
+  const summary = pobImpactSummary(impact);
+  const badge = impact ? [grade.verdict, summary || null].filter(Boolean).join(" · ") : `${grade.verdict} ${grade.scorePct}%`;
+  const lines = impact && (impact.tips ?? []).length
+    ? impact.tips.slice(0, 3).map((tip) => h("li", { dataset: { matched: "true" } }, tip))
+    : (grade.matchedMods ?? []).slice(0, 4).map((mod) => h("li", { dataset: { matched: String(mod.matched) } }, mod.matched ? `${mod.actual || mod.target}` : `Missing: ${mod.target}`));
+  toastKind = "item";
   ovToast.dataset.tone = tone;
   ovToast.replaceChildren(
     h("div", { class: "pw-ov-toast-head" },
       h("b", null, grade.name || grade.base),
-      h("span", { class: "sd-badge", dataset: { tone } }, `${grade.verdict} ${grade.scorePct}%`)),
-    h("p", { class: "pw-ov-toast-sub" }, [grade.base, grade.slot].filter(Boolean).join(" · ")),
-    mods.length ? h("ul", { class: "pw-ov-toast-mods" }, ...mods) : null,
+      h("span", { class: "sd-badge", dataset: { tone } }, badge)),
+    h("p", { class: "pw-ov-toast-sub" }, [impact ? `PoB2 vs ${impact.slot}` : grade.base, !impact ? grade.slot : null].filter(Boolean).join(" · ")),
+    grade.pobNote ? h("p", { class: "pw-ov-toast-sub" }, grade.pobNote) : null,
+    lines.length ? h("ul", { class: "pw-ov-toast-mods" }, ...lines) : null,
   );
   ovToast.hidden = false;
   clearTimeout(toastTimer);
@@ -145,6 +154,7 @@ function showItemToast(grade) {
 
 function showStatusToast(message) {
   if (!message || !effectiveVisible()) return;
+  toastKind = "status";
   ovToast.dataset.tone = "accent";
   ovToast.replaceChildren(h("p", { class: "pw-ov-toast-msg" }, String(message)));
   ovToast.hidden = false;
@@ -460,6 +470,7 @@ async function boot() {
   await tauriListen("wayofexile:state", (next) => {
     snap = next;
     cfg = next.overlay;
+    if (!next.lastGradedItem && toastKind === "item") hideToast();
     render();
     watchLevel(next);
     watchArea(next);

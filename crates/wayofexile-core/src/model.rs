@@ -49,6 +49,7 @@ pub struct Settings {
     pub game_dir: Option<String>,
     pub docs_dir: Option<String>,
     pub pob_dir: Option<String>,
+    pub pob_runtime_dir: Option<String>,
     pub data_dir: String,
     pub watch: bool,
     pub clipboard_grade: bool,
@@ -64,6 +65,7 @@ impl Default for Settings {
             game_dir: None,
             docs_dir: None,
             pob_dir: None,
+            pob_runtime_dir: None,
             data_dir: String::new(),
             watch: true,
             clipboard_grade: true,
@@ -84,6 +86,8 @@ pub struct SettingsPatch {
     pub docs_dir: Option<Option<String>>,
     #[serde(default, deserialize_with = "double_option")]
     pub pob_dir: Option<Option<String>>,
+    #[serde(default, deserialize_with = "double_option")]
+    pub pob_runtime_dir: Option<Option<String>>,
     pub watch: Option<bool>,
     pub clipboard_grade: Option<bool>,
     pub fetch_official_art: Option<bool>,
@@ -103,6 +107,9 @@ impl Settings {
         }
         if let Some(value) = patch.pob_dir {
             self.pob_dir = value.filter(|text| !text.trim().is_empty());
+        }
+        if let Some(value) = patch.pob_runtime_dir {
+            self.pob_runtime_dir = value.filter(|text| !text.trim().is_empty());
         }
         if let Some(value) = patch.watch {
             self.watch = value;
@@ -928,7 +935,160 @@ pub struct ModMatch {
     pub matched: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PobCalcOptions {
+    pub skill_group: Option<usize>,
+    pub weapon_set: Option<u8>,
+    pub boss_mode: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PobSkillOption {
+    pub index: usize,
+    pub label: String,
+    pub enabled: bool,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PobTip {
+    pub tone: String,
+    pub title: String,
+    pub detail: String,
+    pub slot: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PobCalcSummary {
+    pub runtime_version: String,
+    pub source: String,
+    pub active_skill_name: String,
+    pub main_socket_group: usize,
+    pub skill_groups: Vec<PobSkillOption>,
+    pub weapon_set: u8,
+    pub weapon_set_count: u8,
+    pub boss_mode: String,
+    pub computed_ts_ms: i64,
+    pub dps_metric_label: String,
+    pub combined_dps: f64,
+    pub total_dps: f64,
+    pub hit_dps: f64,
+    pub dot_dps: f64,
+    pub full_dps: f64,
+    pub average_damage: f64,
+    pub speed: f64,
+    pub crit_chance: f64,
+    pub crit_multiplier: f64,
+    pub hit_chance: f64,
+    pub accuracy_hit_chance: f64,
+    pub is_attack: bool,
+    pub mana_cost: f64,
+    pub minion_dps: f64,
+    pub life: f64,
+    pub energy_shield: f64,
+    pub mana: f64,
+    pub spirit: f64,
+    pub spirit_unreserved: f64,
+    pub armour: f64,
+    pub evasion: f64,
+    pub block_chance: f64,
+    pub ehp: f64,
+    pub phys_max_hit: f64,
+    pub fire_max_hit: f64,
+    pub cold_max_hit: f64,
+    pub lightning_max_hit: f64,
+    pub chaos_max_hit: f64,
+    pub fire_res: f64,
+    pub fire_res_over_cap: f64,
+    pub fire_res_max: f64,
+    pub missing_fire_res: f64,
+    pub cold_res: f64,
+    pub cold_res_over_cap: f64,
+    pub cold_res_max: f64,
+    pub missing_cold_res: f64,
+    pub lightning_res: f64,
+    pub lightning_res_over_cap: f64,
+    pub lightning_res_max: f64,
+    pub missing_lightning_res: f64,
+    pub chaos_res: f64,
+    pub chaos_res_over_cap: f64,
+    pub chaos_res_max: f64,
+    pub strength: f64,
+    pub dexterity: f64,
+    pub intelligence: f64,
+    pub movement_speed_mod: f64,
+    pub tips: Vec<PobTip>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PobItemImpact {
+    pub slot: String,
+    pub dps_metric_label: String,
+    pub dps_delta: f64,
+    pub dps_delta_pct: f64,
+    pub ehp_delta: f64,
+    pub ehp_delta_pct: f64,
+    pub life_delta: f64,
+    pub es_delta: f64,
+    pub armour_delta: f64,
+    pub evasion_delta: f64,
+    pub spirit_delta: f64,
+    pub fire_res_delta: f64,
+    pub cold_res_delta: f64,
+    pub lightning_res_delta: f64,
+    pub chaos_res_delta: f64,
+    pub str_delta: f64,
+    pub dex_delta: f64,
+    pub int_delta: f64,
+    pub verdict: ItemVerdict,
+    pub tips: Vec<String>,
+}
+
+impl Default for PobItemImpact {
+    fn default() -> Self {
+        Self {
+            slot: String::new(),
+            dps_metric_label: String::new(),
+            dps_delta: 0.0,
+            dps_delta_pct: 0.0,
+            ehp_delta: 0.0,
+            ehp_delta_pct: 0.0,
+            life_delta: 0.0,
+            es_delta: 0.0,
+            armour_delta: 0.0,
+            evasion_delta: 0.0,
+            spirit_delta: 0.0,
+            fire_res_delta: 0.0,
+            cold_res_delta: 0.0,
+            lightning_res_delta: 0.0,
+            chaos_res_delta: 0.0,
+            str_delta: 0.0,
+            dex_delta: 0.0,
+            int_delta: 0.0,
+            verdict: ItemVerdict::Keep,
+            tips: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PobEngineStatus {
+    pub available: bool,
+    pub runtime_dir: Option<String>,
+    pub runtime_version: Option<String>,
+    pub has_snapshot_xml: bool,
+    pub source: Option<String>,
+    pub error: Option<String>,
+    pub calc: Option<PobCalcSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ItemGrade {
     pub name: String,
@@ -940,6 +1100,10 @@ pub struct ItemGrade {
     pub score_pct: u8,
     pub verdict: ItemVerdict,
     pub matched_mods: Vec<ModMatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pob_impact: Option<PobItemImpact>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pob_note: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -998,6 +1162,7 @@ pub struct DiscoveredPaths {
     pub docs_dir: Option<PathBuf>,
     pub config_ini: Option<PathBuf>,
     pub pob_dir: Option<PathBuf>,
+    pub pob_runtime_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
