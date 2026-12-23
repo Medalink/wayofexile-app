@@ -381,6 +381,7 @@ fn emit_status(app: &AppHandle, status: &PobEngineStatus) {
 }
 
 fn status_from_workspace(app: &AppHandle) -> PobEngineStatus {
+    let generation = current_generation(app);
     let workspace = app.state::<Workspace>();
     let runtime = workspace.resolved_pob_runtime();
     let active_xml = workspace.active_pob_xml().ok().flatten();
@@ -412,6 +413,7 @@ fn status_from_workspace(app: &AppHandle) -> PobEngineStatus {
         None
     };
     PobEngineStatus {
+        generation,
         available: runtime.is_some(),
         runtime_dir: runtime.map(|dir| dir.to_string_lossy().into_owned()),
         runtime_version,

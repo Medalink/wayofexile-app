@@ -69,6 +69,7 @@ let lastInTown = false;
 let gearFormOpen = false;
 let lastGearKey = "";
 let pobStatus = null;
+let pobGeneration = 0;
 let pobBusy = false;
 let pobInstallBusy = false;
 let pobError = "";
@@ -2489,6 +2490,9 @@ function eqSlotButton({ slot, shortLabel, posClass, size = "wide", item = null, 
 
 function applyPobStatus(next) {
   if (!next) return;
+  const nextGen = finite(next.generation) ? next.generation : 0;
+  if (nextGen < pobGeneration) return;
+  pobGeneration = nextGen;
   const prevSource = pobStatus?.calc?.source ?? pobStatus?.source ?? null;
   const nextSource = next.calc?.source ?? next.source ?? null;
   pobStatus = next;
@@ -4067,7 +4071,7 @@ function bindGear() {
     renderPob();
     try {
       const next = await tauriInvoke("install_pob_runtime", {});
-      if (next) pobStatus = next;
+      if (next) applyPobStatus(next);
       const appSnap = await call("app_state");
       if (appSnap) applySnapshot(appSnap);
       toast("PoB2 calculation engine installed", { tone: "success" });
@@ -4226,7 +4230,7 @@ async function boot() {
   ]);
   if (data) game = indexGame(data);
   if (syncStatus) uploadView = syncStatus;
-  if (pob) pobStatus = pob;
+  if (pob) applyPobStatus(pob);
   if (state) onState(state);
   treeCtrl.preload();
 }

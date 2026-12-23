@@ -1147,6 +1147,7 @@ impl Default for PobItemImpact {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PobEngineStatus {
+    pub generation: u64,
     pub available: bool,
     pub runtime_dir: Option<String>,
     pub runtime_version: Option<String>,
