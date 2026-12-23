@@ -47,6 +47,7 @@
   <div class="jx-top jx-rail" role="toolbar" aria-label="Navigation and status">
     <nav class="jx-tabs" aria-label="Sections">
       <a href="#journey" data-nav="journey" aria-current="page"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 12 6 8l3 3 5-7"/></svg><span>Journey</span></a>
+      <a href="#stats" data-nav="stats"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 13V8M8 13V3M13 13V6M1.5 13h13"/></svg><span>Stats</span></a>
       <a href="#tree" data-nav="tree"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="3.5" r="1.8"/><circle cx="3.8" cy="12" r="1.8"/><circle cx="12.2" cy="12" r="1.8"/><path d="M7.2 5.1 4.6 10.4M8.8 5.1l2.6 5.3M5.6 12h4.8"/></svg><span>Tree</span></a>
       <a href="#gear" data-nav="gear"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2.2 13 4.2v3.6c0 3-2.1 5.1-5 6-2.9-.9-5-3-5-6V4.2L8 2.2Z"/></svg><span>Gear</span></a>
       <a href="#filter" data-nav="filter"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 3.5h11L9.5 8.2v4.3l-3-1.5V8.2L2.5 3.5Z"/></svg><span>Filter</span></a>
@@ -330,6 +331,60 @@
     </section>
 
     <div class="jx-scroll" id="content" role="region" aria-label="Page" tabindex="0" hidden>
+      <section class="pw-page st-page" data-page="stats" id="stats" aria-label="Run statistics" hidden>
+        <div class="st-head">
+          <h2 class="pw-pagetitle">Run statistics</h2>
+          <div class="st-char-meta" id="st-char-meta"></div>
+        </div>
+        <section class="pw-panel" aria-labelledby="rs-overview-h">
+          <header class="pw-panel-head">
+            <h3 id="rs-overview-h">Overview</h3>
+            <span class="pw-panel-meta" id="rs-overview-meta"></span>
+          </header>
+          <div class="st-kpis" id="rs-kpis"></div>
+        </section>
+        <section class="pw-panel" aria-labelledby="rs-session-h">
+          <header class="pw-panel-head">
+            <h3 id="rs-session-h">Session breakdown and commands</h3>
+            <span class="pw-panel-meta" id="rs-session-meta"></span>
+          </header>
+          <div class="st-split-card" id="rs-split"></div>
+          <div class="st-subgrid">
+            <div class="st-card" id="rs-loads"></div>
+            <div class="st-card" id="rs-commands"></div>
+          </div>
+        </section>
+        <section class="pw-panel" aria-labelledby="rs-maps-h">
+          <header class="pw-panel-head">
+            <h3 id="rs-maps-h">Endgame mapping</h3>
+            <span class="pw-panel-meta" id="rs-maps-meta"></span>
+          </header>
+          <div class="st-mini-kpis" id="rs-maps-kpis"></div>
+          <div class="st-table-wrap" id="rs-maps-table"></div>
+        </section>
+        <section class="pw-panel" aria-labelledby="rs-acts-h">
+          <header class="pw-panel-head">
+            <h3 id="rs-acts-h">Campaign and act splits</h3>
+            <span class="pw-panel-meta" id="rs-acts-meta"></span>
+          </header>
+          <div class="st-table-wrap" id="rs-acts-table"></div>
+        </section>
+        <section class="pw-panel" aria-labelledby="rs-levels-h">
+          <header class="pw-panel-head">
+            <h3 id="rs-levels-h">Level splits</h3>
+            <span class="pw-panel-meta" id="rs-levels-meta"></span>
+          </header>
+          <div class="st-table-wrap" id="rs-levels-table"></div>
+        </section>
+        <section class="pw-panel" aria-labelledby="rs-party-h">
+          <header class="pw-panel-head">
+            <h3 id="rs-party-h">Session party</h3>
+            <span class="pw-panel-meta" id="rs-party-meta"></span>
+          </header>
+          <div class="st-table-wrap" id="rs-party-table"></div>
+        </section>
+      </section>
+
       <section class="pw-page" data-page="gear" id="gear" aria-label="Gear and poe.ninja character" hidden>
         <h2 class="pw-pagetitle">Character gear</h2>
         <section class="pw-panel" aria-labelledby="gr-link-h">
@@ -342,9 +397,9 @@
             </div>
           </header>
           <form class="gr-link-form" id="gr-link-form">
-            <label class="sd-field-label" for="gr-url">poe.ninja PoE2 character link</label>
+            <label class="sd-field-label" for="gr-url">poe.ninja PoE2 character or PoB link</label>
             <div class="gr-link-row">
-              <input class="sd-input" id="gr-url" type="url" spellcheck="false" autocomplete="off" placeholder="https://poe.ninja/poe2/builds/<league>/character/<account>/<name>">
+              <input class="sd-input" id="gr-url" type="url" spellcheck="false" autocomplete="off" placeholder="https://poe.ninja/poe2/profile/<account>/<league>/character/<name> or /poe2/pob/<id>">
               <button class="sd-btn sd-btn-primary" type="submit" id="gr-link-btn">Link &amp; crawl</button>
             </div>
           </form>
@@ -445,6 +500,10 @@
               <div class="sd-field">
                 <label class="sd-field-label" for="ov-gem-count">Gem rows <output id="ov-gem-count-out" for="ov-gem-count">4</output></label>
                 <input type="range" id="ov-gem-count" min="1" step="1" value="4">
+              </div>
+              <div class="sd-field">
+                <label class="sd-field-label" for="ov-xprisk-width">XP risk bar width <output id="ov-xprisk-width-out" for="ov-xprisk-width">36%</output></label>
+                <input type="range" id="ov-xprisk-width" min="15" max="75" step="0.5" value="36">
               </div>
               <div class="ov-colors">
                 <label class="ov-color-field" for="ov-bg-color"><span>Background</span><input type="color" id="ov-bg-color" value="#0c0f15"></label>
@@ -753,7 +812,7 @@
       <form class="pw-import-form" id="import-form">
         <label class="sd-field-label" for="import-source">Maxroll, poe.ninja, or pobb.in URL, PoB2/Mobalytics export code, or .build JSON</label>
         <div class="pw-import-row">
-          <textarea class="sd-input pw-import-input" id="import-source" rows="2" spellcheck="false" autocomplete="off" placeholder="https://poe.ninja/poe2/builds/... or maxroll.gg/poe2/... or Mobalytics/PoB2 export code"></textarea>
+          <textarea class="sd-input pw-import-input" id="import-source" rows="2" spellcheck="false" autocomplete="off" placeholder="https://poe.ninja/poe2/profile/... or /poe2/builds/... or maxroll.gg/poe2/... or Mobalytics/PoB2 export code"></textarea>
           <div class="pw-import-btns">
             <button class="sd-btn sd-btn-primary" type="submit" id="import-btn">Import</button>
             <button class="sd-btn" type="button" id="import-file-btn">Import file</button>

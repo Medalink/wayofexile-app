@@ -352,6 +352,161 @@ async function cliScenarioLane(ctx) {
     expectEqual("/deaths syncs confirmed deaths", synced.run.deaths, 3);
   });
 
+  await check("cli: run.stats exposes slash commands, loads, time split, death telemetry, map rollups, act splits, and character switch reset", async () => {
+    const base = Date.now() - 2 * 3600 * 1000;
+    const statsFx = writeFixture(path.join(ctx.root, "cli-run-stats"), () => {
+      const log = logWriter();
+      log.raw(base, "***** LOG FILE OPENING *****");
+      log.at(base + 1_000, `Generating level 1 area "G1_town" with seed 101`);
+      log.at(base + 1_500, `[LOADING SCREEN] (G1_town) Duration = 2.000 seconds`);
+      log.at(base + 11_000, `Generating level 75 area "MapRustbowl" with seed 202`);
+      log.at(base + 12_000, `[LOADING SCREEN] (MapRustbowl) Duration = 6.000 seconds`);
+      log.at(base + 13_000, `: StatsHero is a level 80 Ranger in the Standard league and is currently playing in Rustbowl.`);
+      log.at(base + 14_000, `: You have killed 1200 monsters.`);
+      log.at(base + 15_000, `: You have played for 1 day, 4 hours, 12 minutes, 30 seconds.`);
+      log.at(base + 16_000, `: 42 monsters remain.`);
+      log.at(base + 30_000, `: StatsHero has been slain.`);
+      log.at(base + 40_000, `: You have killed 1350 monsters.`);
+      log.at(base + 50_000, `[WINDOW] Lost focus`);
+      log.at(base + 70_000, `[WINDOW] Gained focus`);
+      log.at(base + 80_000, `Generating level 78 area "MapBackwash" with seed 303`);
+      log.at(base + 140_000, `Generating level 78 area "MapRustbowl" with seed 404`);
+      log.at(base + 150_000, `: StatsHero (Ranger) is now level 81`);
+      return log.text();
+    });
+    expectEqual("stats scan exit code", (await runCli(cli, ["scan", "--game", statsFx.game, "--docs", statsFx.docs, "--pob", statsFx.pob, "--out", statsFx.out])).code, 0);
+    const snap = JSON.parse((await runCli(cli, ["status", "--out", statsFx.out])).out);
+    const s = snap.run.stats;
+    expectEqual("stats.league", s.league, "Standard");
+    expectEqual("stats.kills", s.kills, 1350);
+    expectEqual("stats.sessionKills", s.sessionKills, 150);
+    expectEqual("stats.playedText", s.playedText, "1 day, 4 hours, 12 minutes, 30 seconds");
+    expectEqual("stats.monstersRemaining cleared on AreaEntered", s.monstersRemaining, null);
+    expectEqual("stats.loadCount", s.loadCount, 2);
+    expectEqual("stats.loadAvgSecs", s.loadAvgSecs, 4);
+    expectEqual("stats.loadMaxSecs", s.loadMaxSecs, 6);
+    expectEqual("stats.loadMaxArea", s.loadMaxArea, "Rustbowl");
+    expectEqual("stats.levelsGainedSession", s.levelsGainedSession, 1);
+    expectEqual("stats.sessionCount", s.sessionCount, 1);
+    expectEqual("stats.sessionTownSecs", s.sessionTownSecs, 10);
+    expectEqual("stats.sessionUnfocusedSecs", s.sessionUnfocusedSecs, 20);
+    expectTrue("stats.sessionCombatSecs > 0", s.sessionCombatSecs >= 100);
+    expectTrue("stats.totalActiveSecs > 0", s.totalActiveSecs >= 110);
+    expectEqual("stats.deathXpAtRisk at level 81 in map", s.deathXpAtRisk > 0, true);
+    expectTrue("stats.secsSinceLastDeath >= 100", s.secsSinceLastDeath >= 100);
+    expectEqual("stats.deadliestArea.areaName", s.deadliestArea?.areaName, "Rustbowl");
+    expectEqual("stats.deadliestArea.deaths", s.deadliestArea?.deaths, 1);
+    expectEqual("stats.deadliestArea.xpLost", s.deadliestArea?.xpLost, 7_413_219);
+    expectEqual("stats.sessionMapsCompleted", s.sessionMapsCompleted, 2);
+    expectTrue("stats.mapsPerHour > 0", s.mapsPerHour > 0);
+    expectEqual("stats.mapFastestSecs", s.mapFastestSecs, 49);
+    expectEqual("stats.mapSlowestSecs", s.mapSlowestSecs, 60);
+    expectEqual("stats.mapAvgTier", s.mapAvgTier, 12.5);
+    expectEqual("stats.mapTotalPortals", s.mapTotalPortals, 2);
+    expectEqual("stats.mapDeathlessStreak", s.mapDeathlessStreak, 1);
+    expectEqual("stats.mapBestDeathlessStreak", s.mapBestDeathlessStreak, 1);
+    expectTrue("stats.actSplits includes Act 1 through Maps", s.actSplits.length === 7 && s.actSplits[0].name === "Act 1" && s.actSplits[6].name === "Maps");
+    expectEqual("stats.actSplits Maps active", s.actSplits[6].active, true);
+    expectEqual("stats.actSplits Maps deaths", s.actSplits[6].deaths, 1);
+    expectEqual("stats.actSplits Maps areasVisited", s.actSplits[6].areasVisited, 2);
+    expectEqual("stats.actSplits Maps areasTotal", s.actSplits[6].areasTotal, 16);
+
+    const remLog = logWriter();
+    remLog.at(base + 151_000, `: 17 monsters remain.`);
+    fs.appendFileSync(statsFx.clientTxt, remLog.text());
+    const remSnap = JSON.parse((await runCli(cli, ["status", "--out", statsFx.out])).out);
+    expectEqual("stats.monstersRemaining set from /remaining", remSnap.run.stats.monstersRemaining, 17);
+
+    const switchLog = logWriter();
+    switchLog.at(base + 152_000, `Generating level 1 area "CharacterSelect" with seed 1`);
+    switchLog.at(base + 153_000, `Generating level 1 area "G1_2" with seed 2`);
+    switchLog.at(base + 154_000, `: SecondHero (Witch) is now level 2`);
+    fs.appendFileSync(statsFx.clientTxt, switchLog.text());
+    const switched = JSON.parse((await runCli(cli, ["status", "--out", statsFx.out])).out);
+    expectEqual("character switch clears stats.league", switched.run.stats.league, null);
+    expectEqual("character switch clears stats.kills", switched.run.stats.kills, null);
+    expectEqual("character switch clears stats.playedText", switched.run.stats.playedText, null);
+    expectEqual("character switch clears stats.deadliestArea", switched.run.stats.deadliestArea, null);
+    expectEqual("character switch resets stats.mapTotalPortals", switched.run.stats.mapTotalPortals, 0);
+    expectEqual("character switch clears Maps areasVisited", switched.run.stats.actSplits[6].areasVisited, 0);
+  });
+
+  await check("cli: foreign session does not leak stats into pinned character and pre-id foreign death preserves own secsSinceLastDeath and deathless streak", async () => {
+    const t0 = Date.now() - 2 * 3600 * 1000;
+    const foreignFx = writeFixture(path.join(ctx.root, "cli-foreign-stats"), () => {
+      const log = logWriter();
+      log.raw(t0, "***** LOG FILE OPENING *****");
+      log.at(t0 + 1_000, `Generating level 75 area "MapRustbowl" with seed 11`);
+      log.at(t0 + 11_000, `: OwnPin (Ranger) is now level 80`);
+      log.at(t0 + 15_000, `: You have killed 500 monsters.`);
+      log.at(t0 + 16_000, `: You have played for 1 day, 2 hours.`);
+      log.at(t0 + 21_000, `Generating level 76 area "MapBackwash" with seed 12`);
+      log.raw(t0 + 31_000, "***** LOG FILE OPENING *****");
+      log.at(t0 + 32_000, `Generating level 78 area "MapRustbowl" with seed 13`);
+      log.at(t0 + 40_000, `: You have killed 99999 monsters.`);
+      log.at(t0 + 41_000, `: You have played for 99 hours.`);
+      log.at(t0 + 52_000, `: AltForeign (Witch) is now level 85`);
+      log.at(t0 + 92_000, `Generating level 79 area "MapBackwash" with seed 14`);
+      log.at(t0 + 122_000, `: You have played for 100 hours.`);
+      return log.text();
+    });
+    expectEqual("foreign stats scan exit code", (await runCli(cli, ["scan", "--game", foreignFx.game, "--docs", foreignFx.docs, "--pob", foreignFx.pob, "--out", foreignFx.out])).code, 0);
+    const foreignProgPath = path.join(foreignFx.out, "progress.json");
+    const foreignProg = readJson(foreignProgPath);
+    foreignProg.pinnedCharacter = "OwnPin";
+    fs.writeFileSync(foreignProgPath, JSON.stringify(foreignProg, null, 2));
+    const foreignSnap = JSON.parse((await runCli(cli, ["status", "--out", foreignFx.out])).out);
+    const fsStats = foreignSnap.run.stats;
+    expectEqual("foreign session does not add sessionCount", fsStats.sessionCount, 1);
+    expectEqual("foreign session does not overwrite kills", fsStats.kills, 500);
+    expectEqual("foreign session does not overwrite playedText", fsStats.playedText, "1 day, 2 hours");
+    expectEqual("foreign session does not add mapsCompleted", foreignSnap.run.mapsCompleted, 2);
+    expectEqual("foreign session does not leak active map", foreignSnap.run.mapRuns.some((m) => m.active), false);
+    expectEqual("foreign session does not add totalActiveSecs", fsStats.totalActiveSecs, 21);
+    expectEqual("foreign session does not add Maps act split secs", fsStats.actSplits[6].secs, 20);
+    expectEqual("foreign session does not add Maps visited tiers", fsStats.actSplits[6].areasVisited, 2);
+
+    const mapOnlyFx = writeFixture(path.join(ctx.root, "cli-map-only-session"), () => {
+      const log = logWriter();
+      log.raw(t0, "***** LOG FILE OPENING *****");
+      log.at(t0 + 1_000, `Generating level 75 area "MapRustbowl" with seed 31`);
+      log.at(t0 + 11_000, `: MapOnlyHero (Ranger) is now level 80`);
+      log.raw(t0 + 21_000, "***** LOG FILE OPENING *****");
+      log.at(t0 + 22_000, `Generating level 76 area "MapBackwash" with seed 32`);
+      return log.text();
+    });
+    expectEqual("map-only session scan exit code", (await runCli(cli, ["scan", "--game", mapOnlyFx.game, "--docs", mapOnlyFx.docs, "--pob", mapOnlyFx.pob, "--out", mapOnlyFx.out])).code, 0);
+    const mapOnlyUnpinned = JSON.parse((await runCli(cli, ["status", "--out", mapOnlyFx.out])).out);
+    expectEqual("map-only session increments sessionCount (unpinned)", mapOnlyUnpinned.run.stats.sessionCount, 2);
+    const mapOnlyProgPath = path.join(mapOnlyFx.out, "progress.json");
+    const mapOnlyProg = readJson(mapOnlyProgPath);
+    mapOnlyProg.pinnedCharacter = "MapOnlyHero";
+    fs.writeFileSync(mapOnlyProgPath, JSON.stringify(mapOnlyProg, null, 2));
+    const mapOnlyPinned = JSON.parse((await runCli(cli, ["status", "--out", mapOnlyFx.out])).out);
+    expectEqual("map-only session increments sessionCount (pinned)", mapOnlyPinned.run.stats.sessionCount, 2);
+
+    const preIdFx = writeFixture(path.join(ctx.root, "cli-preid-foreign-death"), () => {
+      const log = logWriter();
+      log.raw(t0, "***** LOG FILE OPENING *****");
+      log.at(t0 + 1_000, `Generating level 75 area "MapRustbowl" with seed 21`);
+      log.at(t0 + 11_000, `: RealHero has been slain.`);
+      log.at(t0 + 21_000, `Generating level 76 area "MapBackwash" with seed 22`);
+      log.at(t0 + 51_000, `: PartyGuest has been slain.`);
+      log.at(t0 + 61_000, `Generating level 77 area "MapRustbowl" with seed 23`);
+      log.at(t0 + 91_000, `: RealHero (Ranger) is now level 80`);
+      return log.text();
+    });
+    expectEqual("pre-id foreign death scan exit code", (await runCli(cli, ["scan", "--game", preIdFx.game, "--docs", preIdFx.docs, "--pob", preIdFx.pob, "--out", preIdFx.out])).code, 0);
+    const preIdSnap = JSON.parse((await runCli(cli, ["status", "--out", preIdFx.out])).out);
+    const ps = preIdSnap.run.stats;
+    expectTrue(`secsSinceLastDeath tracks RealHero death not PartyGuest (saw ${ps.secsSinceLastDeath})`, ps.secsSinceLastDeath >= 80);
+    expectEqual("foreign death removed from Backwash restores deathless streak", ps.mapDeathlessStreak, 1);
+    expectEqual("foreign death removed from Backwash restores best deathless streak", ps.mapBestDeathlessStreak, 1);
+    expectEqual("pre-id foreign death removed from xpLostPctTotal", preIdSnap.run.xpLostPctTotal, 10);
+    expectEqual("pre-id foreign death removed from Backwash map run deaths", preIdSnap.run.mapRuns.find((m) => m.areaId === "MapBackwash")?.deaths, 0);
+    expectEqual("pre-id foreign death removed from deadliestArea deaths", ps.deadliestArea?.deaths, 1);
+  });
+
   await check("cli: death XP loss tracks campaign 0%, endgame 10%, session split, projected XP floor, level 100, and unknown-level backfill", async () => {
     const campFx = writeFixture(path.join(ctx.root, "cli-death-xp-camp"), (now) => {
       const log = logWriter();
@@ -1080,10 +1235,12 @@ Implicits: 0
       response.end(JSON.stringify([{ url: "forbiddenrites", name: "Forbidden Rites", snapshotName: "forbidden-rites" }]));
       return;
     }
+    const account = url.searchParams.get("account");
+    const charName = url.searchParams.get("name");
     if (
       url.pathname === "/poe2/pob/raw/overview/code" &&
-      url.searchParams.get("account") === "heygyus-0416" &&
-      url.searchParams.get("name") === "ResurrectForbidden" &&
+      ((account === "heygyus-0416" && charName === "ResurrectForbidden") ||
+        (account === "demo-account-0001" && charName === "DemoProfileExile")) &&
       url.searchParams.get("overview") === "forbidden-rites" &&
       url.searchParams.get("timeMachine") === "week-2"
     ) {
@@ -1388,7 +1545,7 @@ async function appLane(ctx, lane) {
       expectEqual("watcher status", await app.evaluate(text("#watch-status")), "Reading Client.txt");
       expectEqual("top bar stays 44px single row", Math.round(await app.evaluate(`document.querySelector(".jx-top").getBoundingClientRect().height`)), 44);
       expectEqual("bottom bar stays 44px single row", Math.round(await app.evaluate(`document.querySelector(".jx-statusbar").getBoundingClientRect().height`)), 44);
-      expectEqual("boxed nav tabs with icons", await app.evaluate(count(".jx-tabs a svg")), 7);
+      expectEqual("boxed nav tabs with icons", await app.evaluate(count(".jx-tabs a svg")), 8);
       const gameData = JSON.parse(fs.readFileSync(path.join(REPO, "crates/wayofexile-core/data/poe2_data.json"), "utf8"));
       const partCount = gameData.parts.length;
       const bonusCount = gameData.stops.filter((stop) => stop.reward).length;
@@ -1424,6 +1581,15 @@ async function appLane(ctx, lane) {
       await app.evaluate(click("#jx-bonuses-all"));
       await noBanner("journey");
       noProblems("journey");
+
+      await view("stats");
+      await app.until(`${text("#rs-kpis")}.includes("XP/h") && ${text("#rs-split")}.includes("Combat")`, "Stats page renders Overview and Session breakdown");
+      expectEqual("Stats top bar stays 44px single row", Math.round(await app.evaluate(`document.querySelector(".jx-top").getBoundingClientRect().height`)), 44);
+      expectTrue("Stats loading screens card populated", (await app.evaluate(text("#rs-loads"))).includes("Loading screens"));
+      expectTrue("Stats act splits table populated", (await app.evaluate(count("#rs-acts-table tbody tr"))) >= 7);
+      expectTrue("Stats level splits table populated", (await app.evaluate(count("#rs-levels-table tbody tr"))) >= 1);
+      await shot("stats-campaign");
+      await view("journey");
     });
 
     await check("app: bundled zone and passive tree art and cached official icons show in Journey with no broken images", async () => {
@@ -1503,6 +1669,7 @@ async function appLane(ctx, lane) {
       const overlay = await readyOverlay(app, 12);
       try {
         await overlay.until(`document.querySelector('#hud [data-widget="vendor"]').hidden === true`, "vendor overlay stays hidden outside town");
+        expectEqual("xprisk overlay stays hidden outside edit mode during campaign", await overlay.evaluate(`document.querySelector('#hud [data-widget="xprisk"]').hidden`), true);
         expectEqual("no overlay widget sits in the middle of the screen", await overlay.evaluate(WIDGETS_IN_SCREEN_CENTRE), []);
 
         const focusLoss = logWriter();
@@ -1514,10 +1681,15 @@ async function appLane(ctx, lane) {
         await waitFile(() => overlayFile().editMode === true, "overlay.json records edit mode");
         await overlay.until(`document.body.hidden === false && document.body.dataset.edit === "true" && document.getElementById("edit-bar").hidden === false`, "overlay reappears in edit mode even while unfocused");
         expectEqual("vendor overlay shows in edit mode for placement", await overlay.evaluate(`document.querySelector('#hud [data-widget="vendor"]').hidden`), false);
+        expectEqual("xprisk overlay shows in edit mode with 9 segment dividers (10 segments)", await overlay.evaluate(`(() => { const n = document.querySelector('#hud [data-widget="xprisk"]'); return !n.hidden && n.querySelectorAll('.pw-xprisk-tick').length === 9; })()`), true);
         expectEqual("no overlay widget sits in the middle of the screen in edit mode, with every widget shown", await overlay.evaluate(WIDGETS_IN_SCREEN_CENTRE), []);
         expectTrue("overlay widgets are drawn", (await overlay.evaluate(count("#hud .pw-widget:not([hidden])"))) >= 2);
         expectEqual("the overlay XP widget shows the level", await overlay.evaluate(`document.querySelector('#hud [data-widget="xp"] .pw-xp-level').textContent`), "12");
         expectEqual("the overlay XP widget hides .pw-xp-lost when session XP lost is 0", await overlay.evaluate(`document.querySelector('#hud [data-widget="xp"] .pw-xp-lost')`), null);
+        await app.evaluate(`(() => { const el = document.getElementById("ov-xprisk-width"); el.value = "42"; el.dispatchEvent(new Event("input", { bubbles: true })); return true; })()`);
+        await waitFile(() => overlayFile().widgets?.xprisk?.width === 42, "overlay.json persists xprisk width");
+        await app.evaluate(`(() => { const el = document.getElementById("ov-xprisk-width"); el.value = "36"; el.dispatchEvent(new Event("input", { bubbles: true })); return true; })()`);
+        await waitFile(() => overlayFile().widgets?.xprisk?.width === 36, "overlay.json restores default xprisk width");
         await app.evaluate(click("#ov-edit"));
         await waitFile(() => overlayFile().editMode === false, "overlay.json records edit mode off");
         await overlay.until(`document.body.dataset.edit === "false" && document.body.hidden`, "the unfocused overlay hides again after leaving edit mode");
@@ -1821,6 +1993,22 @@ async function appLane(ctx, lane) {
       expectEqual("poe.ninja fetched character raw PoB once", buildSrv.requests.filter((r) => r === "GET /poe2/pob/raw/overview/code").length, 1);
 
       await app.evaluate(click("#build-btn"));
+      await app.until(`document.getElementById("builds").open`, "builds dialog opens for poe.ninja profile character import");
+      await app.evaluate(fillImport("https://poe.ninja/poe2/profile/demo-account-0001/forbiddenrites/character/DemoProfileExile?timemachine=week-2"));
+      await app.evaluate(click("#import-btn"));
+      await app.until(`!document.getElementById("builds").open && ${text("#build-btn-name")} === "DemoProfileExile - Gemling Legionnaire - Ice Nova"`, "poe.ninja profile character URL imports and activates");
+      expectEqual("poe.ninja profile URL fetched snapshot-versions", buildSrv.requests.filter((r) => r === "GET /poe2/api/data/snapshot-versions").length, 2);
+      expectEqual("poe.ninja profile URL fetched character raw PoB", buildSrv.requests.filter((r) => r === "GET /poe2/pob/raw/overview/code").length, 2);
+
+      await app.evaluate(click("#build-btn"));
+      await app.until(`document.getElementById("builds").open`, "builds dialog re-opens for poe.ninja profile cache reuse check");
+      await app.evaluate(fillImport("https://poe.ninja/poe2/builds/forbiddenrites/character/demo-account-0001/DemoProfileExile?timemachine=week-2"));
+      await app.evaluate(click("#import-btn"));
+      await app.until(`!document.getElementById("builds").open && ${text("#build-btn-name")} === "DemoProfileExile - Gemling Legionnaire - Ice Nova"`, "poe.ninja builds URL reuses cached profile character snapshot");
+      expectEqual("poe.ninja builds URL reused snapshot-versions cache", buildSrv.requests.filter((r) => r === "GET /poe2/api/data/snapshot-versions").length, 2);
+      expectEqual("poe.ninja builds URL reused character raw PoB cache", buildSrv.requests.filter((r) => r === "GET /poe2/pob/raw/overview/code").length, 2);
+
+      await app.evaluate(click("#build-btn"));
       await app.until(`document.getElementById("builds").open`, "builds dialog opens for poe.ninja PoB link import");
       await app.evaluate(fillImport("https://poe.ninja/poe2/pob/ninja-pob-1"));
       await app.evaluate(click("#import-btn"));
@@ -1853,13 +2041,13 @@ async function appLane(ctx, lane) {
       await app.until(`${text("#build-btn-name")} === "lvl 15-30 - Zip Demo"`, "leveling up auto-advances to sibling lvl 15-30 variant", 8000);
 
       await app.evaluate(click("#build-btn"));
-      await app.until(`${count("#builds-list li")} === 9`, "local, Maxroll, pobb.in, poe.ninja, and all three ZIP variants appear");
-      expectEqual("imported builds have Remove buttons only", await app.evaluate(count("#builds-list [data-remove-build]")), 7);
+      await app.until(`${count("#builds-list li")} === 10`, "local, Maxroll, pobb.in, poe.ninja builds/profile/PoB, and all three ZIP variants appear");
+      expectEqual("imported builds have Remove buttons only", await app.evaluate(count("#builds-list [data-remove-build]")), 8);
       await app.evaluate(click("#builds-list [data-remove-build]"));
       expectEqual("first Remove click arms confirmation", await app.evaluate(text("#builds-list [data-remove-build]")), "Confirm?");
-      expectEqual("first Remove click does not delete yet", await app.evaluate(count("#builds-list li")), 9);
+      expectEqual("first Remove click does not delete yet", await app.evaluate(count("#builds-list li")), 10);
       await app.evaluate(click("#builds-list [data-remove-build]"));
-      await app.until(`${count("#builds-list li")} === 8`, "second Remove click deletes the imported build");
+      await app.until(`${count("#builds-list li")} === 9`, "second Remove click deletes the imported build");
       await app.evaluate(`document.getElementById("builds").close()`);
       await noBanner("import build");
       noProblems("import build");
@@ -1911,12 +2099,27 @@ async function appLane(ctx, lane) {
       expectTrue(`timeline Time cell does not overflow vertically (saw ${JSON.stringify(timeCell)})`, timeCell && timeCell.scrollHeight <= timeCell.clientHeight + 1);
       await app.evaluate(`document.querySelector('#jx-tape [data-lane="time"] .jx-when[data-kind="now"]')?.scrollIntoView({ block: "end", inline: "center" })`);
       await shot("journey-timeline-xplost");
+      await view("stats");
+      await app.until(`${text("#rs-maps-table")}.includes("Rustbowl") && ${text("#rs-kpis")}.includes("-7.65K XP")`, "Stats endgame view shows map runs, XP lost, XP at risk, and deadliest area", 8000);
+      expectTrue("Stats endgame deadliest zone shows Rustbowl", (await app.evaluate(text("#rs-kpis"))).includes("Rustbowl"));
+      await shot("stats-endgame");
       await view("overlay");
       await setOverlayVisible(true);
       const mapOverlay = await readyOverlay(app, 15);
       try {
         await mapOverlay.until(`document.querySelector('#hud [data-widget="xp"] .pw-xp-lost') !== null`, "overlay XP widget shows .pw-xp-lost after map death", 8000);
         expectEqual("overlay XP widget shows -7.65K lost", await mapOverlay.evaluate(text('#hud [data-widget="xp"] .pw-xp-lost')), "· -7.65K lost");
+        await mapOverlay.until(`!document.querySelector('#hud [data-widget="xprisk"]').hidden`, "xprisk overlay shows outside edit mode during endgame map", 8000);
+        const riskInfo = await mapOverlay.evaluate(`(() => {
+          const root = document.querySelector('#hud [data-widget="xprisk"]');
+          const tag = root.querySelector('.pw-xprisk-tag')?.textContent?.trim() ?? "";
+          const band = root.querySelector('.pw-xprisk-band');
+          return { tag, width: band ? parseFloat(band.style.width) : null, left: band ? parseFloat(band.style.left) : null };
+        })()`);
+        expectTrue(`xprisk overlay shows capped Est. label matching bar width (saw ${JSON.stringify(riskInfo)})`, riskInfo.tag.startsWith("Est. -") && riskInfo.tag.includes("at risk") && riskInfo.tag.includes("XP") && riskInfo.width != null && riskInfo.width > 0 && riskInfo.width < 10 && riskInfo.tag.startsWith(`Est. -${Math.round(riskInfo.width)}% at risk`));
+        expectTrue(`xprisk overlay does not claim full -7.65K XP when bar is under 10% (saw ${riskInfo.tag})`, !riskInfo.tag.includes("-7.65K XP"));
+        expectEqual("xprisk overlay stays outside screen centre during endgame map", await mapOverlay.evaluate(WIDGETS_IN_SCREEN_CENTRE), []);
+        if (ctx.shots) await mapOverlay.screenshot(path.join(ctx.shots, "overlay-xprisk.png"));
         expectEqual("map death overlay problems", mapOverlay.problems, []);
       } finally {
         mapOverlay.detach();
@@ -1957,10 +2160,15 @@ async function appLane(ctx, lane) {
 
     await check("app: Gear links & crawls poe.ninja character, Tree scrubs & toggles passives, Filter inspects & writes override", async () => {
       await view("gear");
-      await app.evaluate(`(() => { const el = document.getElementById("gr-url"); el.value = "https://poe.ninja/poe2/builds/forbiddenrites/character/heygyus-0416/ResurrectForbidden?timemachine=week-2"; el.dispatchEvent(new Event("input", { bubbles: true })); return true; })()`);
+      await app.evaluate(`(() => { const el = document.getElementById("gr-url"); el.value = "https://poe.ninja/poe2/profile/demo-account-0001/forbiddenrites/character/NotOnLadder"; el.dispatchEvent(new Event("input", { bubbles: true })); return true; })()`);
       await app.evaluate(click("#gr-link-btn"));
-      await app.until(`!document.getElementById("gr-summary").hidden && document.querySelectorAll("#gr-items .gr-card").length >= 1`, "poe.ninja character links and renders equipped gear", 10_000);
-      expectTrue("Gear badge shows character name", (await app.evaluate(text("#gr-badge"))).includes("ResurrectForbidden"));
+      await app.until(`!document.getElementById("gr-status").hidden && ${text("#gr-status")}.includes("poe.ninja/poe2/pob/<id>")`, "404 on personal profile character suggests poe.ninja/poe2/pob/<id> fallback", 10_000);
+      expectTrue("404 hint explains missing public ladder snapshot", (await app.evaluate(text("#gr-status"))).includes("no public ladder snapshot"));
+
+      await app.evaluate(`(() => { const el = document.getElementById("gr-url"); el.value = "https://poe.ninja/poe2/profile/demo-account-0001/forbiddenrites/character/DemoProfileExile?timemachine=week-2"; el.dispatchEvent(new Event("input", { bubbles: true })); return true; })()`);
+      await app.evaluate(click("#gr-link-btn"));
+      await app.until(`!document.getElementById("gr-summary").hidden && document.querySelectorAll("#gr-items .gr-card").length >= 1`, "poe.ninja profile character links and renders equipped gear", 10_000);
+      expectTrue("Gear badge shows character name", (await app.evaluate(text("#gr-badge"))).includes("DemoProfileExile"));
       expectTrue("Gear renders equipped skills", (await app.evaluate(count("#gr-skills .gr-skill"))) >= 1);
       await shot("gear");
 
@@ -1988,6 +2196,15 @@ async function appLane(ctx, lane) {
       await shot("filter");
 
       await view("gear");
+      await app.evaluate(click("#gr-change-btn"));
+      await app.until(`!document.getElementById("gr-link-form").hidden`, "Change link opens Gear URL form");
+      await app.evaluate(`(() => { const el = document.getElementById("gr-url"); el.value = "https://poe.ninja/poe2/pob/ninja-pob-1"; el.dispatchEvent(new Event("input", { bubbles: true })); return true; })()`);
+      await app.evaluate(click("#gr-link-btn"));
+      await app.until(`document.getElementById("gr-link-form").hidden && ${text("#gr-summary")}.includes("Stormweaver")`, "poe.ninja PoB link updates Gear snapshot", 10_000);
+      const pobSummary = await app.evaluate(text("#gr-summary .gr-char-meta span"));
+      expectTrue(`poe.ninja PoB summary has no stray separators (saw ${pobSummary})`, !pobSummary.startsWith("·") && !pobSummary.includes("·  ·") && !pobSummary.includes("··"));
+      expectTrue("poe.ninja PoB link renders equipped gear", (await app.evaluate(count("#gr-items .gr-card"))) >= 1);
+      expectTrue("poe.ninja PoB link renders equipped skills", (await app.evaluate(count("#gr-skills .gr-skill"))) >= 1);
       await app.evaluate(click("#gr-unlink-btn"));
       await app.until(`document.getElementById("gr-summary").hidden === true`, "Unlink clears linked poe.ninja character");
 

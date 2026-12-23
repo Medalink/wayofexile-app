@@ -137,6 +137,7 @@ export function supportNames(step) {
 export const WIDGETS = [
   { id: "where", label: "Zone & objective" },
   { id: "xp", label: "Level, XP/hr & safe band" },
+  { id: "xprisk", label: "XP at risk (PoE bar)" },
   { id: "donow", label: "Due build steps" },
   { id: "gems", label: "Gems" },
   { id: "gear", label: "Gear" },
@@ -151,7 +152,8 @@ export const MOMENT_WIDGETS = new Set(["passive", "bonus", "trial"]);
 
 const DEFAULT_POSITIONS = {
   where: { x: 1, y: 9 },
-  xp: { x: 50, y: 98.2 },
+  xp: { x: 50, y: 94.5 },
+  xprisk: { x: 50, y: 99.6, width: 36 },
   donow: { x: 1, y: 12 },
   gems: { x: 0.5, y: 74 },
   gear: { x: 99.5, y: 72 },
@@ -165,6 +167,7 @@ const DEFAULT_POSITIONS = {
 const TOP_STRIP_POSITIONS = {
   where: { x: 30, y: 1 },
   xp: { x: 50, y: 8 },
+  xprisk: { x: 50, y: 99.6, width: 36 },
   donow: { x: 1, y: 12 },
   gems: { x: 0.5, y: 74 },
   gear: { x: 99.5, y: 72 },
@@ -176,10 +179,10 @@ const TOP_STRIP_POSITIONS = {
 };
 
 export const PRESETS = {
-  edges: { label: "Edges (Default)", opacity: 0, positions: DEFAULT_POSITIONS, widgets: { where: false, xp: true, donow: false, gems: true, gear: true, item: true, vendor: true, passive: true, bonus: true, trial: true } },
-  top: { label: "Top Strip", opacity: 35, positions: TOP_STRIP_POSITIONS, widgets: { where: true, xp: true, donow: false, gems: false, gear: false, item: false, vendor: true, passive: true, bonus: true, trial: true } },
-  minimal: { label: "Minimal", opacity: 25, positions: DEFAULT_POSITIONS, widgets: { where: true, xp: true, donow: false, gems: false, gear: false, item: false, vendor: false, passive: true, bonus: false, trial: false } },
-  ghost: { label: "Transparent Text", opacity: 0, positions: DEFAULT_POSITIONS, widgets: { where: true, xp: true, donow: true, gems: true, gear: false, item: false, vendor: true, passive: true, bonus: true, trial: true } },
+  edges: { label: "Edges (Default)", opacity: 0, positions: DEFAULT_POSITIONS, widgets: { where: false, xp: true, xprisk: true, donow: false, gems: true, gear: true, item: true, vendor: true, passive: true, bonus: true, trial: true } },
+  top: { label: "Top Strip", opacity: 35, positions: TOP_STRIP_POSITIONS, widgets: { where: true, xp: true, xprisk: true, donow: false, gems: false, gear: false, item: false, vendor: true, passive: true, bonus: true, trial: true } },
+  minimal: { label: "Minimal", opacity: 25, positions: DEFAULT_POSITIONS, widgets: { where: true, xp: true, xprisk: true, donow: false, gems: false, gear: false, item: false, vendor: false, passive: true, bonus: false, trial: false } },
+  ghost: { label: "Transparent Text", opacity: 0, positions: DEFAULT_POSITIONS, widgets: { where: true, xp: true, xprisk: true, donow: true, gems: true, gear: false, item: false, vendor: true, passive: true, bonus: true, trial: true } },
 };
 
 export function applyPreset(config, key) {
@@ -187,7 +190,11 @@ export function applyPreset(config, key) {
   const positions = preset.positions ?? DEFAULT_POSITIONS;
   const widgets = {};
   for (const { id } of WIDGETS) {
-    widgets[id] = { ...config.widgets?.[id], ...positions[id], enabled: preset.widgets[id] };
+    const pos = positions[id];
+    const next = { ...config.widgets?.[id], x: pos.x, y: pos.y, enabled: preset.widgets[id] };
+    if (pos.width != null) next.width = pos.width;
+    else delete next.width;
+    widgets[id] = next;
   }
   return { ...config, opacity: preset.opacity, widgets };
 }
@@ -515,7 +522,88 @@ const passiveContent = () => [row("Shows your next passive when you level up")];
 const bonusContent = () => [row("Shows the campaign bonus when you enter its zone")];
 const trialContent = () => [row("Shows open Trials of Ascendancy in town until you ascend")];
 
-const CONTENT = { where: whereContent, xp: xpContent, donow: donowContent, gems: gemsContent, gear: gearContent, item: itemContent, vendor: vendorContent, passive: passiveContent, bonus: bonusContent, trial: trialContent };
+const round2 = (value) => Math.round(value * 100) / 100;
+
+export const XPRISK_WIDTH_MIN = 15;
+export const XPRISK_WIDTH_MAX = 75;
+
+export function clampXpriskWidth(width, anchorX = 50) {
+  const x = finite(anchorX) ? anchorX : 50;
+  const max = Math.min(XPRISK_WIDTH_MAX, Math.max(XPRISK_WIDTH_MIN, 2 * Math.min(x, 100 - x)));
+  return round2(Math.min(max, Math.max(XPRISK_WIDTH_MIN, Number(width))));
+}
+
+function xpriskContent(snap) {
+  const run = snap?.run ?? {};
+  const edit = Boolean(snap?.overlay?.editMode);
+  const penaltyPct = finite(run.deathXpPenaltyPct) ? run.deathXpPenaltyPct : 0;
+  const atRisk = finite(run.stats?.deathXpAtRisk) ? run.stats.deathXpAtRisk : 0;
+  const needed = finite(run.xpNeededInLevel) ? run.xpNeededInLevel : 0;
+  const have = finite(run.projectedXpInLevel) ? run.projectedXpInLevel : null;
+  const hasProjected = needed > 0 && have != null;
+  const progress = hasProjected ? Math.min(1, Math.max(0, have / needed)) : null;
+  const riskFrac = penaltyPct > 0 ? Math.min(1, penaltyPct / 100) : (edit ? 0.1 : 0);
+
+  let tagText;
+  let tagTone = "danger";
+  if (edit && penaltyPct === 0) {
+    tagText = "PoE2 XP bar align · 10% = 1 segment · drag edges for width";
+    tagTone = "align";
+  } else if (hasProjected && progress === 0) {
+    tagText = "0% floor · next death loses 0 XP";
+    tagTone = "safe";
+  } else if (hasProjected) {
+    const effectiveRiskFrac = Math.min(progress, riskFrac);
+    const effectivePct = Math.round(effectiveRiskFrac * 100);
+    const effectiveXp = atRisk > 0 ? Math.min(atRisk, Math.round(have)) : 0;
+    const farmingSecs = effectiveXp > 0 && finite(run.xpPerHour) && run.xpPerHour > 0
+      ? Math.round((effectiveXp * 3600) / run.xpPerHour)
+      : 0;
+    const detail = effectiveXp > 0
+      ? ` (-${compact(effectiveXp)} XP${farmingSecs > 0 ? ` · ~${duration(farmingSecs)}` : ""})`
+      : "";
+    tagText = `Est. -${effectivePct}% at risk${detail}`;
+  } else {
+    tagText = atRisk > 0
+      ? `1 segment at risk · -${compact(atRisk)} XP (-${penaltyPct}%)`
+      : `1 segment at risk · -${penaltyPct}% XP`;
+  }
+
+  let band = null;
+  if (penaltyPct > 0 && hasProjected && progress > 0) {
+    const left = Math.max(0, progress - riskFrac) * 100;
+    const width = Math.min(progress, riskFrac) * 100;
+    band = h("span", {
+      class: "pw-xprisk-band",
+      dataset: { mode: "slice" },
+      style: { left: `${left}%`, width: `${width}%` },
+    });
+  } else if (edit || (!hasProjected && riskFrac > 0)) {
+    const left = edit && penaltyPct === 0 ? 50 : 90;
+    band = h("span", {
+      class: "pw-xprisk-band",
+      dataset: { mode: "caliper" },
+      style: { left: `${left}%`, width: "10%" },
+    });
+  }
+
+  const ticks = Array.from({ length: 9 }, (_, i) => h("i", {
+    class: "pw-xprisk-tick",
+    style: { left: `${(i + 1) * 10}%` },
+  }));
+
+  return [
+    h("div", { class: "pw-xprisk", dataset: { align: String(edit && penaltyPct === 0) } },
+      h("div", { class: "pw-xprisk-tag", dataset: { tone: tagTone } }, tagText),
+      h("div", { class: "pw-xprisk-track", "aria-hidden": "true" },
+        ...ticks,
+        band,
+        h("span", { class: "pw-xprisk-handle", dataset: { side: "left" }, title: "Drag to resize width" }),
+        h("span", { class: "pw-xprisk-handle", dataset: { side: "right" }, title: "Drag to resize width" }))),
+  ];
+}
+
+const CONTENT = { where: whereContent, xp: xpContent, xprisk: xpriskContent, donow: donowContent, gems: gemsContent, gear: gearContent, item: itemContent, vendor: vendorContent, passive: passiveContent, bonus: bonusContent, trial: trialContent };
 
 export function widgetContent(id, snap, game) {
   return CONTENT[id](snap, game).filter(Boolean);
@@ -532,13 +620,14 @@ export function fillWidget(node, id, snap, game) {
 export function placeWidgetNode(node, widget) {
   node.style.setProperty("--x", widget.x);
   node.style.setProperty("--y", widget.y);
+  if (finite(widget?.width)) node.style.setProperty("--w", String(widget.width));
+  else node.style.removeProperty("--w");
 }
 
-const ANCHORS = { xp: { x: 0.5, y: 1 }, gems: { x: 0, y: 1 }, gear: { x: 1, y: 1 }, vendor: { x: 1, y: 0 }, passive: { x: 1, y: 0 } };
+const ANCHORS = { xp: { x: 0.5, y: 1 }, xprisk: { x: 0.5, y: 1 }, gems: { x: 0, y: 1 }, gear: { x: 1, y: 1 }, vendor: { x: 1, y: 0 }, passive: { x: 1, y: 0 } };
 const anchorOf = (id) => ANCHORS[id] ?? { x: 0, y: 0 };
 
 const GRID_PX = 20;
-const round2 = (value) => Math.round(value * 100) / 100;
 
 export function attachDrag(container, { canDrag, reference, snapOn, onCommit }) {
   let active = null;
@@ -549,15 +638,44 @@ export function attachDrag(container, { canDrag, reference, snapOn, onCommit }) 
     event.preventDefault();
     const box = container.getBoundingClientRect();
     const rect = node.getBoundingClientRect();
-    active = { node, id: node.dataset.widget, dx: event.clientX - rect.left, dy: event.clientY - rect.top, box, w: rect.width, h: rect.height, x: null, y: null };
+    const handle = event.target.closest?.(".pw-xprisk-handle");
+    if (handle) {
+      const centerPx = rect.left + rect.width / 2;
+      const origX = Number(node.style.getPropertyValue("--x"));
+      const origY = Number(node.style.getPropertyValue("--y"));
+      active = {
+        mode: "resize",
+        node,
+        id: node.dataset.widget,
+        box,
+        centerPx,
+        origX: Number.isFinite(origX) ? origX : 50,
+        origY: Number.isFinite(origY) ? origY : 99.6,
+        width: null,
+      };
+    } else {
+      active = { mode: "move", node, id: node.dataset.widget, dx: event.clientX - rect.left, dy: event.clientY - rect.top, box, w: rect.width, h: rect.height, x: null, y: null };
+    }
     node.setPointerCapture(event.pointerId);
     node.dataset.dragging = "";
   });
 
   container.addEventListener("pointermove", (event) => {
     if (!active || event.target.closest?.(".pw-widget") !== active.node) return;
-    const { box, w, h: height } = active;
+    const { box } = active;
     const ref = reference();
+    if (active.mode === "resize") {
+      const halfPx = Math.abs(event.clientX - active.centerPx);
+      let width = ((halfPx * 2) / box.width) * 100;
+      if (snapOn()) {
+        width = (Math.round(((width / 100) * ref.w) / GRID_PX) * GRID_PX * 100) / ref.w;
+      }
+      width = clampXpriskWidth(width, active.origX);
+      active.width = width;
+      active.node.style.setProperty("--w", String(width));
+      return;
+    }
+    const { w, h: height } = active;
     let px = event.clientX - active.dx - box.left;
     let py = event.clientY - active.dy - box.top;
     let x = (px / box.width) * 100;
@@ -571,7 +689,7 @@ export function attachDrag(container, { canDrag, reference, snapOn, onCommit }) 
     y = round2(Math.min(Math.max(y, 0), Math.max(0, 100 - (height / box.height) * 100)) + (height / box.height) * 100 * anchor.y);
     active.x = x;
     active.y = y;
-    placeWidgetNode(active.node, { x, y });
+    placeWidgetNode(active.node, { x, y, width: active.id === "xprisk" ? Number(active.node.style.getPropertyValue("--w")) || undefined : undefined });
   });
 
   const finish = (event) => {
@@ -579,7 +697,10 @@ export function attachDrag(container, { canDrag, reference, snapOn, onCommit }) 
     const done = active;
     active = null;
     delete done.node.dataset.dragging;
-    if (event.type === "pointerup" && done.x != null) onCommit(done.id, done.x, done.y);
+    if (event.type === "pointerup") {
+      if (done.mode === "resize" && done.width != null) onCommit(done.id, done.origX, done.origY, done.width);
+      else if (done.x != null) onCommit(done.id, done.x, done.y);
+    }
   };
   container.addEventListener("pointerup", finish);
   container.addEventListener("pointercancel", finish);

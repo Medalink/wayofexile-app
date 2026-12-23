@@ -52,7 +52,7 @@ const drag = attachDrag(hud, {
   canDrag: () => Boolean(cfg?.editMode),
   reference: () => ({ w: window.innerWidth, h: window.innerHeight }),
   snapOn: () => Boolean(cfg?.snapGrid),
-  onCommit: (id, x, y) => save(withWidget(cfg, id, { x, y })),
+  onCommit: (id, x, y, width) => save(withWidget(cfg, id, width != null ? { x, y, width } : { x, y })),
 });
 
 function report(cmd, err) {
@@ -436,7 +436,8 @@ function render() {
       continue;
     }
     const townAllowed = widget.id !== "vendor" || Boolean(cfg.editMode) || cfg.vendorTownOnly === false || Boolean(snap?.run?.inTown);
-    const shown = Boolean(state?.enabled) && townAllowed;
+    const riskAllowed = widget.id !== "xprisk" || Boolean(cfg.editMode) || (snap?.run?.deathXpPenaltyPct ?? 0) > 0;
+    const shown = Boolean(state?.enabled) && townAllowed && riskAllowed;
     node.hidden = !shown;
     if (!shown) continue;
     if (!drag.isDragging(widget.id)) placeWidgetNode(node, state);

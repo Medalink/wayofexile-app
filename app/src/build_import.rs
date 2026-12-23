@@ -34,6 +34,8 @@ const MAX_REDIRECTS: usize = 3;
 const MAX_HTML_BYTES: usize = 6 * 1024 * 1024;
 const MAX_JSON_BYTES: usize = 4 * 1024 * 1024;
 const MAX_POB_RAW_BYTES: usize = 2 * 1024 * 1024;
+const NOT_FOUND_MSG: &str = "Build not found at that URL (HTTP 404).";
+const POENINJA_LADDER_404_MSG: &str = "poe.ninja had no public ladder snapshot for that character (HTTP 404). For personal profile characters not on the ladder, click Share on poe.ninja and paste the poe.ninja/poe2/pob/<id> link here.";
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "status", rename_all = "camelCase")]
@@ -135,7 +137,7 @@ async fn fetch_text(origin: &str, path: &str, cap: usize) -> Result<String, Stri
             );
         }
         if status.as_u16() == 404 {
-            return Err("Build not found at that URL (HTTP 404).".to_owned());
+            return Err(NOT_FOUND_MSG.to_owned());
         }
         if status.as_u16() == 429 {
             return Err("Rate limited by that site. Wait a moment and try again.".to_owned());
@@ -315,17 +317,30 @@ async fn load_poeninja_character_xml(
         raw_path.push_str("&timeMachine=");
         raw_path.push_str(&import::percent_encode_query(tm));
     }
-    let raw = fetch_text(&base, &raw_path, MAX_POB_RAW_BYTES).await?;
+    let raw = fetch_text(&base, &raw_path, MAX_POB_RAW_BYTES)
+        .await
+        .map_err(|err| {
+            if err == NOT_FOUND_MSG {
+                POENINJA_LADDER_404_MSG.to_owned()
+            } else {
+                err
+            }
+        })?;
     let xml = import::decode_pob_code(&raw).map_err(text)?;
     let _ = store::write_atomic(&cache_path, xml.as_bytes());
     prune_cache(&dir);
     Ok(xml)
 }
 
-async fn load_poeninja_pob_xml(workspace: &Workspace, id: &str) -> Result<String, String> {
+async fn load_poeninja_pob_xml(
+    workspace: &Workspace,
+    id: &str,
+    force: bool,
+) -> Result<String, String> {
     let dir = cache_dir(workspace);
     let cache_path = dir.join(format!("poeninja-pob-{}.xml", builds::short_hash(id)));
-    if cache_fresh(&cache_path)
+    if !force
+        && cache_fresh(&cache_path)
         && let Ok(cached) = fs::read_to_string(&cache_path)
         && !cached.trim().is_empty()
     {
@@ -435,7 +450,7 @@ pub async fn run(
             finish_imported(app, build)
         }
         ImportSource::PoeNinjaPobUrl { id, .. } => {
-            let xml = load_poeninja_pob_xml(&workspace, &id).await?;
+            let xml = load_poeninja_pob_xml(&workspace, &id, false).await?;
             let key = format!("poeninja-pob:{id}");
             let build = workspace
                 .import_pob_xml(&xml, name.as_deref(), Some(&key))
@@ -486,33 +501,53 @@ pub async fn crawl_poeninja_character(
     only_if_url_matches: Option<String>,
 ) -> Result<AppSnapshot, String> {
     let source = import::classify_source(&raw_url).map_err(text)?;
-    let ImportSource::PoeNinjaCharacterUrl {
-        league,
-        account,
-        name,
-        time_machine,
-        url,
-    } = source
-    else {
-        return Err(
-            "Paste a poe.ninja PoE2 character URL (https://poe.ninja/poe2/builds/<league>/character/<account>/<name>)."
-                .to_owned(),
-        );
-    };
     let workspace = app.state::<Workspace>();
     let char_key = workspace.active_character_key().map_err(text)?;
-    crawl_poeninja_for_key(
-        app,
-        char_key,
-        league,
-        account,
-        name,
-        time_machine,
-        url,
-        force,
-        only_if_url_matches,
-    )
-    .await
+    match source {
+        ImportSource::PoeNinjaCharacterUrl {
+            league,
+            account,
+            name,
+            time_machine,
+            url,
+        } => {
+            crawl_poeninja_for_key(
+                app,
+                char_key,
+                league,
+                account,
+                name,
+                time_machine,
+                url,
+                force,
+                only_if_url_matches,
+            )
+            .await
+        }
+        ImportSource::PoeNinjaPobUrl { id, url } => {
+            if char_key == "_default" {
+                return Err(
+                    "Select or load a character before linking a poe.ninja PoB link in Gear (or import it as a build in Choose a build)."
+                        .to_owned(),
+                );
+            }
+            let xml = load_poeninja_pob_xml(&workspace, &id, force).await?;
+            save_poeninja_snapshot(
+                app,
+                &char_key,
+                &xml,
+                &url,
+                "",
+                "",
+                &char_key,
+                only_if_url_matches.as_deref(),
+            )
+        }
+        _ => Err(
+            "Paste a poe.ninja PoE2 character URL (https://poe.ninja/poe2/profile/<account>/<league>/character/<name> or https://poe.ninja/poe2/builds/<league>/character/<account>/<name>) or PoB link (https://poe.ninja/poe2/pob/<id>)."
+                .to_owned(),
+        ),
+    }
 }
 
 #[allow(
@@ -540,23 +575,50 @@ async fn crawl_poeninja_for_key(
         force,
     )
     .await?;
+    save_poeninja_snapshot(
+        app,
+        &char_key,
+        &xml,
+        &url,
+        &league,
+        &account,
+        &name,
+        only_if_url_matches.as_deref(),
+    )
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal helper carries snapshot metadata and target character key"
+)]
+fn save_poeninja_snapshot(
+    app: &AppHandle,
+    char_key: &str,
+    xml: &str,
+    url: &str,
+    league: &str,
+    account: &str,
+    character_name: &str,
+    only_if_url_matches: Option<&str>,
+) -> Result<AppSnapshot, String> {
+    let workspace = app.state::<Workspace>();
     let active_build = workspace.active_build().ok().flatten();
     let meta = import::PoeNinjaCharacterMeta {
-        url: &url,
-        league: &league,
-        account: &account,
-        character_name: &name,
+        url,
+        league,
+        account,
+        character_name,
         fetched_ts_ms: now_epoch_ms(),
     };
     let linked = import::parse_poeninja_character_snapshot(
         workspace.game(),
-        &xml,
+        xml,
         &meta,
         active_build.as_ref(),
     )
     .map_err(text)?;
     let saved = workspace
-        .save_linked_character(&char_key, linked, only_if_url_matches.as_deref())
+        .save_linked_character(char_key, linked, only_if_url_matches)
         .map_err(text)?;
     if saved {
         publish(app)

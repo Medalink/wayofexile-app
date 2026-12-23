@@ -356,6 +356,58 @@ pub struct MapRun {
     pub active: bool,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AreaDeathSummary {
+    pub area_name: String,
+    pub deaths: u32,
+    pub xp_lost: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ActSplit {
+    pub name: String,
+    pub secs: u64,
+    pub deaths: u32,
+    pub areas_visited: u32,
+    pub areas_total: u32,
+    pub active: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct RunStats {
+    pub league: Option<String>,
+    pub kills: Option<u64>,
+    pub session_kills: Option<u64>,
+    pub played_text: Option<String>,
+    pub monsters_remaining: Option<u32>,
+    pub session_count: u32,
+    pub total_active_secs: u64,
+    pub levels_gained_session: u32,
+    pub session_combat_secs: u64,
+    pub session_town_secs: u64,
+    pub session_unfocused_secs: u64,
+    pub load_count: u32,
+    pub load_avg_secs: Option<f64>,
+    pub load_max_secs: Option<f64>,
+    pub load_max_area: Option<String>,
+    pub death_xp_at_risk: u64,
+    pub death_farming_secs_lost: Option<u64>,
+    pub secs_since_last_death: Option<u64>,
+    pub deadliest_area: Option<AreaDeathSummary>,
+    pub session_maps_completed: u32,
+    pub maps_per_hour: Option<f64>,
+    pub map_fastest_secs: Option<u64>,
+    pub map_slowest_secs: Option<u64>,
+    pub map_avg_tier: Option<f64>,
+    pub map_total_portals: u32,
+    pub map_deathless_streak: u32,
+    pub map_best_deathless_streak: u32,
+    pub act_splits: Vec<ActSplit>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunState {
@@ -419,6 +471,8 @@ pub struct RunState {
     pub maps_completed: u32,
     #[serde(default)]
     pub map_avg_secs: Option<u64>,
+    #[serde(default)]
+    pub stats: RunStats,
     pub allocated_passive_ids: Vec<String>,
     pub recent_log: Vec<RecentLogLine>,
 }
@@ -723,7 +777,7 @@ pub struct OverlayHotkeys {
     pub copy_vendor: Option<String>,
 }
 
-pub const OVERLAY_LAYOUT: u8 = 3;
+pub const OVERLAY_LAYOUT: u8 = 4;
 const DESIGN_HEIGHT: f64 = 1440.0;
 const FONT_SCALE_STEP: f64 = 5.0;
 const FONT_SCALE_RANGE: (f64, f64) = (75.0, 150.0);
@@ -763,7 +817,7 @@ impl OverlayConfig {
             if reset {
                 saved.x = placement.x;
                 saved.y = placement.y;
-                saved.width = None;
+                saved.width = placement.width;
             }
         }
         self.layout = OVERLAY_LAYOUT;
@@ -790,27 +844,28 @@ impl OverlayConfig {
 impl Default for OverlayConfig {
     fn default() -> Self {
         let placements = [
-            ("where", 1.0, 9.0),
-            ("xp", 50.0, 98.2),
-            ("donow", 1.0, 12.0),
-            ("gems", 0.5, 74.0),
-            ("gear", 99.5, 72.0),
-            ("item", 0.5, 30.0),
-            ("vendor", 88.5, 2.0),
-            ("passive", 88.5, 8.5),
-            ("bonus", 0.5, 14.0),
-            ("trial", 0.5, 22.0),
+            ("where", 1.0, 9.0, None),
+            ("xp", 50.0, 94.5, None),
+            ("xprisk", 50.0, 99.6, Some(36.0)),
+            ("donow", 1.0, 12.0, None),
+            ("gems", 0.5, 74.0, None),
+            ("gear", 99.5, 72.0, None),
+            ("item", 0.5, 30.0, None),
+            ("vendor", 88.5, 2.0, None),
+            ("passive", 88.5, 8.5, None),
+            ("bonus", 0.5, 14.0, None),
+            ("trial", 0.5, 22.0, None),
         ];
         let widgets = placements
             .into_iter()
-            .map(|(id, x, y)| {
+            .map(|(id, x, y, width)| {
                 (
                     id.to_owned(),
                     WidgetPlacement {
                         enabled: !matches!(id, "where" | "donow"),
                         x,
                         y,
-                        width: None,
+                        width,
                         ignore_clicks: None,
                     },
                 )

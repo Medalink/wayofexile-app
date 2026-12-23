@@ -212,6 +212,59 @@ fn extract_query_param(query: &str, wanted_lower: &str) -> Option<String> {
     None
 }
 
+fn parse_poeninja_character(
+    league: &str,
+    raw_account: &str,
+    raw_name: &str,
+    query: Option<&str>,
+    profile_path: bool,
+) -> Result<ImportSource> {
+    let Some(account) = percent_decode_segment(raw_account) else {
+        return Err(Error::message("Invalid account name in poe.ninja URL."));
+    };
+    let Some(name) = percent_decode_segment(raw_name) else {
+        return Err(Error::message("Invalid character name in poe.ninja URL."));
+    };
+    let time_machine = match query.and_then(|q| {
+        extract_query_param(q, "timemachine").or_else(|| extract_query_param(q, "time-machine"))
+    }) {
+        Some(raw_tm) => {
+            let Some(tm) =
+                percent_decode_segment(&raw_tm).filter(|value| valid_token(value, 1, 40))
+            else {
+                return Err(Error::message(
+                    "Invalid timemachine parameter in poe.ninja URL.",
+                ));
+            };
+            Some(tm)
+        }
+        None => None,
+    };
+    let league_lower = league.to_ascii_lowercase();
+    let encoded_account = percent_encode_query(&account);
+    let encoded_name = percent_encode_query(&name);
+    let mut url = if profile_path {
+        format!(
+            "https://poe.ninja/poe2/profile/{encoded_account}/{league_lower}/character/{encoded_name}"
+        )
+    } else {
+        format!(
+            "https://poe.ninja/poe2/builds/{league_lower}/character/{encoded_account}/{encoded_name}"
+        )
+    };
+    if let Some(ref tm) = time_machine {
+        url.push_str("?timemachine=");
+        url.push_str(tm);
+    }
+    Ok(ImportSource::PoeNinjaCharacterUrl {
+        league: league_lower,
+        account,
+        name,
+        time_machine,
+        url,
+    })
+}
+
 pub fn parse_poeninja_snapshot_name(raw_json: &str, league: &str) -> Result<String> {
     let entries: Vec<Value> = serde_json::from_str(raw_json)
         .map_err(|err| Error::json("parsing poe.ninja snapshot versions", err))?;
@@ -318,45 +371,26 @@ pub fn classify_source(input: &str) -> Result<ImportSource> {
                         && char_seg.eq_ignore_ascii_case("character")
                         && valid_token(league, 1, 80) =>
                 {
-                    let Some(account) = percent_decode_segment(raw_account) else {
-                        return Err(Error::message("Invalid account name in poe.ninja URL."));
-                    };
-                    let Some(name) = percent_decode_segment(raw_name) else {
-                        return Err(Error::message("Invalid character name in poe.ninja URL."));
-                    };
-                    let time_machine = match query.as_deref().and_then(|q| {
-                        extract_query_param(q, "timemachine")
-                            .or_else(|| extract_query_param(q, "time-machine"))
-                    }) {
-                        Some(raw_tm) => {
-                            let Some(tm) = percent_decode_segment(&raw_tm)
-                                .filter(|value| valid_token(value, 1, 40))
-                            else {
-                                return Err(Error::message(
-                                    "Invalid timemachine parameter in poe.ninja URL.",
-                                ));
-                            };
-                            Some(tm)
-                        }
-                        None => None,
-                    };
-                    let league_lower = league.to_ascii_lowercase();
-                    let mut url = format!(
-                        "https://poe.ninja/poe2/builds/{league_lower}/character/{}/{}",
-                        percent_encode_query(&account),
-                        percent_encode_query(&name)
+                    return parse_poeninja_character(
+                        league,
+                        raw_account,
+                        raw_name,
+                        query.as_deref(),
+                        false,
                     );
-                    if let Some(ref tm) = time_machine {
-                        url.push_str("?timemachine=");
-                        url.push_str(tm);
-                    }
-                    return Ok(ImportSource::PoeNinjaCharacterUrl {
-                        league: league_lower,
-                        account,
-                        name,
-                        time_machine,
-                        url,
-                    });
+                }
+                [profile_seg, raw_account, league, char_seg, raw_name, ..]
+                    if profile_seg.eq_ignore_ascii_case("profile")
+                        && char_seg.eq_ignore_ascii_case("character")
+                        && valid_token(league, 1, 80) =>
+                {
+                    return parse_poeninja_character(
+                        league,
+                        raw_account,
+                        raw_name,
+                        query.as_deref(),
+                        true,
+                    );
                 }
                 [pob_seg, id] if pob_seg.eq_ignore_ascii_case("pob") && valid_token(id, 3, 64) => {
                     let id = (*id).to_owned();
@@ -374,7 +408,7 @@ pub fn classify_source(input: &str) -> Result<ImportSource> {
                 }
                 _ => {
                     return Err(Error::message(
-                        "Use a poe.ninja PoE2 character URL (poe.ninja/poe2/builds/<league>/character/<account>/<name>) or PoB link (poe.ninja/poe2/pob/<id>).",
+                        "Use a poe.ninja PoE2 character URL (poe.ninja/poe2/profile/<account>/<league>/character/<name> or poe.ninja/poe2/builds/<league>/character/<account>/<name>) or PoB link (poe.ninja/poe2/pob/<id>).",
                     ));
                 }
             }

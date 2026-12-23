@@ -3,9 +3,10 @@ use std::path::Path;
 
 use crate::game_data::{GameData, Stop, safe_band, xp_penalty_pct};
 use crate::model::{
-    AscensionTrial, CampaignBonus, CampaignBonusStatus, CharacterProfile, ChatCommandKind,
-    LevelSource, LevelTime, LogEvent, LogEventKind, MapRun, PartyMember, ProgressState,
-    RecentLogLine, RunState, UnmatchedLine, VettingReport, VettingSignal,
+    ActSplit, AreaDeathSummary, AscensionTrial, CampaignBonus, CampaignBonusStatus,
+    CharacterProfile, ChatCommandKind, LevelSource, LevelTime, LogEvent, LogEventKind, MapRun,
+    PartyMember, ProgressState, RecentLogLine, RunState, RunStats, UnmatchedLine, VettingReport,
+    VettingSignal,
 };
 
 const STALE_TAIL_MS: i64 = 30 * 60 * 1000;
@@ -148,7 +149,104 @@ struct DeathRecord {
     session_id: u32,
     level_epoch: u32,
     level_active_ms: i64,
+    total_active_ms_at_death: i64,
     map_seq: Option<u32>,
+    area_name: Option<String>,
+    area_part: Option<String>,
+}
+
+#[derive(Default)]
+struct SessionStats {
+    combat_ms: i64,
+    town_ms: i64,
+    unfocused_ms: i64,
+    levels_gained: u32,
+    load_count: u32,
+    load_max_secs: f64,
+    load_max_area: Option<String>,
+    first_kills: Option<u64>,
+    latest_kills: Option<u64>,
+    kills_samples: u32,
+    maps_completed: u32,
+    monsters_remaining: Option<u32>,
+}
+
+struct CompletedMapSummary {
+    seq: u32,
+    secs: u64,
+    tier: u8,
+    portals: u32,
+    deaths: u32,
+}
+
+#[derive(Default)]
+struct MapRollups {
+    count: u32,
+    secs_sum: u64,
+    fastest_secs: Option<u64>,
+    slowest_secs: Option<u64>,
+    avg_tier: Option<f64>,
+    total_portals: u32,
+    deathless_streak: u32,
+    best_deathless_streak: u32,
+}
+
+fn compute_map_rollups(maps: &[CompletedMapSummary]) -> MapRollups {
+    let mut rollups = MapRollups {
+        count: maps.len() as u32,
+        ..MapRollups::default()
+    };
+    let mut tier_sum = 0_u64;
+    for map in maps {
+        rollups.secs_sum = rollups.secs_sum.saturating_add(map.secs);
+        rollups.fastest_secs = Some(
+            rollups
+                .fastest_secs
+                .map_or(map.secs, |best| best.min(map.secs)),
+        );
+        rollups.slowest_secs = Some(
+            rollups
+                .slowest_secs
+                .map_or(map.secs, |worst| worst.max(map.secs)),
+        );
+        tier_sum = tier_sum.saturating_add(u64::from(map.tier));
+        rollups.total_portals = rollups.total_portals.saturating_add(map.portals);
+        if map.deaths == 0 {
+            rollups.deathless_streak = rollups.deathless_streak.saturating_add(1);
+            rollups.best_deathless_streak =
+                rollups.best_deathless_streak.max(rollups.deathless_streak);
+        } else {
+            rollups.deathless_streak = 0;
+        }
+    }
+    if rollups.count > 0 {
+        rollups.avg_tier = Some((tier_sum as f64 / f64::from(rollups.count) * 10.0).round() / 10.0);
+    }
+    rollups
+}
+
+#[derive(Default)]
+struct PendingSessionCharStats {
+    active_ms: i64,
+    act_active_ms: HashMap<String, i64>,
+    session_id: Option<u32>,
+    kills: Option<u64>,
+    played_text: Option<String>,
+    completed_maps: Vec<(u32, MapRun)>,
+    visited_map_tiers: HashSet<u8>,
+}
+
+#[derive(Default)]
+struct CharStats {
+    league: Option<String>,
+    kills: Option<u64>,
+    played_text: Option<String>,
+    total_active_ms: i64,
+    session_count: u32,
+    last_session_counted: Option<u32>,
+    act_active_ms: HashMap<String, i64>,
+    completed_map_summaries: Vec<CompletedMapSummary>,
+    visited_map_tiers: HashSet<u8>,
 }
 
 struct LevelRecord {
@@ -284,8 +382,9 @@ struct Machine<'a> {
     auto_bonuses: HashSet<String>,
     active_map: Option<ActiveMap>,
     completed_maps: VecDeque<(u32, MapRun)>,
-    completed_map_count: u32,
-    completed_map_secs_sum: u64,
+    session_stats: SessionStats,
+    pending_char_stats: PendingSessionCharStats,
+    char_stats: CharStats,
     passives: Vec<String>,
     build_loaded: Option<String>,
     filter_id: Option<String>,
@@ -344,8 +443,9 @@ impl<'a> Machine<'a> {
             auto_bonuses: HashSet::new(),
             active_map: None,
             completed_maps: VecDeque::new(),
-            completed_map_count: 0,
-            completed_map_secs_sum: 0,
+            session_stats: SessionStats::default(),
+            pending_char_stats: PendingSessionCharStats::default(),
+            char_stats: CharStats::default(),
             passives: Vec::new(),
             build_loaded: None,
             filter_id: None,
@@ -354,19 +454,63 @@ impl<'a> Machine<'a> {
         }
     }
 
+    fn is_town_or_hideout(&self, id: &str) -> bool {
+        self.is_safe_or_blank_area(id)
+            || id.to_ascii_lowercase().ends_with("_town")
+            || id.contains("Hideout")
+    }
+
+    fn pending_stats_active(&self) -> bool {
+        self.pinned.is_some() && !self.session_own
+    }
+
+    fn count_session(&mut self) {
+        if self.pending_stats_active() {
+            self.pending_char_stats.session_id = Some(self.session_id);
+        } else if self.char_stats.last_session_counted != Some(self.session_id) {
+            self.char_stats.last_session_counted = Some(self.session_id);
+            self.char_stats.session_count = self.char_stats.session_count.saturating_add(1);
+        }
+    }
+
     fn advance(&mut self, ts_ms: i64) {
         if let Some(prev) = self.prev_ts {
             let elapsed = (ts_ms - prev).max(0);
             if self.focused {
+                let pending = self.pending_stats_active();
                 self.marker_active_ms += elapsed;
                 self.level_active_ms += elapsed;
                 self.session_active_ms += elapsed;
                 self.area_active_ms += elapsed;
+                if pending {
+                    self.pending_char_stats.active_ms += elapsed;
+                } else {
+                    self.char_stats.total_active_ms += elapsed;
+                }
+                if let Some(area_id) = self.area_id.as_deref()
+                    && area_id != CHARACTER_SELECT_AREA
+                {
+                    if self.is_town_or_hideout(area_id) {
+                        self.session_stats.town_ms += elapsed;
+                    } else {
+                        self.session_stats.combat_ms += elapsed;
+                    }
+                    if let Some(part) = self.game.area_part(area_id) {
+                        let act_map = if pending {
+                            &mut self.pending_char_stats.act_active_ms
+                        } else {
+                            &mut self.char_stats.act_active_ms
+                        };
+                        *act_map.entry(part.name.clone()).or_insert(0) += elapsed;
+                    }
+                }
                 if let Some(map) = self.active_map.as_mut()
                     && map.inside
                 {
                     map.active_ms += elapsed;
                 }
+            } else {
+                self.session_stats.unfocused_ms += elapsed.min(STALE_TAIL_MS);
             }
         }
         self.prev_ts = Some(ts_ms);
@@ -413,8 +557,9 @@ impl<'a> Machine<'a> {
         self.trial_since_class = false;
         self.active_map = None;
         self.completed_maps.clear();
-        self.completed_map_count = 0;
-        self.completed_map_secs_sum = 0;
+        self.load_secs = 0.0;
+        self.session_stats = SessionStats::default();
+        self.char_stats = CharStats::default();
         self.passives.clear();
         self.visited.clear();
         self.level_active_ms = self.marker_active_ms;
@@ -449,7 +594,19 @@ impl<'a> Machine<'a> {
                 seed,
             } => self.enter_area(event.ts_ms, &event.ts, *level, area_id, *seed),
             LogEventKind::SceneChanged { name } => self.scene_name = Some(name.clone()),
-            LogEventKind::LoadingScreen { secs, .. } => self.load_secs += secs,
+            LogEventKind::LoadingScreen { name, secs } => {
+                self.load_secs += secs;
+                self.session_stats.load_count = self.session_stats.load_count.saturating_add(1);
+                if *secs >= self.session_stats.load_max_secs {
+                    self.session_stats.load_max_secs = *secs;
+                    self.session_stats.load_max_area = Some(
+                        self.game
+                            .area(name)
+                            .map(|area| area.name.clone())
+                            .unwrap_or_else(|| name.clone()),
+                    );
+                }
+            }
             LogEventKind::BuildLoaded { file_name } => self.build_loaded = Some(file_name.clone()),
             LogEventKind::FilterLoaded { id, ok } => {
                 self.filter_id = Some(id.clone());
@@ -468,10 +625,10 @@ impl<'a> Machine<'a> {
                 name,
                 class,
                 level,
+                league,
                 area,
-                ..
             } => {
-                show_recent = self.whois(event.ts_ms, name, class, *level, area.as_deref());
+                show_recent = self.whois(event.ts_ms, name, class, *level, league, area.as_deref());
                 if !show_recent
                     && let Some(member) = self.party.iter_mut().find(|member| &member.name == name)
                 {
@@ -504,19 +661,49 @@ impl<'a> Machine<'a> {
             LogEventKind::PointsReceived { count, points } => {
                 self.record_points_bonus(*count, points);
             }
-            LogEventKind::ChatCommandReply {
-                command: ChatCommandKind::Deaths,
-                value,
-            } => {
-                if !self.active_is_foreign
-                    && let Ok(count) = value.parse::<u32>()
-                {
-                    self.deaths = count;
-                    self.deaths_confirmed = true;
-                    self.marker_deaths = Some(count);
+            LogEventKind::ChatCommandReply { command, value } => {
+                if !self.active_is_foreign {
+                    match command {
+                        ChatCommandKind::Deaths => {
+                            if let Ok(count) = value.parse::<u32>() {
+                                self.deaths = count;
+                                self.deaths_confirmed = true;
+                                self.marker_deaths = Some(count);
+                                self.count_session();
+                            }
+                        }
+                        ChatCommandKind::Kills => {
+                            if let Ok(kills) = value.parse::<u64>() {
+                                if self.pending_stats_active() {
+                                    self.pending_char_stats.kills = Some(kills);
+                                } else {
+                                    self.char_stats.kills = Some(kills);
+                                }
+                                self.session_stats.first_kills.get_or_insert(kills);
+                                self.session_stats.latest_kills = Some(kills);
+                                self.session_stats.kills_samples =
+                                    self.session_stats.kills_samples.saturating_add(1);
+                                self.count_session();
+                            }
+                        }
+                        ChatCommandKind::Played => {
+                            if self.pending_stats_active() {
+                                self.pending_char_stats.played_text = Some(value.clone());
+                            } else {
+                                self.char_stats.played_text = Some(value.clone());
+                            }
+                            self.count_session();
+                        }
+                        ChatCommandKind::Remaining => {
+                            if let Ok(remaining) = value.parse::<u32>() {
+                                self.session_stats.monsters_remaining = Some(remaining);
+                                self.count_session();
+                            }
+                        }
+                    }
                 }
             }
-            LogEventKind::ChatCommandReply { .. } | LogEventKind::NpcDialogue { .. } => {}
+            LogEventKind::NpcDialogue { .. } => {}
         }
         if show_recent {
             self.push_recent(&event.ts, recent_kind, recent_text);
@@ -537,32 +724,47 @@ impl<'a> Machine<'a> {
         level >= self.game.atlas_from && !is_campaign_area_id(area_id)
     }
 
+    fn push_completed_map(&mut self, seq: u32, run: MapRun) {
+        self.char_stats
+            .completed_map_summaries
+            .push(CompletedMapSummary {
+                seq,
+                secs: run.secs,
+                tier: run.tier,
+                portals: run.portals,
+                deaths: run.deaths,
+            });
+        if self.completed_maps.len() == MAX_MAP_RUNS {
+            self.completed_maps.pop_front();
+        }
+        self.completed_maps.push_back((seq, run));
+    }
+
     fn finish_active_map(&mut self) {
         let Some(map) = self.active_map.take() else {
             return;
         };
         let secs = (map.active_ms / 1000).max(0) as u64;
-        self.completed_map_count = self.completed_map_count.saturating_add(1);
-        self.completed_map_secs_sum = self.completed_map_secs_sum.saturating_add(secs);
-        if self.completed_maps.len() == MAX_MAP_RUNS {
-            self.completed_maps.pop_front();
+        let tier = map_tier(map.area_level);
+        let run = MapRun {
+            area_id: map.area_id,
+            area_name: map.area_name,
+            area_level: map.area_level,
+            tier,
+            started_ts: map.started_ts,
+            secs,
+            deaths: map.deaths,
+            xp_lost: 0,
+            xp_lost_pct: 0,
+            portals: map.portals,
+            active: false,
+        };
+        if self.pending_stats_active() {
+            self.pending_char_stats.completed_maps.push((map.seq, run));
+        } else {
+            self.session_stats.maps_completed = self.session_stats.maps_completed.saturating_add(1);
+            self.push_completed_map(map.seq, run);
         }
-        self.completed_maps.push_back((
-            map.seq,
-            MapRun {
-                area_id: map.area_id,
-                area_name: map.area_name,
-                area_level: map.area_level,
-                tier: map_tier(map.area_level),
-                started_ts: map.started_ts,
-                secs,
-                deaths: map.deaths,
-                xp_lost: 0,
-                xp_lost_pct: 0,
-                portals: map.portals,
-                active: false,
-            },
-        ));
     }
 
     fn current_area_rank(&self) -> u8 {
@@ -627,6 +829,7 @@ impl<'a> Machine<'a> {
         if !ours {
             return false;
         }
+        self.count_session();
         self.rewards.push(bonus.to_owned());
         let candidates: Vec<&Stop> = self
             .game
@@ -681,9 +884,13 @@ impl<'a> Machine<'a> {
     }
 
     fn start_session(&mut self, ts_ms: i64) {
+        if self.session_foreign && !self.session_own {
+            self.active_map = None;
+        } else {
+            self.finish_active_map();
+        }
         self.settle_session_visits();
         self.party.clear();
-        self.finish_active_map();
         self.session_id = self.session_id.saturating_add(1);
         self.session_active_ms = 0;
         self.marker_active_ms = 0;
@@ -693,6 +900,7 @@ impl<'a> Machine<'a> {
         self.latest_session_ts_ms = self.latest_session_ts_ms.max(ts_ms);
         self.area_active_ms = 0;
         self.load_secs = 0.0;
+        self.session_stats = SessionStats::default();
         self.focused = true;
         self.pending_reset = true;
         self.area_id = None;
@@ -702,6 +910,12 @@ impl<'a> Machine<'a> {
 
     fn enter_area(&mut self, ts_ms: i64, ts: &str, level: u8, area_id: &str, seed: u64) {
         if self.is_endgame_map(area_id, level) {
+            let tier = map_tier(level);
+            if self.pending_stats_active() {
+                self.pending_char_stats.visited_map_tiers.insert(tier);
+            } else {
+                self.char_stats.visited_map_tiers.insert(tier);
+            }
             if let Some(map) = self.active_map.as_mut()
                 && map.area_id == area_id
                 && map.seed == seed
@@ -755,6 +969,7 @@ impl<'a> Machine<'a> {
         self.area_level = Some(level);
         self.scene_name = None;
         self.area_active_ms = 0;
+        self.session_stats.monsters_remaining = None;
         if self.game.trial_stops().any(|stop| stop.id == area_id) {
             self.trial_since_class = true;
         }
@@ -774,6 +989,9 @@ impl<'a> Machine<'a> {
         if !self.is_safe_or_blank_area(area_id) && area_id != CHARACTER_SELECT_AREA {
             self.record_visit(area_id.to_owned());
         }
+        if area_id != CHARACTER_SELECT_AREA && !matches!(area_id, "NULL" | "G_login") {
+            self.count_session();
+        }
     }
 
     fn record_visit(&mut self, area_id: String) {
@@ -790,16 +1008,47 @@ impl<'a> Machine<'a> {
         }
     }
 
+    fn flush_pending_char_stats(&mut self) {
+        let pending = std::mem::take(&mut self.pending_char_stats);
+        self.char_stats.total_active_ms += pending.active_ms;
+        for (part, ms) in pending.act_active_ms {
+            *self.char_stats.act_active_ms.entry(part).or_insert(0) += ms;
+        }
+        if let Some(sid) = pending.session_id
+            && self.char_stats.last_session_counted != Some(sid)
+        {
+            self.char_stats.last_session_counted = Some(sid);
+            self.char_stats.session_count = self.char_stats.session_count.saturating_add(1);
+        }
+        if let Some(k) = pending.kills {
+            self.char_stats.kills = Some(k);
+        }
+        if let Some(p) = pending.played_text {
+            self.char_stats.played_text = Some(p);
+        }
+        for (seq, run) in pending.completed_maps {
+            self.session_stats.maps_completed = self.session_stats.maps_completed.saturating_add(1);
+            self.push_completed_map(seq, run);
+        }
+        self.char_stats
+            .visited_map_tiers
+            .extend(pending.visited_map_tiers);
+    }
+
     fn confirm_pinned_session(&mut self) {
         self.session_own = true;
         self.keep_session_visits();
+        self.flush_pending_char_stats();
     }
 
     fn settle_session_visits(&mut self) {
         if self.session_foreign && !self.session_own {
             self.session_visits.clear();
+            self.pending_char_stats = PendingSessionCharStats::default();
+            self.active_map = None;
         } else {
             self.keep_session_visits();
+            self.flush_pending_char_stats();
         }
         self.session_own = false;
         self.session_foreign = false;
@@ -834,8 +1083,23 @@ impl<'a> Machine<'a> {
             for (seq, count) in dropped_maps {
                 if let Some(map) = self.active_map.as_mut().filter(|m| m.seq == seq) {
                     map.deaths = map.deaths.saturating_sub(count);
-                } else if let Some((_, run)) =
-                    self.completed_maps.iter_mut().find(|(s, _)| *s == seq)
+                }
+                if let Some((_, run)) = self.completed_maps.iter_mut().find(|(s, _)| *s == seq) {
+                    run.deaths = run.deaths.saturating_sub(count);
+                }
+                if let Some(summary) = self
+                    .char_stats
+                    .completed_map_summaries
+                    .iter_mut()
+                    .find(|m| m.seq == seq)
+                {
+                    summary.deaths = summary.deaths.saturating_sub(count);
+                }
+                if let Some((_, run)) = self
+                    .pending_char_stats
+                    .completed_maps
+                    .iter_mut()
+                    .find(|(s, _)| *s == seq)
                 {
                     run.deaths = run.deaths.saturating_sub(count);
                 }
@@ -921,6 +1185,8 @@ impl<'a> Machine<'a> {
         self.level_deaths = 0;
         self.level_epoch = self.level_epoch.saturating_add(1);
         self.own_levelups += 1;
+        self.session_stats.levels_gained = self.session_stats.levels_gained.saturating_add(1);
+        self.count_session();
         self.last_own_levelup_ts = Some(ts_ms);
         true
     }
@@ -952,6 +1218,7 @@ impl<'a> Machine<'a> {
         name: &str,
         class: &str,
         level: u8,
+        league: &str,
         area: Option<&str>,
     ) -> bool {
         if let Some(pinned) = &self.pinned {
@@ -1000,6 +1267,8 @@ impl<'a> Machine<'a> {
         self.active_is_foreign = false;
         self.pending_reset = false;
         self.class = Some(class.to_owned());
+        self.char_stats.league = Some(league.to_owned());
+        self.count_session();
         self.trial_since_class = false;
         self.level = Some(clamped);
         self.level_from_log = true;
@@ -1038,6 +1307,19 @@ impl<'a> Machine<'a> {
             let penalty_pct = self
                 .game
                 .death_xp_penalty_pct(self.area_id.as_deref(), self.area_level);
+            let area_name = self
+                .area_id
+                .as_deref()
+                .and_then(|id| self.game.area(id).map(|area| area.name.clone()))
+                .or_else(|| self.scene_name.clone())
+                .or_else(|| self.area_id.clone());
+            let area_part = self
+                .area_id
+                .as_deref()
+                .and_then(|id| self.game.area_part(id).map(|part| part.name.clone()));
+            let total_active_ms_at_death =
+                self.char_stats.total_active_ms + self.pending_char_stats.active_ms;
+            self.count_session();
             self.death_records.push(DeathRecord {
                 name: name.to_owned(),
                 level: self.level,
@@ -1045,7 +1327,10 @@ impl<'a> Machine<'a> {
                 session_id: self.session_id,
                 level_epoch: self.level_epoch,
                 level_active_ms: self.level_active_ms,
+                total_active_ms_at_death,
                 map_seq,
+                area_name,
+                area_part,
             });
         }
         ours
@@ -1153,6 +1438,8 @@ pub fn reduce(
     let mut xp_lost_pct_session: u32 = 0;
     let mut epoch_losses: HashMap<u32, (u64, u32)> = HashMap::new();
     let mut map_losses: HashMap<u32, (u64, u32)> = HashMap::new();
+    let mut area_deaths: HashMap<String, (u32, u64)> = HashMap::new();
+    let mut part_deaths: HashMap<String, u32> = HashMap::new();
     for record in &machine.death_records {
         if let Some(own) = own_character
             && record.name != own
@@ -1179,6 +1466,14 @@ pub fn reduce(
             let map_entry = map_losses.entry(seq).or_insert((0, 0));
             map_entry.0 = map_entry.0.saturating_add(lost);
             map_entry.1 = map_entry.1.saturating_add(pct);
+        }
+        if let Some(area_name) = record.area_name.as_ref() {
+            let area_entry = area_deaths.entry(area_name.clone()).or_insert((0, 0));
+            area_entry.0 = area_entry.0.saturating_add(1);
+            area_entry.1 = area_entry.1.saturating_add(lost);
+        }
+        if let Some(part_name) = record.area_part.as_ref() {
+            *part_deaths.entry(part_name.clone()).or_insert(0) += 1;
         }
     }
     let (xp_lost_level, xp_lost_pct_level) = epoch_losses
@@ -1305,9 +1600,14 @@ pub fn reduce(
     let campaign_bonuses = build_campaign_bonuses(game, &machine, progress, area_part.as_deref());
     let ascension_trials = build_ascension_trials(game, &machine);
 
+    let own_tail_ms = if machine.active_is_foreign {
+        0
+    } else {
+        tail_ms
+    };
     let mut map_runs = Vec::with_capacity(machine.completed_maps.len() + 1);
     if let Some(active) = &machine.active_map {
-        let extra = if active.inside { tail_ms } else { 0 };
+        let extra = if active.inside { own_tail_ms } else { 0 };
         let (xp_lost, xp_lost_pct) = map_losses.get(&active.seq).copied().unwrap_or((0, 0));
         map_runs.push(MapRun {
             area_id: active.area_id.clone(),
@@ -1333,9 +1633,29 @@ pub fn reduce(
         entry.xp_lost_pct = xp_lost_pct;
         map_runs.push(entry);
     }
-    let maps_completed = machine.completed_map_count;
+    let map_rollups = compute_map_rollups(&machine.char_stats.completed_map_summaries);
+    let maps_completed = map_rollups.count;
     let map_avg_secs =
-        (maps_completed > 0).then(|| machine.completed_map_secs_sum / u64::from(maps_completed));
+        (maps_completed > 0).then(|| map_rollups.secs_sum / u64::from(maps_completed));
+    let session_secs = ((machine.session_active_ms + tail_ms) / 1000).max(0) as u64;
+    let stats = build_run_stats(
+        game,
+        &machine,
+        &StatsInput {
+            level,
+            own_character,
+            area_part: area_part.as_deref(),
+            tail_ms,
+            own_tail_ms,
+            session_secs,
+            xp_per_hour,
+            xp_lost_total,
+            death_xp_penalty_pct,
+            map_rollups,
+            area_deaths,
+            part_deaths,
+        },
+    );
 
     RunState {
         has_real_events: machine.any_event,
@@ -1361,7 +1681,7 @@ pub fn reduce(
         safe_range_min: safe_min,
         safe_range_max: safe_max,
         xp_penalty_pct: xp_penalty,
-        session_secs: ((machine.session_active_ms + tail_ms) / 1000).max(0) as u64,
+        session_secs,
         area_secs: ((machine.area_active_ms + tail_ms) / 1000).max(0) as u64,
         load_secs: machine.load_secs,
         deaths: machine.deaths_confirmed.then_some(machine.deaths),
@@ -1383,8 +1703,170 @@ pub fn reduce(
         party: machine.party.clone(),
         maps_completed,
         map_avg_secs,
+        stats,
         allocated_passive_ids: machine.passives.clone(),
         recent_log: machine.recent.iter().cloned().collect(),
+    }
+}
+
+struct StatsInput<'a> {
+    level: Option<u8>,
+    own_character: Option<&'a str>,
+    area_part: Option<&'a str>,
+    tail_ms: i64,
+    own_tail_ms: i64,
+    session_secs: u64,
+    xp_per_hour: Option<u64>,
+    xp_lost_total: u64,
+    death_xp_penalty_pct: u8,
+    map_rollups: MapRollups,
+    area_deaths: HashMap<String, (u32, u64)>,
+    part_deaths: HashMap<String, u32>,
+}
+
+fn build_run_stats(game: &GameData, machine: &Machine<'_>, input: &StatsInput<'_>) -> RunStats {
+    let in_real_area = machine
+        .area_id
+        .as_deref()
+        .is_some_and(|id| id != CHARACTER_SELECT_AREA);
+    let in_town_tail = machine
+        .area_id
+        .as_deref()
+        .is_some_and(|id| machine.is_town_or_hideout(id));
+    let session_combat_ms = machine.session_stats.combat_ms
+        + if in_real_area && !in_town_tail {
+            input.tail_ms
+        } else {
+            0
+        };
+    let session_town_ms = machine.session_stats.town_ms
+        + if in_real_area && in_town_tail {
+            input.tail_ms
+        } else {
+            0
+        };
+    let session_kills = match (
+        machine.session_stats.first_kills,
+        machine.session_stats.latest_kills,
+        machine.session_stats.kills_samples >= 2,
+    ) {
+        (Some(first), Some(latest), true) if latest >= first => Some(latest - first),
+        _ => None,
+    };
+    let load_count = machine.session_stats.load_count;
+    let load_avg_secs = (load_count > 0)
+        .then(|| (machine.load_secs / f64::from(load_count) * 100.0).round() / 100.0);
+    let load_max_secs = (load_count > 0).then_some(machine.session_stats.load_max_secs);
+    let death_xp_at_risk = input
+        .level
+        .map_or(0, |lvl| game.death_xp_loss(lvl, input.death_xp_penalty_pct));
+    let death_farming_secs_lost = (input.xp_lost_total > 0)
+        .then_some(input.xp_per_hour)
+        .flatten()
+        .filter(|&rate| rate > 0)
+        .map(|rate| input.xp_lost_total.saturating_mul(3600) / rate);
+    let total_active_ms = machine.char_stats.total_active_ms + input.own_tail_ms;
+    let secs_since_last_death = machine
+        .death_records
+        .iter()
+        .rev()
+        .find(|record| input.own_character.is_none_or(|own| record.name == own))
+        .map(|last| ((total_active_ms - last.total_active_ms_at_death).max(0) / 1000) as u64);
+    let deadliest_area = input
+        .area_deaths
+        .iter()
+        .max_by(|(name_a, (deaths_a, xp_a)), (name_b, (deaths_b, xp_b))| {
+            (*deaths_a, *xp_a, *name_a).cmp(&(*deaths_b, *xp_b, *name_b))
+        })
+        .map(|(area_name, (deaths, xp_lost))| AreaDeathSummary {
+            area_name: area_name.clone(),
+            deaths: *deaths,
+            xp_lost: *xp_lost,
+        });
+    let session_maps_completed = machine.session_stats.maps_completed;
+    let maps_per_hour = (session_maps_completed > 0 && input.session_secs > 0).then(|| {
+        (f64::from(session_maps_completed) * 3600.0 / input.session_secs as f64 * 10.0).round()
+            / 10.0
+    });
+    let visited_set: HashSet<&str> = machine.visited.iter().map(String::as_str).collect();
+    let mut act_splits = Vec::new();
+    let mut endgame_emitted = false;
+    for part in &game.parts {
+        if part.from >= game.atlas_from {
+            if endgame_emitted {
+                continue;
+            }
+            endgame_emitted = true;
+        }
+        let active = input.area_part == Some(part.name.as_str());
+        let base_ms = machine
+            .char_stats
+            .act_active_ms
+            .get(&part.name)
+            .copied()
+            .unwrap_or(0);
+        let secs = ((base_ms + if active { input.own_tail_ms } else { 0 }) / 1000).max(0) as u64;
+        let deaths = input.part_deaths.get(&part.name).copied().unwrap_or(0);
+        let mut areas_total = 0_u32;
+        let mut areas_visited = 0_u32;
+        for stop in &game.stops {
+            if stop.group == part.name {
+                areas_total = areas_total.saturating_add(1);
+                if part.name != "Maps" && visited_set.contains(stop.id.as_str()) {
+                    areas_visited = areas_visited.saturating_add(1);
+                }
+            }
+        }
+        if part.name == "Maps" {
+            areas_visited = machine.char_stats.visited_map_tiers.len() as u32;
+        }
+        act_splits.push(ActSplit {
+            name: part.name.clone(),
+            secs,
+            deaths,
+            areas_visited,
+            areas_total,
+            active,
+        });
+    }
+    let session_count = if machine.char_stats.session_count == 0
+        && machine.any_event
+        && machine.pinned.is_none()
+        && machine.area_id.is_some()
+    {
+        1
+    } else {
+        machine.char_stats.session_count
+    };
+    RunStats {
+        league: machine.char_stats.league.clone(),
+        kills: machine.char_stats.kills,
+        session_kills,
+        played_text: machine.char_stats.played_text.clone(),
+        monsters_remaining: machine.session_stats.monsters_remaining,
+        session_count,
+        total_active_secs: (total_active_ms / 1000).max(0) as u64,
+        levels_gained_session: machine.session_stats.levels_gained,
+        session_combat_secs: (session_combat_ms / 1000).max(0) as u64,
+        session_town_secs: (session_town_ms / 1000).max(0) as u64,
+        session_unfocused_secs: (machine.session_stats.unfocused_ms / 1000).max(0) as u64,
+        load_count,
+        load_avg_secs,
+        load_max_secs,
+        load_max_area: machine.session_stats.load_max_area.clone(),
+        death_xp_at_risk,
+        death_farming_secs_lost,
+        secs_since_last_death,
+        deadliest_area,
+        session_maps_completed,
+        maps_per_hour,
+        map_fastest_secs: input.map_rollups.fastest_secs,
+        map_slowest_secs: input.map_rollups.slowest_secs,
+        map_avg_tier: input.map_rollups.avg_tier,
+        map_total_portals: input.map_rollups.total_portals,
+        map_deathless_streak: input.map_rollups.deathless_streak,
+        map_best_deathless_streak: input.map_rollups.best_deathless_streak,
+        act_splits,
     }
 }
 
@@ -1495,7 +1977,7 @@ fn build_campaign_bonuses(
             *entry = (*entry).max(stop.level);
         }
     }
-    if machine.active_map.is_some() || machine.completed_map_count > 0 {
+    if machine.active_map.is_some() || !machine.char_stats.completed_map_summaries.is_empty() {
         progress_rank = progress_rank.max(game.endgame_rank());
         if earliest_rank == 0 {
             earliest_rank = game.endgame_rank();

@@ -1,6 +1,6 @@
 import { init, openDialog, closeDialog, place, toast } from "./signal/signal.js";
 import {
-  WIDGETS, PRESETS, GEM_ROW_LIMIT, gemCount, h, icon, choiceItem, errorText, tauriInvoke, tauriListen, num, finite, compact, duration,
+  WIDGETS, PRESETS, GEM_ROW_LIMIT, XPRISK_WIDTH_MIN, XPRISK_WIDTH_MAX, clampXpriskWidth, gemCount, h, icon, choiceItem, errorText, tauriInvoke, tauriListen, num, finite, compact, duration,
   indexGame, partForRun, stepLists, primaryVendorRegex, filterAdvice, applyPreset, applyOverlayStyle, withWidget, ignoresClicks, bundledArtUrl, createWidgetNode, fillWidget, placeWidgetNode, attachDrag,
 } from "./shared.js";
 import { initTitlebar } from "./titlebar.js";
@@ -29,7 +29,7 @@ const GROUPS = [
   ["rewards", "Rewards & bonuses"],
   ["builds", "Builds"],
 ];
-const VIEWS = ["journey", "tree", "gear", "filter", "overlay", "vetting", "settings"];
+const VIEWS = ["journey", "stats", "tree", "gear", "filter", "overlay", "vetting", "settings"];
 const SUBVIEWS = {
   vetting: ["signals", "grader", "log"],
   settings: ["general", "sync", "updates"],
@@ -1320,7 +1320,7 @@ function buildOverlayView() {
     canDrag: () => Boolean(overlayState()),
     reference: () => ({ w: 1920, h: 1080 }),
     snapOn: () => Boolean(overlayState()?.snapGrid),
-    onCommit: (id, x, y) => saveOverlay(withWidget(overlayState(), id, { x, y })),
+    onCommit: (id, x, y, width) => saveOverlay(withWidget(overlayState(), id, width != null ? { x, y, width } : { x, y })),
   });
   $("ov-toggles").append(...WIDGETS.map((widget) => h("div", { class: "pw-toggle-row" },
     h("label", { class: "sd-check" }, h("input", { type: "checkbox", role: "switch", dataset: { widget: widget.id }, onchange: (event) => saveOverlay(withWidget(overlayState(), widget.id, { enabled: event.target.checked })) }), widget.label),
@@ -1394,15 +1394,27 @@ function buildOverlayView() {
   $("ov-item-toast").addEventListener("change", (event) => saveOverlay({ ...overlayState(), transientItemToast: event.target.checked }));
   let timer = 0;
   let pendingOverlayPatch = {};
-  const scheduleOverlaySave = (patch) => {
+  let pendingRiskWidth = null;
+  const scheduleOverlaySave = (patch, riskWidth = null) => {
     pendingOverlayPatch = { ...pendingOverlayPatch, ...patch };
-    const next = { ...overlayState(), ...pendingOverlayPatch };
+    if (riskWidth != null) pendingRiskWidth = riskWidth;
+    let next = { ...overlayState(), ...pendingOverlayPatch };
+    if (pendingRiskWidth != null) {
+      const anchorX = next.widgets?.xprisk?.x ?? 50;
+      next = withWidget(next, "xprisk", { width: clampXpriskWidth(pendingRiskWidth, anchorX) });
+    }
     overlayCfg = next;
     applyOverlayStyle(stage, next);
+    if (pendingRiskWidth != null && stageNodes.has("xprisk")) placeWidgetNode(stageNodes.get("xprisk"), next.widgets.xprisk);
     clearTimeout(timer);
     timer = setTimeout(() => {
-      const merged = { ...overlayState(), ...pendingOverlayPatch };
+      let merged = { ...overlayState(), ...pendingOverlayPatch };
+      if (pendingRiskWidth != null) {
+        const anchorX = merged.widgets?.xprisk?.x ?? 50;
+        merged = withWidget(merged, "xprisk", { width: clampXpriskWidth(pendingRiskWidth, anchorX) });
+      }
       pendingOverlayPatch = {};
+      pendingRiskWidth = null;
       saveOverlay(merged);
     }, 120);
   };
@@ -1423,6 +1435,18 @@ function buildOverlayView() {
     scheduleOverlaySave({ upcomingGemCount });
     renderOverlay();
   });
+  const riskSlider = $("ov-xprisk-width");
+  riskSlider.min = String(XPRISK_WIDTH_MIN);
+  riskSlider.max = String(XPRISK_WIDTH_MAX);
+  const onRiskWidthChange = (event) => {
+    const anchorX = overlayState()?.widgets?.xprisk?.x ?? 50;
+    const width = clampXpriskWidth(event.target.value, anchorX);
+    event.target.value = String(width);
+    setText($("ov-xprisk-width-out"), `${width}%`);
+    scheduleOverlaySave({}, width);
+  };
+  riskSlider.addEventListener("input", onRiskWidthChange);
+  riskSlider.addEventListener("change", onRiskWidthChange);
   $("ov-bg-color").addEventListener("input", (event) => scheduleOverlaySave({ bgColor: event.target.value }));
   $("ov-fg-color").addEventListener("input", (event) => scheduleOverlaySave({ textColor: event.target.value }));
   $("ov-accent-color").addEventListener("input", (event) => scheduleOverlaySave({ accentColor: event.target.value }));
@@ -1450,7 +1474,8 @@ function renderOverlay() {
     node.hidden = !state.enabled;
     if (state.enabled) shown += 1;
     if (!stageDrag.isDragging(widget.id)) placeWidgetNode(node, state);
-    fillWidget(node, widget.id, { ...snap, overlay: cfg }, game);
+    const previewOverlay = widget.id === "xprisk" ? { ...cfg, editMode: true } : cfg;
+    fillWidget(node, widget.id, { ...snap, overlay: previewOverlay }, game);
     const toggle = document.querySelector(`#ov-toggles input[data-widget="${widget.id}"]`);
     if (toggle) toggle.checked = Boolean(state.enabled);
     const clicks = document.querySelector(`#ov-toggles input[data-ignore-clicks="${widget.id}"]`);
@@ -1467,6 +1492,16 @@ function renderOverlay() {
   const shownGems = gemCount(cfg);
   if (document.activeElement !== $("ov-gem-count")) $("ov-gem-count").value = String(shownGems);
   setText($("ov-gem-count-out"), String(shownGems));
+  const riskAnchorX = cfg.widgets?.xprisk?.x ?? 50;
+  const riskMax = clampXpriskWidth(XPRISK_WIDTH_MAX, riskAnchorX);
+  const riskSlider = $("ov-xprisk-width");
+  riskSlider.max = String(riskMax);
+  const riskWidth = clampXpriskWidth(
+    finite(cfg.widgets?.xprisk?.width) ? cfg.widgets.xprisk.width : 36,
+    riskAnchorX,
+  );
+  if (document.activeElement !== riskSlider) riskSlider.value = String(riskWidth);
+  setText($("ov-xprisk-width-out"), `${riskWidth}%`);
   const hkErrors = snap.health?.hotkeyErrors ?? {};
   for (const spec of HOTKEY_SPECS) {
     const val = cfg.hotkeys?.[spec.id] ?? null;
@@ -1527,6 +1562,294 @@ function syncGrade(grade) {
   if (sig === lastGradeSig) return;
   lastGradeSig = sig;
   if (grade) for (const show of graders) show(grade);
+}
+
+function statRow(label, value, note) {
+  return h("div", { class: "st-kv-row" },
+    h("dt", null, label),
+    h("dd", null, value, note ? h("span", { class: "st-kv-note" }, note) : null));
+}
+
+function statTable(headers, rows, emptyText) {
+  if (!rows.length) return h("p", { class: "pw-empty st-empty" }, emptyText);
+  return h("table", { class: "sd-table st-table" },
+    h("thead", null, h("tr", null, headers.map((head) => h("th", { class: head.num ? "st-num" : null, scope: "col" }, head.label)))),
+    h("tbody", null, rows.map((cells) => h("tr", { dataset: cells.active ? { active: "true" } : null },
+      cells.cols.map((col, idx) => h("td", { class: headers[idx]?.num ? "st-num" : null }, col))))));
+}
+
+function renderStats() {
+  if (!snap) return;
+  const run = snap.run ?? {};
+  const stats = run.stats ?? {};
+  const level = finite(run.level) ? run.level : null;
+  const penaltyPct = finite(run.deathXpPenaltyPct) ? run.deathXpPenaltyPct : 0;
+  const atRisk = finite(stats.deathXpAtRisk) ? stats.deathXpAtRisk : 0;
+  const hasReal = Boolean(run.hasRealEvents);
+
+  const metaSig = JSON.stringify([run.characterName, run.characterClass, level, stats.league, run.patch]);
+  renderIf("stats-meta", metaSig, () => {
+    const badges = [
+      run.characterName ? h("span", { class: "sd-badge", dataset: { tone: "accent" } }, run.characterName) : null,
+      run.characterClass ? h("span", { class: "sd-badge", dataset: { tone: "neutral" } }, run.characterClass) : null,
+      level != null ? h("span", { class: "sd-badge", dataset: { tone: "neutral" } }, `Level ${level}`) : null,
+      stats.league ? h("span", { class: "sd-badge", dataset: { tone: "neutral" } }, stats.league) : null,
+      run.patch ? h("span", { class: "sd-badge", dataset: { tone: "neutral" } }, `Patch ${run.patch}`) : null,
+    ].filter(Boolean);
+    $("st-char-meta").replaceChildren(...(badges.length ? badges : [h("span", { class: "pw-panel-meta" }, "No character detected yet")]));
+  });
+
+  setText($("rs-overview-meta"), run.areaName ? `In ${run.areaName}` : "Waiting for Client.txt");
+  const xpLostInfo = formatXpLostSummary(run);
+  const farmingLost = finite(stats.deathFarmingSecsLost) && stats.deathFarmingSecsLost > 0 ? `~${duration(stats.deathFarmingSecsLost)} farming` : null;
+  const riskTone = penaltyPct > 0 ? "danger" : "success";
+  const riskText = penaltyPct > 0
+    ? `-${penaltyPct}%${atRisk > 0 ? ` · -${compact(atRisk)} XP` : ""}`
+    : "0% (Safe)";
+  const projectedPct = finite(run.projectedXpInLevel) && finite(run.xpNeededInLevel) && run.xpNeededInLevel > 0
+    ? Math.round((run.projectedXpInLevel / run.xpNeededInLevel) * 100)
+    : null;
+  const projectedText = projectedPct != null
+    ? `${compact(run.projectedXpInLevel)} / ${compact(run.xpNeededInLevel)} (${projectedPct}%)`
+    : "-";
+  const combatPct = finite(run.xpPenaltyPct) ? `${run.xpPenaltyPct}% XP` : "-";
+  const combatTone = finite(run.xpPenaltyPct) && run.xpPenaltyPct < 90 ? "pending" : "success";
+  const deadliestName = stats.deadliestArea?.areaName ?? "-";
+  const deadliestNote = stats.deadliestArea
+    ? `${stats.deadliestArea.deaths} ${stats.deadliestArea.deaths === 1 ? "death" : "deaths"}${stats.deadliestArea.xpLost > 0 ? ` · -${compact(stats.deadliestArea.xpLost)} XP` : ""}`
+    : null;
+  const streakText = `${stats.mapDeathlessStreak ?? 0} / ${stats.mapBestDeathlessStreak ?? 0}`;
+  const xpLostSession = finite(run.xpLostSession) ? run.xpLostSession : 0;
+  const xpLostPctSession = finite(run.xpLostPctSession) ? run.xpLostPctSession : 0;
+  const sessionLossText = !hasReal
+    ? "-"
+    : xpLostSession > 0
+      ? `-${compact(xpLostSession)} XP`
+      : xpLostPctSession > 0
+        ? `-${xpLostPctSession}%`
+        : "0 XP";
+  const overviewSig = JSON.stringify([
+    run.xpPerHour, run.ttlSecs, projectedText, combatPct, run.safeRangeMin, run.safeRangeMax,
+    xpLostInfo.label, run.xpLostSession, run.xpLostPctSession, farmingLost, penaltyPct, atRisk,
+    hasReal, run.sessionSecs, run.areaSecs, stats.totalActiveSecs, stats.sessionCount, stats.levelsGainedSession,
+    run.deaths, stats.secsSinceLastDeath, streakText, deadliestName, deadliestNote,
+  ]);
+  renderIf("stats-overview", overviewSig, () => {
+    $("rs-kpis").replaceChildren(
+      h("article", { class: "st-card" },
+        h("h4", { class: "st-card-title" }, "Pace"),
+        h("dl", { class: "st-kv" },
+          statRow("XP/h", finite(run.xpPerHour) ? `${compact(run.xpPerHour)}/h` : "-"),
+          statRow("Next level", duration(run.ttlSecs)),
+          statRow("Projected XP", projectedText),
+          statRow("Combat XP", finite(run.xpPenaltyPct) ? h("span", { class: "sd-badge", dataset: { tone: combatTone } }, combatPct) : "-"))),
+      h("article", { class: "st-card" },
+        h("h4", { class: "st-card-title" }, "XP lost and at risk"),
+        h("dl", { class: "st-kv" },
+          statRow("XP lost", hasReal ? h("span", { class: xpLostInfo.danger ? "st-danger" : null, title: xpLostInfo.title }, xpLostInfo.label) : "-", farmingLost),
+          statRow("Session loss", sessionLossText),
+          statRow("XP at risk", h("span", { class: "sd-badge", dataset: { tone: riskTone } }, riskText)),
+          statRow("Safe band", finite(run.safeRangeMin) && finite(run.safeRangeMax) ? `${run.safeRangeMin}–${run.safeRangeMax}` : "-"))),
+      h("article", { class: "st-card" },
+        h("h4", { class: "st-card-title" }, "Time"),
+        h("dl", { class: "st-kv" },
+          statRow("Session", hasReal ? duration(run.sessionSecs) : "-"),
+          statRow("Current zone", hasReal ? duration(run.areaSecs) : "-"),
+          statRow("Total tracked", hasReal ? duration(stats.totalActiveSecs ?? 0) : "-"),
+          statRow("Sessions", `${stats.sessionCount ?? 0}`))),
+      h("article", { class: "st-card" },
+        h("h4", { class: "st-card-title" }, "Survival"),
+        h("dl", { class: "st-kv" },
+          statRow("Deaths", finite(run.deaths) ? String(run.deaths) : "-"),
+          statRow("Since last death", finite(stats.secsSinceLastDeath) ? duration(stats.secsSinceLastDeath) : "-"),
+          statRow("Deathless streak", streakText),
+          statRow("Deadliest zone", deadliestName, deadliestNote))),
+    );
+  });
+
+  const combatSecs = stats.sessionCombatSecs ?? 0;
+  const townSecs = stats.sessionTownSecs ?? 0;
+  const unfocusedSecs = stats.sessionUnfocusedSecs ?? 0;
+  const splitTotal = combatSecs + townSecs + unfocusedSecs;
+  const pct = (part) => (splitTotal > 0 ? Math.round((part / splitTotal) * 100) : 0);
+  setText($("rs-session-meta"), `${stats.levelsGainedSession ?? 0} ${(stats.levelsGainedSession ?? 0) === 1 ? "level" : "levels"} gained this session`);
+  const splitSig = JSON.stringify([combatSecs, townSecs, unfocusedSecs, run.loadSecs, stats.loadCount, stats.loadAvgSecs, stats.loadMaxSecs, stats.loadMaxArea, stats.kills, stats.sessionKills, stats.playedText, stats.monstersRemaining, stats.league]);
+  renderIf("stats-session", splitSig, () => {
+    const bar = splitTotal > 0
+      ? h("div", { class: "st-splitbar", role: "img", "aria-label": `Combat ${pct(combatSecs)}%, Town and hideout ${pct(townSecs)}%, Unfocused ${pct(unfocusedSecs)}%` },
+        combatSecs > 0 ? h("i", { dataset: { part: "combat" }, style: { width: `${(combatSecs / splitTotal) * 100}%` } }) : null,
+        townSecs > 0 ? h("i", { dataset: { part: "town" }, style: { width: `${(townSecs / splitTotal) * 100}%` } }) : null,
+        unfocusedSecs > 0 ? h("i", { dataset: { part: "unfocused" }, style: { width: `${(unfocusedSecs / splitTotal) * 100}%` } }) : null)
+      : h("div", { class: "st-splitbar st-splitbar-empty" });
+    const legend = h("div", { class: "st-splitleg" },
+      h("span", { dataset: { part: "combat" } }, h("i"), `Combat ${duration(combatSecs)} (${pct(combatSecs)}%)`),
+      h("span", { dataset: { part: "town" } }, h("i"), `Town / Hideout ${duration(townSecs)} (${pct(townSecs)}%)`),
+      h("span", { dataset: { part: "unfocused" } }, h("i"), `Unfocused ${duration(unfocusedSecs)} (${pct(unfocusedSecs)}%)`));
+    $("rs-split").replaceChildren(bar, legend);
+
+    const maxLoad = finite(stats.loadMaxSecs) ? `${stats.loadMaxSecs.toFixed(2)}s` : "-";
+    $("rs-loads").replaceChildren(
+      h("h4", { class: "st-card-title" }, "Loading screens"),
+      h("dl", { class: "st-kv" },
+        statRow("Total load time", finite(run.loadSecs) ? `${run.loadSecs.toFixed(1)}s` : "-"),
+        statRow("Load count", String(stats.loadCount ?? 0)),
+        statRow("Average load", finite(stats.loadAvgSecs) ? `${stats.loadAvgSecs.toFixed(2)}s` : "-"),
+        statRow("Slowest load", maxLoad, stats.loadMaxArea || null)));
+
+    const killsVal = finite(stats.kills) ? num(stats.kills) : "-";
+    const killsNote = finite(stats.sessionKills) ? `+${num(stats.sessionKills)} session` : (finite(stats.kills) ? null : "run /kills");
+    $("rs-commands").replaceChildren(
+      h("h4", { class: "st-card-title" }, "In-game slash commands"),
+      h("dl", { class: "st-kv" },
+        statRow("/kills", killsVal, killsNote),
+        statRow("/played", stats.playedText ?? "-", stats.playedText ? null : "run /played"),
+        statRow("/remaining", finite(stats.monstersRemaining) ? num(stats.monstersRemaining) : "-", finite(stats.monstersRemaining) ? "current zone" : "run /remaining"),
+        statRow("/whois league", stats.league ?? "-", stats.league ? null : "run /whois")));
+  });
+
+  const maps = run.mapRuns ?? [];
+  setText($("rs-maps-meta"), `${run.mapsCompleted ?? 0} completed · ${stats.sessionMapsCompleted ?? 0} this session`);
+  const mapsSig = JSON.stringify([
+    run.mapsCompleted, stats.sessionMapsCompleted, stats.mapsPerHour, run.mapAvgSecs,
+    stats.mapFastestSecs, stats.mapSlowestSecs, stats.mapAvgTier, stats.mapTotalPortals,
+    stats.mapDeathlessStreak, stats.mapBestDeathlessStreak,
+    maps.map((m) => [m.areaId, m.tier, m.areaLevel, m.secs, m.portals, m.deaths, m.xpLost, m.xpLostPct, m.startedTs, m.active]),
+  ]);
+  renderIf("stats-maps", mapsSig, () => {
+    const miniKpis = [
+      ["Completed", String(run.mapsCompleted ?? 0)],
+      ["Maps/h", finite(stats.mapsPerHour) ? stats.mapsPerHour.toFixed(1) : "-"],
+      ["Avg time", duration(run.mapAvgSecs)],
+      ["Fastest", duration(stats.mapFastestSecs)],
+      ["Slowest", duration(stats.mapSlowestSecs)],
+      ["Avg tier", finite(stats.mapAvgTier) ? `T${stats.mapAvgTier.toFixed(1)}` : "-"],
+      ["Portals", String(stats.mapTotalPortals ?? 0)],
+      ["Deathless", streakText],
+    ];
+    $("rs-maps-kpis").replaceChildren(...miniKpis.map(([k, v]) => h("div", { class: "st-mini-kpi" }, h("span", null, k), h("b", null, v))));
+    $("rs-maps-table").replaceChildren(statTable(
+      [
+        { label: "Tier" },
+        { label: "Map" },
+        { label: "Level", num: true },
+        { label: "Time", num: true },
+        { label: "Portals", num: true },
+        { label: "Deaths", num: true },
+        { label: "Est. XP lost", num: true },
+        { label: "Started", num: true },
+      ],
+      maps.map((entry) => ({
+        active: entry.active,
+        cols: [
+          h("span", { class: "sd-badge", dataset: { tone: entry.active ? "accent" : "neutral" } }, `T${entry.tier}`),
+          h("span", null, entry.areaName, entry.active ? [" ", h("span", { class: "sd-badge", dataset: { tone: "accent" } }, "Active")] : null),
+          String(entry.areaLevel),
+          duration(entry.secs),
+          String(entry.portals),
+          entry.deaths > 0 ? h("span", { class: "st-danger" }, String(entry.deaths)) : "0",
+          entry.xpLost > 0 ? h("span", { class: "st-danger" }, `-${compact(entry.xpLost)}`) : (entry.xpLostPct > 0 ? h("span", { class: "st-danger" }, `-${entry.xpLostPct}%`) : "-"),
+          entry.startedTs ? entry.startedTs.slice(0, 8) : "-",
+        ],
+      })),
+      "No endgame map runs recorded yet",
+    ));
+  });
+
+  const actSplits = stats.actSplits ?? [];
+  const bonuses = run.campaignBonuses ?? [];
+  setText($("rs-acts-meta"), `${actSplits.length} segments`);
+  const actsSig = JSON.stringify([actSplits, bonuses.map((b) => [b.group, b.status])]);
+  renderIf("stats-acts", actsSig, () => {
+    $("rs-acts-table").replaceChildren(statTable(
+      [
+        { label: "Part" },
+        { label: "Time", num: true },
+        { label: "Zones visited", num: true },
+        { label: "Deaths", num: true },
+        { label: "Bonuses", num: true },
+      ],
+      actSplits.map((split) => {
+        const groupBonuses = bonuses.filter((b) => b.group === split.name);
+        const earned = groupBonuses.filter((b) => b.status === "earned").length;
+        const missed = groupBonuses.filter((b) => b.status === "missed").length;
+        const bonusCell = groupBonuses.length
+          ? h("span", null, `${earned} / ${groupBonuses.length}`, missed > 0 ? [" ", h("span", { class: "sd-badge", dataset: { tone: "pending" } }, `${missed} missed`)] : null)
+          : "-";
+        return {
+          active: split.active,
+          cols: [
+            h("span", null, split.name, split.active ? [" ", h("span", { class: "sd-badge", dataset: { tone: "accent" } }, "Now")] : null),
+            split.secs > 0 ? duration(split.secs) : "-",
+            `${split.areasVisited} / ${split.areasTotal}`,
+            split.deaths > 0 ? h("span", { class: "st-danger" }, String(split.deaths)) : "0",
+            bonusCell,
+          ],
+        };
+      }),
+      "No act splits recorded yet",
+    ));
+  });
+
+  const levelTimes = [...(run.levelTimes ?? [])].sort((a, b) => b.level - a.level);
+  setText($("rs-levels-meta"), `${levelTimes.length} tracked`);
+  const levelsSig = JSON.stringify(levelTimes.map((entry) => [entry.level, entry.secs, entry.deaths, entry.xpLost, entry.xpLostPct, entry.done]));
+  renderIf("stats-levels", levelsSig, () => {
+    $("rs-levels-table").replaceChildren(statTable(
+      [
+        { label: "Level" },
+        { label: "Duration", num: true },
+        { label: "Avg XP/h", num: true },
+        { label: "Deaths", num: true },
+        { label: "Est. XP lost", num: true },
+      ],
+      levelTimes.map((entry) => {
+        const xpNeed = game ? needAt(entry.level) : 0;
+        const avgRate = entry.done && entry.secs > 0 && xpNeed > 0 ? `${compact((xpNeed * 3600) / entry.secs)}/h` : "-";
+        const lostCell = entry.xpLost > 0
+          ? h("span", { class: "st-danger" }, `-${compact(entry.xpLost)} (-${entry.xpLostPct}%)`)
+          : (entry.xpLostPct > 0 ? h("span", { class: "st-danger" }, `-${entry.xpLostPct}%`) : "-");
+        return {
+          active: !entry.done,
+          cols: [
+            h("span", null, `Level ${entry.level}`, !entry.done ? [" ", h("span", { class: "sd-badge", dataset: { tone: "accent" } }, "Now")] : null),
+            duration(entry.secs),
+            avgRate,
+            entry.deaths > 0 ? h("span", { class: "st-danger" }, String(entry.deaths)) : "0",
+            lostCell,
+          ],
+        };
+      }),
+      "No level splits recorded yet",
+    ));
+  });
+
+  const party = run.party ?? [];
+  setText($("rs-party-meta"), `${party.length} ${party.length === 1 ? "member" : "members"}`);
+  const partySig = JSON.stringify(party);
+  renderIf("stats-party", partySig, () => {
+    $("rs-party-table").replaceChildren(statTable(
+      [
+        { label: "Name" },
+        { label: "Class" },
+        { label: "Level", num: true },
+        { label: "Deaths", num: true },
+        { label: "Presence" },
+        { label: "Last seen", num: true },
+      ],
+      party.map((member) => ({
+        active: member.inArea,
+        cols: [
+          member.name,
+          member.class ?? "-",
+          finite(member.level) ? String(member.level) : "-",
+          member.deaths > 0 ? h("span", { class: "st-danger" }, String(member.deaths)) : "0",
+          h("span", { class: "sd-badge", dataset: { tone: member.inArea ? "success" : "neutral" } }, member.inArea ? "In area" : "Away"),
+          member.lastSeenTs || "-",
+        ],
+      })),
+      "No party members seen this session",
+    ));
+  });
 }
 
 function renderVetting() {
@@ -1788,11 +2111,19 @@ function renderGear() {
     ? new Date(linked.fetchedTsMs).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
     : "just now";
   summary.hidden = false;
-  renderIf("gear-summary", JSON.stringify([linked.characterName, linked.level, linked.ascendancy, linked.league, linked.fetchedTsMs, linked.passiveGraphIds.length, linked.equippedItems.length, linked.equippedSkills.length]), () => {
+  renderIf("gear-summary", JSON.stringify([linked.characterName, linked.level, linked.ascendancy, linked.account, linked.league, linked.fetchedTsMs, linked.passiveGraphIds.length, linked.equippedItems.length, linked.equippedSkills.length]), () => {
+    const summaryParts = [
+      linked.account,
+      linked.league,
+      `${linked.passiveGraphIds.length} passives`,
+      `${linked.equippedItems.length} gear slots`,
+      `${linked.equippedSkills.length} skills`,
+      `crawled ${crawledAt}`,
+    ].filter(Boolean);
     summary.replaceChildren(
       h("div", { class: "gr-char-meta" },
         h("b", null, `${linked.characterName} — Level ${linked.level} ${linked.ascendancy || linked.className}`),
-        h("span", null, `${linked.account} · ${linked.league} · ${linked.passiveGraphIds.length} passives · ${linked.equippedItems.length} gear slots · ${linked.equippedSkills.length} skills · crawled ${crawledAt}`)),
+        h("span", null, summaryParts.join(" · "))),
       h("div", { class: "sd-actions" },
         h("a", { class: "sd-btn sd-btn-sm", href: "#tree" }, "View passives on Tree")),
     );
@@ -2036,6 +2367,7 @@ function onState(next) {
   if (!game) {
     loadGame();
     renderChrome();
+    renderStats();
     renderCharacters();
     renderGear();
     renderFilter();
@@ -2070,6 +2402,7 @@ function onState(next) {
   syncView();
   refreshDetail();
   treeCtrl.update(next);
+  renderStats();
   renderGear();
   renderFilter();
   renderOverlay();

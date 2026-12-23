@@ -112,6 +112,8 @@ const MOMENTS = {
   },
   manor: async () => append((log, at) => areaLines(log, at, "G1_15", 15)),
   town: async () => append((log, at) => areaLines(log, at, "G2_town", 16)),
+  mapEnter: async () => append((log, at) => areaLines(log, at, "MapRustbowl", 75)),
+  mapDeath: async () => append((log, at) => log.at(at, `: ${CHARACTER} has been slain.`)),
   passive: async () =>
     append((log, at) => {
       log.at(at, "Successfully allocated passive skill id: armour7, name: Armour");

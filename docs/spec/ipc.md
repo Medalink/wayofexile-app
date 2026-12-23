@@ -14,7 +14,7 @@ Each actor owns its own file (no mixed writes):
 - `vetting.jsonl`: Append-only `VettingEntry` records (matched gameplay signal categories + unmatched `: ` system lines for beta testing on new patches; chat channels and instance server lines are excluded).
 - `upload-state.json`: `UploadState` (`server`, `installId`, `token`, `linked`, `accountName`, `lastPayloadHash`, `lastSyncMs`, `totalUploads`, `log`; credentials clear automatically when switching servers and `token` is never returned over IPC).
 - `progress.json`: `ProgressState` (`selectedBuildId`, `pinnedCharacter`, `tickedStepIds`, `claimedBonuses`, `atlasCounts`, `manualLevelOverride`, `recentKeys`).
-- `overlay.json`: `OverlayConfig` (`visible`, `editMode`, `opacity`, `snapGrid`, `widgets` map of `id -> { enabled, x, y, width, ignoreClicks }`, `layout`, `fittedHeight`). `x`/`y` are screen percentages of each widget's anchor: top-left for most, bottom-centre for `xp`, bottom-left for `gems`, bottom-right for `gear`, top-right for `vendor` and `passive`. No default position sits in the middle of the screen (25–75% across, 15–85% down). `passive` (the next passive after a level-up: the last three nodes on your path and the next one, held 10 s after it lands) `bonus` (the campaign bonus when you enter its zone, held 20 s) and `trial` (open Trials of Ascendancy when an unascended character enters town, held 20 s) show only during their moment, or in edit mode. A level-up also animates the newly due gems and gear into the `gems` and `gear` strips. `gems`, `gear`, `item` and `vendor` take clicks by default; the `vendor` widget is a Copy Regex button shown in town. When `layout` is below the current layout (3), loading resets every widget's position to the defaults, keeps its on/off and click settings, and drops widgets that no longer exist. The first time the overlay is shown and `fittedHeight` is null, the app sets `fontScale` from the screen height (1440 logical px = 100%, rounded to 5, clamped to 75–150) and records that height in `fittedHeight`; it never refits after that. The height comes from `[DISPLAY] resolution_height` in `poe2_production_Config.ini` (divided by the Windows display scale) when the game is not in borderless windowed mode, otherwise from the primary monitor. A `fontScale` other than 100 counts as the player's own choice and is kept.
+- `overlay.json`: `OverlayConfig` (`visible`, `editMode`, `opacity`, `snapGrid`, `widgets` map of `id -> { enabled, x, y, width, ignoreClicks }`, `layout`, `fittedHeight`). `x`/`y` are screen percentages of each widget's anchor: top-left for most, bottom-centre for `xp` and `xprisk`, bottom-left for `gems`, bottom-right for `gear`, top-right for `vendor` and `passive`. No default position sits in the middle of the screen (25–75% across, 15–85% down). `xprisk` (`x: 50, y: 99.6, width: 36`) aligns over PoE2's bottom-center 10-segment XP bar and shows only during endgame combat or in edit mode. `passive` (the next passive after a level-up: the last three nodes on your path and the next one, held 10 s after it lands) `bonus` (the campaign bonus when you enter its zone, held 20 s) and `trial` (open Trials of Ascendancy when an unascended character enters town, held 20 s) show only during their moment, or in edit mode. A level-up also animates the newly due gems and gear into the `gems` and `gear` strips. `gems`, `gear`, `item` and `vendor` take clicks by default; the `vendor` widget is a Copy Regex button shown in town. When `layout` is below the current layout (4), loading resets every widget's position to the defaults (preserving default `width` values such as `xprisk`'s `36`), keeps its on/off and click settings, and drops widgets that no longer exist. The first time the overlay is shown and `fittedHeight` is null, the app sets `fontScale` from the screen height (1440 logical px = 100%, rounded to 5, clamped to 75–150) and records that height in `fittedHeight`; it never refits after that. The height comes from `[DISPLAY] resolution_height` in `poe2_production_Config.ini` (divided by the Windows display scale) when the game is not in borderless windowed mode, otherwise from the primary monitor. A `fontScale` other than 100 counts as the player's own choice and is kept.
 - `art/`: Cached official PoE2 icons (`ggg/` trade data and signed URL index, `items/` cached `web.poecdn.com` PNGs) plus optional local overrides. Dark-masked zone banners live in `app/ui/art/zones/`; passive tree data and art are bundled in `app/ui/art/tree/` (`data.json`, `atlas.json`, WebP sheets) and read by the UI directly.
 - `builds/`: Imported builds (`.xml` PoB2 exports, `.build` Build Planner files, `.maxroll.json` Maxroll profiles) plus `cache/` (24h local cache for fetched Maxroll guides/planners, `poe.ninja` characters/PoBs, and `pobb.in` pastes).
 
@@ -116,6 +116,36 @@ Each actor owns its own file (no mixed writes):
     ],
     "mapsCompleted": 3,
     "mapAvgSecs": "number | null",
+    "stats": {
+      "league": "string | null",
+      "kills": "number | null",
+      "sessionKills": "number | null",
+      "playedText": "string | null",
+      "monstersRemaining": "number | null",
+      "sessionCount": 1,
+      "totalActiveSecs": 11040,
+      "levelsGainedSession": 3,
+      "sessionCombatSecs": 8400,
+      "sessionTownSecs": 2640,
+      "sessionUnfocusedSecs": 300,
+      "loadCount": 12,
+      "loadAvgSecs": 2.85,
+      "loadMaxSecs": 6.4,
+      "loadMaxArea": "string | null",
+      "deathXpAtRisk": 0,
+      "deathFarmingSecsLost": "number | null",
+      "secsSinceLastDeath": "number | null",
+      "deadliestArea": { "areaName": "Rustbowl", "deaths": 2, "xpLost": 15300 },
+      "sessionMapsCompleted": 3,
+      "mapsPerHour": 12.5,
+      "mapFastestSecs": 140,
+      "mapSlowestSecs": 240,
+      "mapAvgTier": 11.0,
+      "mapTotalPortals": 5,
+      "mapDeathlessStreak": 1,
+      "mapBestDeathlessStreak": 2,
+      "actSplits": [{ "name": "Act 1", "secs": 1800, "deaths": 0, "areasVisited": 12, "areasTotal": 14, "active": false }]
+    },
     "allocatedPassiveIds": ["energy_shield15"],
     "recentLog": [{ "ts": "19:04:18", "kind": "area", "text": "Generating level 11 area \"G1_12\"" }]
   },
@@ -172,7 +202,8 @@ Each actor owns its own file (no mixed writes):
     "hotkeys": { "toggleOverlay": null, "toggleEdit": null, "copyVendor": null },
     "widgets": {
       "where": { "enabled": false, "x": 1, "y": 9 },
-      "xp": { "enabled": true, "x": 50, "y": 98.2 },
+      "xp": { "enabled": true, "x": 50, "y": 94.5 },
+      "xprisk": { "enabled": true, "x": 50, "y": 99.6, "width": 36 },
       "donow": { "enabled": false, "x": 1, "y": 12 },
       "gems": { "enabled": true, "x": 0.5, "y": 74 },
       "gear": { "enabled": true, "x": 99.5, "y": 72, "ignoreClicks": false },
@@ -182,7 +213,7 @@ Each actor owns its own file (no mixed writes):
       "bonus": { "enabled": true, "x": 0.5, "y": 14 },
       "trial": { "enabled": true, "x": 0.5, "y": 22 }
     },
-    "layout": 3,
+    "layout": 4,
     "fittedHeight": 1440
   },
   "lastGradedItem": {
@@ -242,7 +273,7 @@ A `suggested` vendor regex has two quoted groups, and the game shows only items 
 - `set_settings(patch: SettingsPatch) -> AppSnapshot` (validates and canonicalizes `patch.upload.server` when `patch.upload.enabled` is true; rejects non-HTTPS remote origins, credentials, paths, or queries)
 - `ingest_now() -> AppSnapshot`
 - `select_build(build_id: String) -> AppSnapshot`
-- `import_build(source: String, name: Option<String>, profile_index: Option<usize>) -> ImportBuildResult` (`{ status: "imported", build, snapshot }` or `{ status: "chooseProfile", title, author, sourceUrl, profiles }`; supports Maxroll PoE2 guide/planner URLs, `poe.ninja` PoE2 character and PoB URLs, `pobb.in` links, PoB2 share codes, PoB2 XML, `.build` JSON, and Maxroll planner JSON; directs Mobalytics URLs to export codes or `.zip` / `.build` file import)
+- `import_build(source: String, name: Option<String>, profile_index: Option<usize>) -> ImportBuildResult` (`{ status: "imported", build, snapshot }` or `{ status: "chooseProfile", title, author, sourceUrl, profiles }`; supports Maxroll PoE2 guide/planner URLs, `poe.ninja` PoE2 `/poe2/profile/<account>/<league>/character/<name>`, `/poe2/builds/<league>/character/<account>/<name>`, and `/poe2/pob/<id>` URLs, `pobb.in` links, PoB2 share codes, PoB2 XML, `.build` JSON, and Maxroll planner JSON; directs Mobalytics URLs to export codes or `.zip` / `.build` file import)
 - `import_build_file(file_name: String, bytes: Vec<u8>) -> ImportFileResult` (imports uploaded `.zip` multi-variant Build Planner archives such as Mobalytics exports, `.build`, or `.xml` files; auto-selects the variant matching the player's current level when known)
 - `delete_imported_build(build_id: String) -> AppSnapshot` (deletes only files under `<data>/builds/`)
 - `set_build_vendor_regex(build_id: String, pattern: Option<String>) -> AppSnapshot` (sets or resets custom vendor search regex, max 250 chars)
@@ -277,7 +308,7 @@ A `suggested` vendor regex has two quoted groups, and the game shows only items 
 - `upload_unlink() -> Result<UploadStatusView, String>` (unlinks this install via `DELETE /api/v1/installs/me/link`)
 - `toggle_passive_node(graph_id: u32, allocated: bool) -> AppSnapshot` (sets a manual passive allocation override for the active character)
 - `clear_manual_passives() -> AppSnapshot` (clears manual passive allocation overrides for the active character)
-- `link_poeninja_character(url: String) -> AppSnapshot` (links a `poe.ninja` PoE2 character URL for the active character, crawls its live PoB2 XML, grades equipped gear against the active build, and auto-ticks allocated passives)
+- `link_poeninja_character(url: String) -> AppSnapshot` (links a `poe.ninja` PoE2 `/poe2/profile/<account>/<league>/character/<name>`, `/poe2/builds/<league>/character/<account>/<name>`, or `/poe2/pob/<id>` URL for the active character, crawls its PoB2 XML, grades equipped gear against the active build, and auto-ticks allocated passives)
 - `refresh_poeninja_character() -> AppSnapshot` (re-crawls the active character's linked `poe.ninja` URL)
 - `unlink_poeninja_character() -> AppSnapshot` (clears the linked `poe.ninja` URL and cached gear/passive snapshot for the active character)
 - `inspect_loot_filters() -> LootFilterReport` (reads local `*.filter` and subscribed `OnlineFilters/*` files, checks strictness vs current level, evaluates active build item bases, and produces a level-synced `.filter` override block)
