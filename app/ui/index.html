@@ -288,6 +288,12 @@
           <span class="sd-badge" id="tr-search-count" data-tone="accent" hidden></span>
         </div>
         <div class="tr-controls">
+          <div class="sd-btn-group tr-ws-group" id="tr-ws-group" role="group" aria-label="Weapon set filter" hidden>
+            <button class="sd-btn sd-btn-sm" type="button" data-ws="0" aria-pressed="true">All</button>
+            <button class="sd-btn sd-btn-sm" type="button" data-ws="1" aria-pressed="false">Set 1</button>
+            <button class="sd-btn sd-btn-sm" type="button" data-ws="2" aria-pressed="false">Set 2</button>
+            <button class="sd-btn sd-btn-sm" type="button" id="tr-ws-3" data-ws="3" aria-pressed="false" hidden>Set 3</button>
+          </div>
           <label class="sd-check tr-check"><input type="checkbox" role="switch" id="tr-build-only"> Build only</label>
           <button class="sd-btn sd-btn-sm" type="button" id="tr-fit-build">Fit build</button>
           <button class="sd-btn sd-btn-ghost sd-btn-sm" type="button" id="tr-fit-all">Fit all</button>
@@ -303,6 +309,9 @@
           <span class="tr-leg"><i data-k="due"></i>Due</span>
           <span class="tr-leg"><i data-k="later"></i>Planned</span>
           <span class="tr-leg"><i data-k="extra"></i>Off-plan</span>
+          <span class="tr-leg" id="tr-leg-ws1" hidden><i data-k="ws1"></i>Set 1</span>
+          <span class="tr-leg" id="tr-leg-ws2" hidden><i data-k="ws2"></i>Set 2</span>
+          <span class="tr-leg" id="tr-leg-ws3" hidden><i data-k="ws3"></i>Set 3</span>
         </div>
         <div class="tr-empty" id="tr-empty" hidden>
           <p id="tr-empty-msg">Loading passive tree graph...</p>
@@ -385,22 +394,22 @@
         </section>
       </section>
 
-      <section class="pw-page" data-page="gear" id="gear" aria-label="Gear and poe.ninja character" hidden>
+      <section class="pw-page" data-page="gear" id="gear" aria-label="Gear and character snapshot" hidden>
         <h2 class="pw-pagetitle">Character gear</h2>
         <section class="pw-panel" aria-labelledby="gr-link-h">
           <header class="pw-panel-head">
-            <div class="pw-panel-title"><h3 id="gr-link-h">Linked poe.ninja character</h3><span class="sd-badge" id="gr-badge" data-tone="neutral">Not linked</span></div>
+            <div class="pw-panel-title"><h3 id="gr-link-h">Character snapshot</h3><span class="sd-badge" id="gr-badge" data-tone="neutral">Not loaded</span></div>
             <div class="sd-actions">
-              <button class="sd-btn sd-btn-ghost sd-btn-sm" type="button" id="gr-change-btn" aria-expanded="false" aria-controls="gr-link-form" hidden>Change link</button>
+              <button class="sd-btn sd-btn-ghost sd-btn-sm" type="button" id="gr-change-btn" aria-expanded="false" aria-controls="gr-link-form" hidden>Change</button>
               <button class="sd-btn sd-btn-sm" type="button" id="gr-refresh-btn" hidden>Refresh</button>
-              <button class="sd-btn sd-btn-ghost sd-btn-sm" type="button" id="gr-unlink-btn" hidden>Unlink</button>
+              <button class="sd-btn sd-btn-ghost sd-btn-sm" type="button" id="gr-unlink-btn" hidden>Clear</button>
             </div>
           </header>
           <form class="gr-link-form" id="gr-link-form">
-            <label class="sd-field-label" for="gr-url">poe.ninja PoE2 character or PoB link</label>
+            <label class="sd-field-label" for="gr-url">PoB2 share code, XML, pobb.in, or poe.ninja link</label>
             <div class="gr-link-row">
-              <input class="sd-input" id="gr-url" type="url" spellcheck="false" autocomplete="off" placeholder="https://poe.ninja/poe2/profile/<account>/<league>/character/<name> or /poe2/pob/<id>">
-              <button class="sd-btn sd-btn-primary" type="submit" id="gr-link-btn">Link &amp; crawl</button>
+              <textarea class="sd-input gr-url-input" id="gr-url" rows="1" spellcheck="false" autocomplete="off" placeholder="Paste a PoB2 share code, XML, pobb.in/&lt;id&gt;, or poe.ninja link"></textarea>
+              <button class="sd-btn sd-btn-primary" type="submit" id="gr-link-btn">Load character</button>
             </div>
           </form>
           <p class="pw-import-status" id="gr-status" role="status" aria-live="polite" hidden></p>

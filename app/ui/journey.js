@@ -76,7 +76,7 @@ function gemRow(row, target, linked, tile) {
     h("div", { class: "jx-gem-compare" },
       target.previous && group(guideName(target.previous), prior && before),
       group(guideName(target.guide), skill.supports),
-      equipped && group(`${linked.characterName} · Gear snapshot`, equipped.supports.map((name) => ({ name })))));
+      equipped && group(linked.characterName ? `${linked.characterName} · Gear snapshot` : "Gear snapshot · PoB2", equipped.supports.map((name) => ({ name })))));
 }
 
 export function createGemJourney(tile, center) {
@@ -132,7 +132,7 @@ export function createGemJourney(tile, center) {
     }
     preview = !!next && preview;
     byId("jx-guide-title").textContent = run.areaName ? [run.areaPart, run.areaName].filter(Boolean).join(" · ") : build.name;
-    byId("jx-gear-source").textContent = linked?.equippedSkills?.length ? `Gear snapshot · ${linked.characterName}` : "Equipped gems unknown";
+    byId("jx-gear-source").textContent = linked?.equippedSkills?.length ? (linked.characterName ? `Gear snapshot · ${linked.characterName}` : "Gear snapshot · PoB2") : "Equipped gems unknown";
 
     const card = (point, title, subtitle) => h("button", { type: "button", class: "jx-gem-card", disabled: !next },
       point === current && art && h("img", { class: "jx-gem-scene", alt: "", src: `art/zones/${art}` }),

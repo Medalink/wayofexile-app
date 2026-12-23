@@ -580,12 +580,8 @@ impl Workspace {
         let run = reducer::reduce(&events, self.game, &progress, self.log_now_ms());
         let builds = self.refresh_builds_for(&settings);
         let health = self.health(&settings, &builds);
-        let user_picked = progress.pinned_character.is_some()
-            && progress
-                .selected_character_session_ms
-                .is_some_and(|ts| ts >= run.latest_session_ts_ms);
         let in_game_detected = run.detected_in_session && run.character_name.is_some();
-        let character_loaded = in_game_detected || user_picked;
+        let (char_key, character_loaded) = loaded_character_state(&progress, &run);
         let active_character = if character_loaded {
             progress
                 .pinned_character
@@ -594,10 +590,6 @@ impl Workspace {
         } else {
             None
         };
-        let char_key = reducer::bonus_character_key(
-            progress.pinned_character.as_deref(),
-            run.character_name.as_deref(),
-        );
         let characters = build_character_summaries(
             &progress,
             active_character.as_deref(),
@@ -613,8 +605,12 @@ impl Workspace {
             .unwrap_or_default();
         let manual_passives = progress.manual_passive_nodes.get(&char_key);
         let manual_passive_count = manual_passives.map_or(0, |map| map.len() as u32);
-        let mut allocated_set: std::collections::BTreeSet<u32> = run
-            .allocated_passive_ids
+        let logged_passives: &[String] = if character_loaded {
+            &run.allocated_passive_ids
+        } else {
+            &[]
+        };
+        let mut allocated_set: std::collections::BTreeSet<u32> = logged_passives
             .iter()
             .filter_map(|pid| self.game.passives.get(pid).map(|p| p.graph_id))
             .collect();
@@ -628,13 +624,29 @@ impl Workspace {
                 }
             }
         }
+        let allocated_passive_weapon_sets: std::collections::BTreeMap<u32, u8> = linked_character
+            .as_ref()
+            .map(|character| {
+                character
+                    .passive_weapon_sets
+                    .iter()
+                    .filter(|(graph_id, _)| allocated_set.contains(graph_id))
+                    .map(|(&graph_id, &ws)| (graph_id, ws))
+                    .collect()
+            })
+            .unwrap_or_default();
         let allocated_passive_graph_ids: Vec<u32> = allocated_set.into_iter().collect();
         let active_build = progress
             .selected_build_id
             .as_deref()
             .and_then(|id| self.catalog_active(id))
             .map(|mut build| {
-                builds::apply_auto_ticks(&mut build, &run, &linked_graph_ids, manual_passives);
+                builds::apply_auto_ticks(
+                    &mut build,
+                    logged_passives,
+                    &linked_graph_ids,
+                    manual_passives,
+                );
                 if let Some(custom) = progress.custom_vendor_regexes.get(&build.id) {
                     build.vendor_regexes.retain(|item| item.pattern != *custom);
                     build.vendor_regexes.insert(
@@ -706,6 +718,7 @@ impl Workspace {
             linked_poeninja_url,
             linked_character,
             allocated_passive_graph_ids,
+            allocated_passive_weapon_sets,
             manual_passive_count,
             loot_filter,
             vetting: reducer::build_vetting(&events, &unmatched),
@@ -1341,10 +1354,7 @@ impl Workspace {
         let progress = self.load_progress()?;
         let events = self.load_events()?;
         let run = reducer::reduce(&events, self.game, &progress, self.log_now_ms());
-        Ok(reducer::bonus_character_key(
-            progress.pinned_character.as_deref(),
-            run.character_name.as_deref(),
-        ))
+        Ok(loaded_character_key(&progress, &run))
     }
 
     pub fn save_linked_character(
@@ -1371,27 +1381,34 @@ impl Workspace {
         {
             return Ok(false);
         }
-        let profile = progress
-            .characters
-            .entry(linked.character_name.clone())
-            .or_insert_with(|| CharacterProfile {
-                name: linked.character_name.clone(),
-                ..CharacterProfile::default()
-            });
-        if !linked.class_name.is_empty() {
-            profile.class_name = Some(linked.class_name.clone());
+        let trimmed_name = linked.character_name.trim();
+        if !trimmed_name.is_empty() {
+            let profile = progress
+                .characters
+                .entry(trimmed_name.to_owned())
+                .or_insert_with(|| CharacterProfile {
+                    name: trimmed_name.to_owned(),
+                    ..CharacterProfile::default()
+                });
+            if !linked.class_name.is_empty() {
+                profile.class_name = Some(linked.class_name.clone());
+            }
+            if !linked.ascendancy.is_empty() {
+                profile.ascendancy = Some(linked.ascendancy.clone());
+            }
+            if linked.level > 0 {
+                profile.level = Some(linked.level);
+            }
+            profile.last_seen_ms = profile.last_seen_ms.max(linked.fetched_ts_ms);
+            progress.hidden_characters.remove(trimmed_name);
         }
-        if !linked.ascendancy.is_empty() {
-            profile.ascendancy = Some(linked.ascendancy.clone());
+        if !linked.url.trim().is_empty() {
+            progress
+                .poeninja_links
+                .insert(target_key.clone(), linked.url.clone());
+        } else {
+            progress.poeninja_links.remove(&target_key);
         }
-        if linked.level > 0 {
-            profile.level = Some(linked.level);
-        }
-        profile.last_seen_ms = profile.last_seen_ms.max(linked.fetched_ts_ms);
-        progress.hidden_characters.remove(&linked.character_name);
-        progress
-            .poeninja_links
-            .insert(target_key.clone(), linked.url.clone());
         progress.linked_characters.insert(target_key, linked);
         self.save_progress(&progress)?;
         Ok(true)
@@ -1402,10 +1419,7 @@ impl Workspace {
         let mut progress = self.load_progress()?;
         let events = self.load_events()?;
         let run = reducer::reduce(&events, self.game, &progress, self.log_now_ms());
-        let char_key = reducer::bonus_character_key(
-            progress.pinned_character.as_deref(),
-            run.character_name.as_deref(),
-        );
+        let char_key = loaded_character_key(&progress, &run);
         progress.poeninja_links.remove(&char_key);
         progress.linked_characters.remove(&char_key);
         self.save_progress(&progress)?;
@@ -1417,15 +1431,13 @@ impl Workspace {
         let mut progress = self.load_progress()?;
         let events = self.load_events()?;
         let run = reducer::reduce(&events, self.game, &progress, self.log_now_ms());
-        let char_key = reducer::bonus_character_key(
-            progress.pinned_character.as_deref(),
-            run.character_name.as_deref(),
-        );
-        let base_from_log = run
-            .allocated_passive_ids
-            .iter()
-            .filter_map(|pid| self.game.passives.get(pid).map(|p| p.graph_id))
-            .any(|id| id == graph_id);
+        let (char_key, character_loaded) = loaded_character_state(&progress, &run);
+        let base_from_log = character_loaded
+            && run
+                .allocated_passive_ids
+                .iter()
+                .filter_map(|pid| self.game.passives.get(pid).map(|p| p.graph_id))
+                .any(|id| id == graph_id);
         let base_from_linked = progress
             .linked_characters
             .get(&char_key)
@@ -1454,10 +1466,7 @@ impl Workspace {
         let mut progress = self.load_progress()?;
         let events = self.load_events()?;
         let run = reducer::reduce(&events, self.game, &progress, self.log_now_ms());
-        let char_key = reducer::bonus_character_key(
-            progress.pinned_character.as_deref(),
-            run.character_name.as_deref(),
-        );
+        let char_key = loaded_character_key(&progress, &run);
         progress.manual_passive_nodes.remove(&char_key);
         self.save_progress(&progress)?;
         Ok(progress)
@@ -1585,6 +1594,28 @@ impl Workspace {
             base64_encode(&bytes)
         )))
     }
+}
+
+fn loaded_character_state(progress: &ProgressState, run: &RunState) -> (String, bool) {
+    let user_picked = progress.pinned_character.is_some()
+        && progress
+            .selected_character_session_ms
+            .is_some_and(|ts| ts >= run.latest_session_ts_ms);
+    let in_game_detected = run.detected_in_session && run.character_name.is_some();
+    if in_game_detected || user_picked {
+        let key = progress
+            .pinned_character
+            .clone()
+            .or_else(|| run.character_name.clone())
+            .unwrap_or_else(|| "_default".to_owned());
+        (key, true)
+    } else {
+        ("_default".to_owned(), false)
+    }
+}
+
+fn loaded_character_key(progress: &ProgressState, run: &RunState) -> String {
+    loaded_character_state(progress, run).0
 }
 
 fn json_has_name(raw: &str) -> bool {
@@ -1805,6 +1836,18 @@ fn build_character_summaries(
         .values()
         .map(|profile| {
             let linked = progress.linked_characters.get(&profile.name);
+            let url_lower = progress
+                .poeninja_links
+                .get(&profile.name)
+                .map(|url| url.trim().to_ascii_lowercase());
+            let (snapshot_source, has_poeninja_link) = match url_lower.as_deref() {
+                Some(url) if url.contains("poe.ninja") || url.contains("poe2.ninja") => {
+                    (Some("poe.ninja".to_owned()), true)
+                }
+                Some(url) if url.contains("pobb.in") => (Some("pobb.in".to_owned()), false),
+                Some("") | None if linked.is_some() => (Some("PoB2".to_owned()), false),
+                _ => (None, false),
+            };
             CharacterSummary {
                 name: profile.name.clone(),
                 class_name: profile.class_name.clone().or_else(|| {
@@ -1824,7 +1867,8 @@ fn build_character_summaries(
                 area_name: profile.area_name.clone(),
                 last_seen_ms: profile.last_seen_ms,
                 selected_build_id: profile.selected_build_id.clone(),
-                has_poeninja_link: progress.poeninja_links.contains_key(&profile.name),
+                has_poeninja_link,
+                snapshot_source,
                 active: active_name == Some(profile.name.as_str()),
                 detected_in_game: detected_name == Some(profile.name.as_str()),
             }

@@ -1,5 +1,5 @@
 use crate::model::{
-    ActiveBuild, BuildStep, ItemGrade, ItemRarity, ItemVerdict, ModMatch, StepKind,
+    ActiveBuild, BuildFormat, BuildStep, ItemGrade, ItemRarity, ItemVerdict, ModMatch, StepKind,
 };
 
 const SECTION_SEPARATOR: &str = "--------";
@@ -324,16 +324,49 @@ fn verdict_for(percent: u8) -> ItemVerdict {
     }
 }
 
-pub fn grade(item: &ParsedItem, build: Option<&ActiveBuild>) -> ItemGrade {
-    let prefixes = slot_prefixes(&item.item_class);
-    let best = build.and_then(|active| {
-        active
-            .steps
-            .iter()
-            .filter(|step| step_fits_slot(step, prefixes))
-            .map(|step| (step, score_step(item, step)))
-            .max_by_key(|(_, score)| score.percent)
-    });
+fn equipped_slot_targets(equipped_slot: &str, format: BuildFormat) -> &'static [&'static str] {
+    match equipped_slot {
+        "Weapon 1" => &["weapon1", "weapon"],
+        "Weapon 2" => {
+            if format == BuildFormat::Pob2 {
+                &["weapon2"]
+            } else {
+                &["offhand", "offhand1"]
+            }
+        }
+        "Weapon 1 (Set 2)" => {
+            if format == BuildFormat::Pob2 {
+                &["weapon1swap"]
+            } else {
+                &["weapon2"]
+            }
+        }
+        "Weapon 2 (Set 2)" => {
+            if format == BuildFormat::Pob2 {
+                &["weapon2swap"]
+            } else {
+                &["offhand2"]
+            }
+        }
+        "Weapon 1 (Set 3)" => {
+            if format == BuildFormat::Pob2 {
+                &["weapon1set3"]
+            } else {
+                &["weapon3"]
+            }
+        }
+        "Weapon 2 (Set 3)" => {
+            if format == BuildFormat::Pob2 {
+                &["weapon2set3"]
+            } else {
+                &["offhand3"]
+            }
+        }
+        _ => &[],
+    }
+}
+
+fn finish_grade(item: &ParsedItem, best: Option<(&BuildStep, StepScore)>) -> ItemGrade {
     let (slot, percent, matched_mods) = match best {
         Some((step, score)) => (step.label.clone(), score.percent, score.matches),
         None => (default_slot(&item.item_class).to_owned(), 0, Vec::new()),
@@ -349,6 +382,51 @@ pub fn grade(item: &ParsedItem, build: Option<&ActiveBuild>) -> ItemGrade {
         verdict: verdict_for(percent),
         matched_mods,
     }
+}
+
+fn best_class_match<'a>(
+    item: &ParsedItem,
+    active: &'a ActiveBuild,
+) -> Option<(&'a BuildStep, StepScore)> {
+    let prefixes = slot_prefixes(&item.item_class);
+    active
+        .steps
+        .iter()
+        .filter(|step| step_fits_slot(step, prefixes))
+        .map(|step| (step, score_step(item, step)))
+        .max_by_key(|(_, score)| score.percent)
+}
+
+pub fn grade_equipped(
+    item: &ParsedItem,
+    build: Option<&ActiveBuild>,
+    equipped_slot: &str,
+) -> Option<ItemGrade> {
+    let active = build?;
+    let targets = equipped_slot_targets(equipped_slot, active.format);
+    let best = if !targets.is_empty() {
+        Some(
+            active
+                .steps
+                .iter()
+                .filter(|step| {
+                    step.kind == StepKind::Item
+                        && targets.contains(&normalize_label(&step.label).as_str())
+                })
+                .map(|step| (step, score_step(item, step)))
+                .max_by_key(|(_, score)| score.percent)?,
+        )
+    } else {
+        best_class_match(item, active)
+    };
+    Some(finish_grade(item, best))
+}
+
+pub fn grade(item: &ParsedItem, build: Option<&ActiveBuild>) -> ItemGrade {
+    finish_grade(
+        item,
+        build.and_then(|active| best_class_match(item, active)),
+    )
 }
 
 pub fn grade_text(raw: &str, build: Option<&ActiveBuild>) -> Option<ItemGrade> {

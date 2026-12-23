@@ -6,11 +6,13 @@ import { planLevels } from "./tree-route.js";
 
 const GLOW = {
   due: { color: "#ffcf6b", alpha: 0.95 },
-  later: { color: "#7aa7ff", alpha: 0.4 },
+  later: { color: "#a38bff", alpha: 0.4 },
   extra: { color: "#ff5a4f", alpha: 0.85 },
   search: { color: "#fff07a", alpha: 1, pulse: 5, scale: 1.15 },
   selected: { color: "#ffffff", alpha: 1, scale: 1.1 },
 };
+const WS_LABEL = { 1: "Weapon Set 1", 2: "Weapon Set 2", 3: "Weapon Set 3" };
+const WS_SHORT = { 1: "Set 1", 2: "Set 2", 3: "Set 3" };
 const LABEL_LIMIT = 80;
 const LABEL_ZOOM = 0.42;
 
@@ -28,6 +30,8 @@ export function createTreeController({ call, applySnapshot, toast }) {
   let rendererSig = "";
   let loading = false;
   let allocatedRaw = new Map();
+  let planRaw = new Map();
+  let linkedRaw = new Map();
   let failed = false;
   let snap = null;
   let scrubLevel = 1;
@@ -47,9 +51,13 @@ export function createTreeController({ call, applySnapshot, toast }) {
   const drag = { active: false, moved: false, lastX: 0, lastY: 0 };
 
   let planLevelById = new Map();
+  let planWeaponSetById = new Map();
+  let allocWeaponSetById = new Map();
+  let linkedAllocatedSet = new Set();
   let allocatedSet = new Set();
   let attributeChoiceByIndex = new Map();
   let searchMatches = new Set();
+  let weaponSetFilter = 0;
 
   function isVisible() {
     const page = $("tree");
@@ -58,7 +66,7 @@ export function createTreeController({ call, applySnapshot, toast }) {
 
   function nodeOf(id) {
     const index = model?.bySkill.get(id);
-    return index === undefined ? null : nodeView(model, index, buildAscendancy());
+    return index === undefined ? null : nodeView(model, index, buildAscendancy(), buildClassName());
   }
 
   function canonicalId(id) {
@@ -82,14 +90,69 @@ export function createTreeController({ call, applySnapshot, toast }) {
     const build = snap?.activeBuild;
     const levels = planLevels(build, (id) => Boolean(nodeOf(id)?.ascendancy));
     planLevelById = new Map();
+    planRaw = new Map();
     for (const [id, level] of levels) {
       const key = canonicalId(id);
-      if (!planLevelById.has(key)) planLevelById.set(key, level);
+      if (!planLevelById.has(key)) {
+        planLevelById.set(key, level);
+        planRaw.set(key, id);
+      }
     }
     allocatedRaw = new Map();
     for (const id of snap?.allocatedPassiveGraphIds ?? []) allocatedRaw.set(canonicalId(id), id);
     allocatedSet = new Set(allocatedRaw.keys());
+    linkedAllocatedSet = new Set();
+    linkedRaw = new Map();
+    for (const id of snap?.linkedCharacter?.passiveGraphIds ?? []) {
+      const key = canonicalId(id);
+      linkedAllocatedSet.add(key);
+      if (!linkedRaw.has(key)) linkedRaw.set(key, id);
+    }
+    planWeaponSetById = new Map();
+    for (const [rawId, ws] of Object.entries(build?.passiveWeaponSets ?? {})) {
+      const setNum = Number(ws);
+      if (setNum >= 1 && setNum <= 3) planWeaponSetById.set(canonicalId(Number(rawId)), setNum);
+    }
+    allocWeaponSetById = new Map();
+    for (const [rawId, ws] of Object.entries(snap?.allocatedPassiveWeaponSets ?? {})) {
+      const setNum = Number(ws);
+      if (setNum >= 1 && setNum <= 3) allocWeaponSetById.set(canonicalId(Number(rawId)), setNum);
+    }
     attributeChoiceByIndex = model ? attributeChoices(model, build) : new Map();
+  }
+
+  function weaponSetOf(id) {
+    if (allocatedSet.has(id)) {
+      if (allocWeaponSetById.has(id)) return allocWeaponSetById.get(id);
+      if (linkedAllocatedSet.has(id)) return 0;
+      return planWeaponSetById.get(id) ?? 0;
+    }
+    if (planLevelById.has(id)) return planWeaponSetById.get(id) ?? 0;
+    return 0;
+  }
+
+  function weaponSetPresence() {
+    let has1 = false;
+    let has2 = false;
+    let has3 = false;
+    for (const id of new Set([...planLevelById.keys(), ...allocatedSet])) {
+      const ws = weaponSetOf(id);
+      if (ws === 1) has1 = true;
+      else if (ws === 2) has2 = true;
+      else if (ws === 3) has3 = true;
+    }
+    const linkedAsc = model ? ascendancyIdFor(model, snap?.linkedCharacter?.ascendancy) : null;
+    const linkedClsIdx = model
+      ? (classIndexFor(model, snap?.linkedCharacter?.ascendancy) ?? classIndexFor(model, snap?.linkedCharacter?.className))
+      : null;
+    const linkedClsName = linkedClsIdx == null ? null : model.classes[linkedClsIdx].name;
+    const isDuelist = buildAscendancy() === "Duelist1"
+      || buildClassName() === "Duelist"
+      || linkedAsc === "Duelist1"
+      || linkedClsName === "Duelist";
+    const hasManifold = allocatedSet.has(50042) || planLevelById.has(50042);
+    const hasAny = has1 || has2 || has3;
+    return { has1, has2, has3, hasAny, showSet3: has3 || isDuelist || hasManifold, showGroup: hasAny || isDuelist || hasManifold };
   }
 
   function nodeName(node) {
@@ -102,22 +165,28 @@ export function createTreeController({ call, applySnapshot, toast }) {
     const q = searchQuery.trim().toLowerCase();
     if (!q || !model) return;
     const ascendancy = buildAscendancy();
+    const className = buildClassName();
     const shown = drawnAscendancy(model, ascendancy);
     for (const base of model.nodes) {
       if (base.hidden || base.kind === "classStart" || (base.ascendancy && base.ascendancy !== shown)) continue;
-      const node = nodeView(model, base.index, ascendancy);
+      const node = nodeView(model, base.index, ascendancy, className);
       if (node.name.toLowerCase().includes(q) || node.stats.some((line) => line.toLowerCase().includes(q)) || node.choices.some((lines) => lines.some((line) => line.toLowerCase().includes(q)))) searchMatches.add(node.skill);
     }
   }
 
   function buildAscendancy() {
     if (!model) return null;
-    return ascendancyIdFor(model, snap?.activeBuild?.ascendancy) ?? ascendancyIdFor(model, snap?.run?.characterClass);
+    return ascendancyIdFor(model, snap?.activeBuild?.ascendancy)
+      ?? ascendancyIdFor(model, snap?.linkedCharacter?.ascendancy)
+      ?? ascendancyIdFor(model, snap?.run?.characterClass);
   }
 
   function buildClassName() {
     if (!model) return null;
-    const index = classIndexFor(model, snap?.activeBuild?.ascendancy) ?? classIndexFor(model, snap?.run?.characterClass);
+    const index = classIndexFor(model, snap?.activeBuild?.ascendancy)
+      ?? classIndexFor(model, snap?.linkedCharacter?.ascendancy)
+      ?? classIndexFor(model, snap?.linkedCharacter?.className)
+      ?? classIndexFor(model, snap?.run?.characterClass);
     return index == null ? null : model.classes[index].name;
   }
 
@@ -134,11 +203,41 @@ export function createTreeController({ call, applySnapshot, toast }) {
       (level <= scrubLevel ? due : later).push(id);
     }
     const extra = planLevelById.size ? [...allocatedSet].filter((id) => !planLevelById.has(id)) : [];
-    const focus = buildOnly ? [...new Set([...planLevelById.keys(), ...allocatedSet, ...searchMatches])] : null;
-    const sig = JSON.stringify([buildClassName(), buildAscendancy(), [...allocatedSet], due, later, extra, [...searchMatches], selectedId, focus]);
+    const wsByIndex = new Map();
+    for (const id of new Set([...planLevelById.keys(), ...allocatedSet])) {
+      const ws = weaponSetOf(id);
+      if (ws >= 1 && ws <= 3) {
+        const idx = indexOf(id);
+        if (idx !== undefined) wsByIndex.set(idx, ws);
+      }
+    }
+    const presence = weaponSetPresence();
+    if (weaponSetFilter > 0 && (!presence.showGroup || (weaponSetFilter === 3 && !presence.showSet3))) {
+      weaponSetFilter = 0;
+    }
+    const keepForWs = (id) => {
+      const ws = weaponSetOf(id);
+      return ws === 0 || ws === weaponSetFilter;
+    };
+    const selCanon = selectedId != null ? canonicalId(selectedId) : null;
+    let focus = null;
+    if (buildOnly) {
+      const baseFocus = [...new Set([...planLevelById.keys(), ...allocatedSet, ...searchMatches, ...(selCanon != null ? [selCanon] : [])])];
+      focus = weaponSetFilter > 0
+        ? indices(baseFocus.filter((id) => keepForWs(id) || searchMatches.has(id) || id === selCanon))
+        : indices(baseFocus);
+    } else if (weaponSetFilter > 0 && model) {
+      focus = [];
+      for (const base of model.nodes) {
+        if (keepForWs(base.skill) || searchMatches.has(base.skill) || base.skill === selCanon) focus.push(base.index);
+      }
+    }
+    const wsEntries = [...wsByIndex.entries()];
+    const sig = JSON.stringify([buildClassName(), buildAscendancy(), [...allocatedSet], due, later, extra, wsEntries, weaponSetFilter, [...searchMatches], selectedId, buildOnly]);
     if (sig === rendererSig) return;
     rendererSig = sig;
     renderer.setNodeStates(indices(allocatedSet), indices(due));
+    renderer.setWeaponSets(wsByIndex);
     renderer.clearEffects();
     renderer.highlight(indices(later), GLOW.later);
     renderer.highlight(indices(due), GLOW.due);
@@ -146,7 +245,7 @@ export function createTreeController({ call, applySnapshot, toast }) {
     renderer.highlight(indices(searchMatches), GLOW.search);
     if (selectedId != null) renderer.highlight(indices([selectedId]), GLOW.selected);
 
-    renderer.setFocus(focus && indices(focus));
+    renderer.setFocus(focus);
   }
 
   function fitBuildOrAll() {
@@ -222,7 +321,8 @@ export function createTreeController({ call, applySnapshot, toast }) {
     const node = selectedId != null ? nodeOf(selectedId) : null;
     const allocated = node ? allocatedSet.has(node.skill) : false;
     const planLevel = node ? (planLevelById.get(node.skill) ?? null) : null;
-    const nextSig = node ? `${node.skill}|${allocated}|${planLevel}|${scrubLevel}` : "none";
+    const ws = node ? weaponSetOf(node.skill) : 0;
+    const nextSig = node ? `${node.skill}|${allocated}|${planLevel}|${ws}|${scrubLevel}` : "none";
     if (nextSig === inspSig) return;
     inspSig = nextSig;
 
@@ -236,6 +336,9 @@ export function createTreeController({ call, applySnapshot, toast }) {
     if (node.ascendancy) {
       const ascendancy = node.ascendancy === drawnAscendancy(model, buildAscendancy()) ? buildAscendancy() : node.ascendancy;
       badges.push(h("span", { class: "sd-badge", dataset: { tone: "accent" } }, model.ascendancyNames.get(ascendancy) ?? ascendancy));
+    }
+    if (ws > 0) {
+      badges.push(h("span", { class: "tr-ws-badge", dataset: { ws: String(ws) } }, WS_LABEL[ws]));
     }
     if (planLevel != null) {
       badges.push(h("span", { class: "sd-badge", dataset: { tone: planLevel <= scrubLevel ? "accent" : "neutral" } }, `Planned Lv ${planLevel}`));
@@ -268,7 +371,7 @@ export function createTreeController({ call, applySnapshot, toast }) {
   }
 
   async function toggleNode(skill, allocated) {
-    const graphId = allocated ? skill : (allocatedRaw.get(skill) ?? skill);
+    const graphId = allocatedRaw.get(skill) ?? linkedRaw.get(skill) ?? planRaw.get(skill) ?? skill;
     const next = await call("toggle_passive_node", { graphId, allocated });
     if (next) {
       applySnapshot(next);
@@ -276,11 +379,13 @@ export function createTreeController({ call, applySnapshot, toast }) {
     }
   }
 
-  function nodeButton(node, badge) {
+  function nodeButton(node, badge, ws = 0) {
     return h("li", null,
       h("button", { class: "tr-node-btn", type: "button", onclick: () => focusNode(node.skill) },
         h("span", { class: "tr-node-name" }, nodeName(node) || `Node #${node.skill}`),
-        badge));
+        h("span", { class: "tr-node-tags" },
+          ws > 0 ? h("span", { class: "tr-ws-badge", dataset: { ws: String(ws) } }, WS_SHORT[ws]) : null,
+          badge)));
   }
 
   function syncUi() {
@@ -338,6 +443,23 @@ export function createTreeController({ call, applySnapshot, toast }) {
     const clearBtn = $("tr-clear-manual");
     if (clearBtn) clearBtn.hidden = !(snap?.manualPassiveCount > 0);
 
+    const presence = weaponSetPresence();
+    const wsGroup = $("tr-ws-group");
+    if (wsGroup) {
+      wsGroup.hidden = !presence.showGroup;
+      const ws3Btn = $("tr-ws-3");
+      if (ws3Btn) ws3Btn.hidden = !presence.showSet3;
+      for (const btn of wsGroup.querySelectorAll("[data-ws]")) {
+        btn.setAttribute("aria-pressed", String(Number(btn.dataset.ws) === weaponSetFilter));
+      }
+    }
+    const legWs1 = $("tr-leg-ws1");
+    const legWs2 = $("tr-leg-ws2");
+    const legWs3 = $("tr-leg-ws3");
+    if (legWs1) legWs1.hidden = !presence.hasAny;
+    if (legWs2) legWs2.hidden = !presence.hasAny;
+    if (legWs3) legWs3.hidden = !presence.showSet3;
+
     const searchBadge = $("tr-search-count");
     if (searchBadge) {
       searchBadge.hidden = !searchQuery.trim();
@@ -345,7 +467,7 @@ export function createTreeController({ call, applySnapshot, toast }) {
     }
 
     const dueList = $("tr-due-list");
-    const nextDueSig = `${totalPlan}|${scrubLevel}|${dueMissing.slice(0, 40).map((d) => `${d.node.skill}:${d.level}`).join(",")}`;
+    const nextDueSig = `${totalPlan}|${scrubLevel}|${dueMissing.slice(0, 40).map((d) => `${d.node.skill}:${d.level}:${weaponSetOf(d.node.skill)}`).join(",")}`;
     if (dueList && nextDueSig !== dueSig) {
       dueSig = nextDueSig;
       if (!totalPlan) {
@@ -354,18 +476,23 @@ export function createTreeController({ call, applySnapshot, toast }) {
         dueList.replaceChildren(h("li", { class: "pw-empty" }, `Every planned node through Lv ${scrubLevel} is allocated.`));
       } else {
         dueList.replaceChildren(...dueMissing.slice(0, 40).map(({ node, level }) => nodeButton(node,
-          h("span", { class: "sd-badge", dataset: { tone: node.kind === "keystone" ? "accent" : node.kind === "notable" ? "pending" : "neutral" } }, `Lv ${level}`))));
+          h("span", { class: "sd-badge", dataset: { tone: node.kind === "keystone" ? "accent" : node.kind === "notable" ? "pending" : "neutral" } }, `Lv ${level}`),
+          weaponSetOf(node.skill))));
       }
     }
 
     const extraSection = $("tr-extra-box");
     const extraList = $("tr-extra-list");
-    const nextExtraSig = extraNodes.slice(0, 30).map((n) => n.skill).join(",");
+    const nextExtraSig = extraNodes.slice(0, 30).map((n) => `${n.skill}:${weaponSetOf(n.skill)}`).join(",");
     if (extraSection && extraList) {
       extraSection.hidden = extraNodes.length === 0;
       if (nextExtraSig !== extraSig) {
         extraSig = nextExtraSig;
-        extraList.replaceChildren(...extraNodes.slice(0, 30).map((node) => nodeButton(node, h("span", { class: "sd-badge", dataset: { tone: "danger" } }, "Off-plan"))));
+        extraList.replaceChildren(...extraNodes.slice(0, 30).map((node) => nodeButton(
+          node,
+          h("span", { class: "sd-badge", dataset: { tone: "danger" } }, "Off-plan"),
+          weaponSetOf(node.skill),
+        )));
       }
     }
 
@@ -439,7 +566,8 @@ export function createTreeController({ call, applySnapshot, toast }) {
     if (tip) {
       if (node) {
         const planLvl = planLevelById.get(node.skill);
-        const sub = [KIND_LABEL[node.kind] ?? node.kind, planLvl != null ? `Lv ${planLvl}` : null, allocatedSet.has(node.skill) ? "Allocated" : null].filter(Boolean).join(" · ");
+        const ws = weaponSetOf(node.skill);
+        const sub = [KIND_LABEL[node.kind] ?? node.kind, ws > 0 ? WS_LABEL[ws] : null, planLvl != null ? `Lv ${planLvl}` : null, allocatedSet.has(node.skill) ? "Allocated" : null].filter(Boolean).join(" · ");
         tip.replaceChildren(
           h("b", null, nodeName(node) || `Node #${node.skill}`),
           h("span", { class: "tr-tip-sub" }, sub),
@@ -540,6 +668,13 @@ export function createTreeController({ call, applySnapshot, toast }) {
     });
     $("tr-fit-build").addEventListener("click", fitBuildOrAll);
     $("tr-fit-all").addEventListener("click", () => renderer?.fitAll({ padding: 16, duration: 0.5 }));
+    $("tr-ws-group")?.addEventListener("click", (event) => {
+      const btn = event.target.closest("[data-ws]");
+      if (!btn) return;
+      weaponSetFilter = Number(btn.dataset.ws) || 0;
+      applyRendererState();
+      syncUi();
+    });
     $("tr-build-only").addEventListener("change", (event) => {
       buildOnly = event.target.checked;
       applyRendererState();

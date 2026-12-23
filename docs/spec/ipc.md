@@ -159,6 +159,10 @@ Each actor owns its own file (no mixed writes):
     "format": "build | pob2 | maxroll",
     "ascendancy": "string",
     "ascendancyArtKey": "string | null",
+    "passiveGraphIds": [44871],
+    "passivePlanCap": 80,
+    "passiveAttributes": { "44871": "strength | dexterity | intelligence" },
+    "passiveWeaponSets": { "44871": 1 },
     "vendorRegexes": [{ "label": "string", "pattern": "string", "source": "guide | notes | suggested | custom" }],
     "lootFilters": [{ "label": "string", "url": "https://..." }],
     "steps": [
@@ -227,6 +231,39 @@ Each actor owns its own file (no mixed writes):
     "verdict": "Upgrade | Sidegrade | Keep | Low match",
     "matchedMods": [{ "target": "string", "actual": "string", "matched": true }]
   },
+  "characters": [
+    {
+      "name": "string",
+      "className": "string | null",
+      "ascendancy": "string | null",
+      "level": 90,
+      "areaName": "string | null",
+      "lastSeenMs": 0,
+      "selectedBuildId": "string | null",
+      "hasPoeninjaLink": false,
+      "snapshotSource": "poe.ninja | pobb.in | PoB2 | null",
+      "active": true,
+      "detectedInGame": false
+    }
+  ],
+  "linkedPoeninjaUrl": "string | null",
+  "linkedCharacter": {
+    "url": "string",
+    "league": "string",
+    "account": "string",
+    "characterName": "string",
+    "className": "string",
+    "ascendancy": "string",
+    "level": 90,
+    "fetchedTsMs": 0,
+    "passiveGraphIds": [44871],
+    "passiveWeaponSets": { "44871": 1 },
+    "equippedItems": [],
+    "equippedSkills": []
+  },
+  "allocatedPassiveGraphIds": [44871],
+  "allocatedPassiveWeaponSets": { "44871": 1 },
+  "manualPassiveCount": 0,
   "vetting": {
     "signals": [
       { "key": "session_start", "label": "Log file opening", "count": 1, "sample": "string | null" },
@@ -308,8 +345,8 @@ A `suggested` vendor regex has two quoted groups, and the game shows only items 
 - `upload_unlink() -> Result<UploadStatusView, String>` (unlinks this install via `DELETE /api/v1/installs/me/link`)
 - `toggle_passive_node(graph_id: u32, allocated: bool) -> AppSnapshot` (sets a manual passive allocation override for the active character)
 - `clear_manual_passives() -> AppSnapshot` (clears manual passive allocation overrides for the active character)
-- `link_poeninja_character(url: String) -> AppSnapshot` (links a `poe.ninja` PoE2 `/poe2/profile/<account>/<league>/character/<name>`, `/poe2/builds/<league>/character/<account>/<name>`, or `/poe2/pob/<id>` URL for the active character, crawls its PoB2 XML, grades equipped gear against the active build, and auto-ticks allocated passives)
-- `refresh_poeninja_character() -> AppSnapshot` (re-crawls the active character's linked `poe.ninja` URL)
+- `link_poeninja_character(url: String) -> AppSnapshot` (loads a character snapshot from a PoB2 share code, PoB2 XML, `pobb.in/<id>`, `poe.ninja/poe2/pob/<id>`, or `poe.ninja/poe2/profile/<account>/<league>/character/<name>` / `/poe2/builds/<league>/character/<account>/<name>` URL—even when no character is selected yet—grades equipped gear against the active build, and auto-ticks allocated passives)
+- `refresh_poeninja_character() -> AppSnapshot` (re-crawls the active character's linked remote URL)
 - `unlink_poeninja_character() -> AppSnapshot` (clears the linked `poe.ninja` URL and cached gear/passive snapshot for the active character)
 - `inspect_loot_filters() -> LootFilterReport` (reads local `*.filter` and subscribed `OnlineFilters/*` files, checks strictness vs current level, evaluates active build item bases, and produces a level-synced `.filter` override block)
 - `write_level_loot_filter(include_active_base: bool) -> WriteFilterResult` (`{ writtenPath, snapshot }`; writes `<docs>/wayofexile-level-sync.filter` atomically without modifying existing user filters)

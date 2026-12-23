@@ -35,7 +35,7 @@ const MAX_HTML_BYTES: usize = 6 * 1024 * 1024;
 const MAX_JSON_BYTES: usize = 4 * 1024 * 1024;
 const MAX_POB_RAW_BYTES: usize = 2 * 1024 * 1024;
 const NOT_FOUND_MSG: &str = "Build not found at that URL (HTTP 404).";
-const POENINJA_LADDER_404_MSG: &str = "poe.ninja had no public ladder snapshot for that character (HTTP 404). For personal profile characters not on the ladder, click Share on poe.ninja and paste the poe.ninja/poe2/pob/<id> link here.";
+const POENINJA_LADDER_404_MSG: &str = "poe.ninja had no public ladder snapshot for that character (HTTP 404). Paste a PoB2 share code, PoB2 XML, pobb.in/<id>, or poe.ninja/poe2/pob/<id> link here instead.";
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "status", rename_all = "camelCase")]
@@ -257,10 +257,11 @@ async fn load_maxroll_planner(
     Ok(guide)
 }
 
-async fn load_pobbin_xml(workspace: &Workspace, id: &str) -> Result<String, String> {
+async fn load_pobbin_xml(workspace: &Workspace, id: &str, force: bool) -> Result<String, String> {
     let dir = cache_dir(workspace);
     let cache_path = dir.join(format!("pobbin-{}.xml", builds::short_hash(id)));
-    if cache_fresh(&cache_path)
+    if !force
+        && cache_fresh(&cache_path)
         && let Ok(cached) = fs::read_to_string(&cache_path)
         && !cached.trim().is_empty()
     {
@@ -410,7 +411,7 @@ pub async fn run(
             finish_maxroll(app, &guide, name.as_deref(), profile_index)
         }
         ImportSource::PobbinUrl { id, .. } => {
-            let xml = load_pobbin_xml(&workspace, &id).await?;
+            let xml = load_pobbin_xml(&workspace, &id, false).await?;
             let key = format!("pobbin:{id}");
             let build = workspace
                 .import_pob_xml(&xml, name.as_deref(), Some(&key))
@@ -525,13 +526,12 @@ pub async fn crawl_poeninja_character(
             .await
         }
         ImportSource::PoeNinjaPobUrl { id, url } => {
-            if char_key == "_default" {
-                return Err(
-                    "Select or load a character before linking a poe.ninja PoB link in Gear (or import it as a build in Choose a build)."
-                        .to_owned(),
-                );
-            }
             let xml = load_poeninja_pob_xml(&workspace, &id, force).await?;
+            let char_name = if char_key == "_default" {
+                ""
+            } else {
+                &char_key
+            };
             save_poeninja_snapshot(
                 app,
                 &char_key,
@@ -539,12 +539,47 @@ pub async fn crawl_poeninja_character(
                 &url,
                 "",
                 "",
-                &char_key,
+                char_name,
                 only_if_url_matches.as_deref(),
             )
         }
+        ImportSource::PobbinUrl { id, url } => {
+            let xml = load_pobbin_xml(&workspace, &id, force).await?;
+            let char_name = if char_key == "_default" {
+                ""
+            } else {
+                &char_key
+            };
+            save_poeninja_snapshot(
+                app,
+                &char_key,
+                &xml,
+                &url,
+                "",
+                "",
+                char_name,
+                only_if_url_matches.as_deref(),
+            )
+        }
+        ImportSource::InlinePobCode(code) => {
+            let xml = import::decode_pob_code(&code).map_err(text)?;
+            let char_name = if char_key == "_default" {
+                ""
+            } else {
+                &char_key
+            };
+            save_poeninja_snapshot(app, &char_key, &xml, "", "", "", char_name, None)
+        }
+        ImportSource::InlinePobXml(xml) => {
+            let char_name = if char_key == "_default" {
+                ""
+            } else {
+                &char_key
+            };
+            save_poeninja_snapshot(app, &char_key, &xml, "", "", "", char_name, None)
+        }
         _ => Err(
-            "Paste a poe.ninja PoE2 character URL (https://poe.ninja/poe2/profile/<account>/<league>/character/<name> or https://poe.ninja/poe2/builds/<league>/character/<account>/<name>) or PoB link (https://poe.ninja/poe2/pob/<id>)."
+            "Paste a PoB2 share code, PoB2 XML, pobb.in/<id> link, poe.ninja/poe2/pob/<id> link, or poe.ninja/poe2/profile/... / poe.ninja/poe2/builds/... character URL."
                 .to_owned(),
         ),
     }

@@ -416,9 +416,9 @@ pub async fn refresh_poeninja_character(app: AppHandle) -> Result<AppSnapshot, S
             .poeninja_links
             .get(&char_key)
             .cloned()
-            .ok_or_else(|| "No poe.ninja character URL is linked yet.".to_owned())?
+            .ok_or_else(|| "No refreshable character URL is linked yet.".to_owned())?
     };
-    build_import::crawl_poeninja_character(&app, url, true, None).await
+    build_import::crawl_poeninja_character(&app, url.clone(), true, Some(url)).await
 }
 
 #[tauri::command(async)]

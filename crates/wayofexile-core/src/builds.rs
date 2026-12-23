@@ -11,11 +11,12 @@ use crate::error::{Error, Result};
 use crate::game_data::{GameData, Gem};
 use crate::import::{
     ImportedMaxrollBuild, extract_text_resources, format_maxroll_stat, maxroll_item_title,
-    maxroll_slot_label, parse_level_range_hint, suggest_vendor_regex, variant_family_key,
+    maxroll_slot_label, parse_level_range_hint, parse_pob_weapon_sets, suggest_vendor_regex,
+    variant_family_key,
 };
 use crate::model::{
     ActiveBuild, BuildFormat, BuildStep, BuildSummary, GemGuide, GemProgression, PassiveAttribute,
-    ReplacedStep, RunState, StepKind, SupportGemRef,
+    ReplacedStep, StepKind, SupportGemRef,
 };
 
 const MAX_WALK_DEPTH: u8 = 2;
@@ -53,6 +54,8 @@ struct RawSlot {
 struct RawPassive {
     id: String,
     additional_text: Option<Value>,
+    #[serde(alias = "weaponSet")]
+    weapon_set: Option<u8>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -812,6 +815,15 @@ pub fn load_planner_text(
         .filter_map(|pid| game.passives.get(pid).map(|p| p.graph_id))
         .filter(|gid| seen_graphs.insert(*gid))
         .collect();
+    let mut passive_weapon_sets = BTreeMap::new();
+    for passive in &raw.passives {
+        if let Some(ws) = passive.weapon_set
+            && (1..=3).contains(&ws)
+            && let Some(node) = game.passives.get(&passive.id)
+        {
+            passive_weapon_sets.insert(node.graph_id, ws);
+        }
+    }
     steps.extend(passive_steps(
         game,
         &passive_ids,
@@ -863,6 +875,7 @@ pub fn load_planner_text(
             passive_graph_ids,
             passive_plan_cap: MAX_PASSIVE_PLAN_LEVEL,
             passive_attributes,
+            passive_weapon_sets,
             vendor_regexes,
             loot_filters: Vec::new(),
         },
@@ -1129,6 +1142,16 @@ pub fn load_pob_text(
             passive_ids.push(passive_id.to_owned());
         }
     }
+    let passive_weapon_sets = spec.map(parse_pob_weapon_sets).unwrap_or_default();
+    for &graph_id in passive_weapon_sets.keys() {
+        if !seen.insert(graph_id) {
+            continue;
+        }
+        passive_graph_ids.push(graph_id);
+        if let Some((passive_id, _)) = game.passive_by_graph(graph_id) {
+            passive_ids.push(passive_id.to_owned());
+        }
+    }
     let graph_ids = passive_graph_ids.len() as u32;
 
     let mut steps = pob_skill_steps(game, root);
@@ -1175,6 +1198,7 @@ pub fn load_pob_text(
             passive_graph_ids,
             passive_plan_cap: clamp_level(plan_cap),
             passive_attributes: spec.map(pob_attribute_choices).unwrap_or_default(),
+            passive_weapon_sets,
             vendor_regexes,
             loot_filters,
         },
@@ -1225,6 +1249,52 @@ fn maxroll_attribute_choices(variant: Option<&Value>) -> BTreeMap<u32, PassiveAt
             Some((graph_id, choice))
         })
         .collect()
+}
+
+fn maxroll_weapon_sets(variant: Option<&Value>) -> BTreeMap<u32, u8> {
+    let mut weapon_sets = BTreeMap::new();
+    let Some(variant) = variant else {
+        return weapon_sets;
+    };
+    if let Some(map) = variant
+        .get("weaponSets")
+        .or_else(|| variant.get("weapon_sets"))
+        .and_then(Value::as_object)
+    {
+        for (key, value) in map {
+            if let Some(nodes) = value.as_array()
+                && let Ok(set_num) = key.parse::<u8>()
+                && (1..=3).contains(&set_num)
+            {
+                for raw in nodes {
+                    if let Some(graph_id) = raw.as_u64().and_then(|n| u32::try_from(n).ok()) {
+                        weapon_sets.insert(graph_id, set_num);
+                    }
+                }
+            } else if let Some(ws) = value
+                .as_u64()
+                .and_then(|n| u8::try_from(n).ok())
+                .filter(|ws| (1..=3).contains(ws))
+                && let Ok(graph_id) = key.parse::<u32>()
+            {
+                weapon_sets.insert(graph_id, ws);
+            }
+        }
+    }
+    for (field, set_num) in [
+        ("weaponSet1", 1_u8),
+        ("weaponSet2", 2_u8),
+        ("weaponSet3", 3_u8),
+    ] {
+        if let Some(nodes) = variant.get(field).and_then(Value::as_array) {
+            for raw in nodes {
+                if let Some(graph_id) = raw.as_u64().and_then(|n| u32::try_from(n).ok()) {
+                    weapon_sets.insert(graph_id, set_num);
+                }
+            }
+        }
+    }
+    weapon_sets
 }
 
 fn has_word(lower: &str, wanted: &str) -> bool {
@@ -1464,6 +1534,8 @@ fn maxroll_item_steps(
         "Ring2",
         "Weapon2",
         "Offhand2",
+        "Weapon3",
+        "Offhand3",
         "Flask1",
         "Flask2",
         "Charm1",
@@ -1551,6 +1623,7 @@ pub fn load_maxroll_value(
         .and_then(Value::as_array)
         .and_then(|variants| variants.first());
     let passive_attributes = maxroll_attribute_choices(passive_variant);
+    let passive_weapon_sets = maxroll_weapon_sets(passive_variant);
     if let Some(nodes) = passive_variant.and_then(|variant| {
         variant
             .get("history")
@@ -1568,6 +1641,15 @@ pub fn load_maxroll_value(
             if let Some((passive_id, _)) = game.passive_by_graph(graph_id) {
                 passive_ids.push(passive_id.to_owned());
             }
+        }
+    }
+    for &graph_id in passive_weapon_sets.keys() {
+        if !seen.insert(graph_id) {
+            continue;
+        }
+        passive_graph_ids.push(graph_id);
+        if let Some((passive_id, _)) = game.passive_by_graph(graph_id) {
+            passive_ids.push(passive_id.to_owned());
         }
     }
     let graph_ids = passive_graph_ids.len() as u32;
@@ -1629,6 +1711,7 @@ pub fn load_maxroll_value(
             passive_graph_ids,
             passive_plan_cap: clamp_level(plan_cap),
             passive_attributes,
+            passive_weapon_sets,
             vendor_regexes,
             loot_filters: imported.loot_filters.clone(),
         },
@@ -1637,15 +1720,11 @@ pub fn load_maxroll_value(
 
 pub fn apply_auto_ticks(
     build: &mut ActiveBuild,
-    run: &RunState,
+    logged_passives: &[String],
     linked_graph_ids: &[u32],
     manual_overrides: Option<&BTreeMap<u32, bool>>,
 ) {
-    let allocated: HashSet<&str> = run
-        .allocated_passive_ids
-        .iter()
-        .map(String::as_str)
-        .collect();
+    let allocated: HashSet<&str> = logged_passives.iter().map(String::as_str).collect();
     let linked: HashSet<u32> = linked_graph_ids.iter().copied().collect();
     for step in &mut build.steps {
         if let Some(graph_id) = step.passive_graph_id {

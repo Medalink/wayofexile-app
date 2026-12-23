@@ -576,6 +576,8 @@ pub struct ActiveBuild {
     #[serde(default)]
     pub passive_attributes: BTreeMap<u32, PassiveAttribute>,
     #[serde(default)]
+    pub passive_weapon_sets: BTreeMap<u32, u8>,
+    #[serde(default)]
     pub vendor_regexes: Vec<VendorRegex>,
     #[serde(default)]
     pub loot_filters: Vec<LootFilterRef>,
@@ -626,6 +628,8 @@ pub struct LinkedCharacter {
     pub fetched_ts_ms: i64,
     #[serde(default)]
     pub passive_graph_ids: Vec<u32>,
+    #[serde(default)]
+    pub passive_weapon_sets: BTreeMap<u32, u8>,
     #[serde(default)]
     pub equipped_items: Vec<LinkedGearItem>,
     #[serde(default)]
@@ -731,6 +735,8 @@ pub struct CharacterSummary {
     pub last_seen_ms: i64,
     pub selected_build_id: Option<String>,
     pub has_poeninja_link: bool,
+    #[serde(default)]
+    pub snapshot_source: Option<String>,
     pub active: bool,
     pub detected_in_game: bool,
 }
@@ -1032,6 +1038,8 @@ pub struct AppSnapshot {
     pub linked_character: Option<LinkedCharacter>,
     #[serde(default)]
     pub allocated_passive_graph_ids: Vec<u32>,
+    #[serde(default)]
+    pub allocated_passive_weapon_sets: BTreeMap<u32, u8>,
     #[serde(default)]
     pub manual_passive_count: u32,
     #[serde(default)]

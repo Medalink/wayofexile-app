@@ -67,7 +67,7 @@ let filterEditBuildId = null;
 let removeArmed = null;
 let lastInTown = false;
 let gearFormOpen = false;
-let lastGearUrl = "";
+let lastGearKey = "";
 
 const journey = $("journey");
 const gemJourney = createGemJourney(artTile, flushCenter);
@@ -2070,8 +2070,9 @@ function renderBuilds() {
 function renderGear() {
   const url = snap.linkedPoeninjaUrl ?? "";
   const linked = snap.linkedCharacter ?? null;
-  if (url !== lastGearUrl) {
-    lastGearUrl = url;
+  const gearKey = JSON.stringify([url, linked?.fetchedTsMs ?? 0]);
+  if (gearKey !== lastGearKey) {
+    lastGearKey = gearKey;
     gearFormOpen = false;
   }
   syncInput("gr-url", url);
@@ -2084,45 +2085,50 @@ function renderGear() {
 
   changeBtn.hidden = !linked;
   refreshBtn.hidden = !url;
-  unlinkBtn.hidden = !url;
+  unlinkBtn.hidden = !linked;
   linkForm.hidden = Boolean(linked && !gearFormOpen);
-  setText(changeBtn, gearFormOpen ? "Hide link" : "Change link");
+  setText(changeBtn, gearFormOpen ? "Hide" : "Change");
   changeBtn.setAttribute("aria-expanded", String(gearFormOpen));
 
   if (!linked) {
-    setText(badge, "Not linked");
+    setText(badge, "Not loaded");
     setData(badge, "tone", "neutral");
     summary.hidden = true;
-    setText($("gr-items-meta"), "Link a character to compare gear");
+    setText($("gr-items-meta"), "Load a character to compare gear");
     setText($("gr-skills-meta"), "");
     renderIf("gear-items", "none", () => {
-      $("gr-items").replaceChildren(h("p", { class: "pw-empty" }, "Paste your poe.ninja PoE2 character link above to crawl your equipped gear, skills, and passive tree."));
+      $("gr-items").replaceChildren(h("p", { class: "pw-empty" }, "Paste a PoB2 share code, pobb.in link, or poe.ninja character URL above to load your equipped gear, skills, and passive tree."));
     });
     renderIf("gear-skills", "none", () => {
-      $("gr-skills").replaceChildren(h("p", { class: "pw-empty" }, "No linked character skills crawled yet."));
+      $("gr-skills").replaceChildren(h("p", { class: "pw-empty" }, "No character skills loaded yet."));
     });
     return;
   }
 
-  setText(badge, `Linked · ${linked.characterName}`);
+  const hasName = Boolean(linked.characterName);
+  setText(badge, hasName ? `Loaded · ${linked.characterName}` : "Loaded · PoB2");
   setData(badge, "tone", "success");
 
   const crawledAt = linked.fetchedTsMs > 0
     ? new Date(linked.fetchedTsMs).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
     : "just now";
   summary.hidden = false;
-  renderIf("gear-summary", JSON.stringify([linked.characterName, linked.level, linked.ascendancy, linked.account, linked.league, linked.fetchedTsMs, linked.passiveGraphIds.length, linked.equippedItems.length, linked.equippedSkills.length]), () => {
+  renderIf("gear-summary", JSON.stringify([linked.url, linked.characterName, linked.level, linked.className, linked.ascendancy, linked.account, linked.league, linked.fetchedTsMs, linked.passiveGraphIds.length, linked.equippedItems.length, linked.equippedSkills.length]), () => {
+    const heading = hasName
+      ? `${linked.characterName} — Level ${linked.level} ${linked.ascendancy || linked.className}`.trim()
+      : `Level ${linked.level} ${linked.ascendancy || linked.className || "Character"}`.trim();
     const summaryParts = [
       linked.account,
       linked.league,
+      !linked.url ? "PoB2 paste" : null,
       `${linked.passiveGraphIds.length} passives`,
       `${linked.equippedItems.length} gear slots`,
       `${linked.equippedSkills.length} skills`,
-      `crawled ${crawledAt}`,
+      `${linked.url ? "crawled" : "loaded"} ${crawledAt}`,
     ].filter(Boolean);
     summary.replaceChildren(
       h("div", { class: "gr-char-meta" },
-        h("b", null, `${linked.characterName} — Level ${linked.level} ${linked.ascendancy || linked.className}`),
+        h("b", null, heading),
         h("span", null, summaryParts.join(" · "))),
       h("div", { class: "sd-actions" },
         h("a", { class: "sd-btn sd-btn-sm", href: "#tree" }, "View passives on Tree")),
@@ -2150,7 +2156,7 @@ function renderGear() {
               : null,
           );
         })
-      : [h("p", { class: "pw-empty" }, "No equipped items found in poe.ninja snapshot.")]));
+      : [h("p", { class: "pw-empty" }, "No equipped items found in character snapshot.")]));
   });
 
   const skills = linked.equippedSkills ?? [];
@@ -2172,7 +2178,7 @@ function renderGear() {
               : h("p", { class: "gr-item-sub" }, "No linked supports"),
           );
         })
-      : [h("p", { class: "pw-empty" }, "No active skill groups found in poe.ninja snapshot.")]));
+      : [h("p", { class: "pw-empty" }, "No active skill groups found in character snapshot.")]));
   });
 }
 
@@ -2294,6 +2300,7 @@ function renderCharacters() {
           entry.areaName,
           entry.selectedBuildId ? buildNames.get(entry.selectedBuildId) : null,
         ].filter(Boolean).join(" · ");
+        const source = entry.snapshotSource ?? (entry.hasPoeninjaLink ? "poe.ninja" : null);
         return h(
           "li",
           null,
@@ -2306,7 +2313,7 @@ function renderCharacters() {
             },
           },
           h("div", { class: "jx-char-pick-main" }, h("b", null, entry.name), meta ? h("span", null, meta) : null),
-          h("span", { class: "sd-badge", dataset: { tone: entry.hasPoeninjaLink ? "accent" : "neutral" } }, entry.hasPoeninjaLink ? "poe.ninja" : "Load")),
+          h("span", { class: "sd-badge", dataset: { tone: source ? "accent" : "neutral" } }, source ?? "Load")),
         );
       }));
     }
@@ -2323,8 +2330,9 @@ function renderCharacters() {
           entry.selectedBuildId ? buildNames.get(entry.selectedBuildId) : null,
         ].filter(Boolean).join(" · ");
         const badges = [];
+        const source = entry.snapshotSource ?? (entry.hasPoeninjaLink ? "poe.ninja" : null);
         if (entry.detectedInGame) badges.push(h("span", { class: "sd-badge", dataset: { tone: "success" } }, "In-game"));
-        if (entry.hasPoeninjaLink) badges.push(h("span", { class: "sd-badge", dataset: { tone: "accent" } }, "poe.ninja"));
+        if (source) badges.push(h("span", { class: "sd-badge", dataset: { tone: "accent" } }, source));
         return h(
           "li",
           { class: "pw-build", dataset: { active: String(entry.active) } },
@@ -2972,6 +2980,12 @@ function bindSettings() {
 
 function bindGear() {
   $("gr-url").addEventListener("input", () => dirtyInputs.add("gr-url"));
+  $("gr-url").addEventListener("keydown", (event) => {
+    if (event.key === "Enter" && !event.shiftKey) {
+      event.preventDefault();
+      $("gr-link-form").requestSubmit();
+    }
+  });
   const setStatus = (msg, tone = "neutral") => {
     const el = $("gr-status");
     setText(el, msg);
@@ -2988,15 +3002,16 @@ function bindGear() {
     const url = $("gr-url").value.trim();
     if (!url) return;
     $("gr-link-btn").disabled = true;
-    setStatus("Crawling poe.ninja character snapshot...");
+    setStatus(url.startsWith("http") ? "Loading character snapshot..." : "Decoding PoB2 snapshot...");
     try {
       const next = await tauriInvoke("link_poeninja_character", { url });
       dirtyInputs.delete("gr-url");
+      if (!next?.linkedPoeninjaUrl) $("gr-url").value = "";
       gearFormOpen = false;
       applySnapshot(next);
       setStatus("");
       $("gr-change-btn").focus();
-      toast("poe.ninja character synced", { tone: "success" });
+      toast(next?.linkedPoeninjaUrl ? "Character snapshot synced" : "PoB2 character loaded", { tone: "success" });
     } catch (err) {
       setStatus(errorText(err), "danger");
     } finally {
@@ -3005,12 +3020,12 @@ function bindGear() {
   });
   $("gr-refresh-btn").addEventListener("click", async () => {
     $("gr-refresh-btn").disabled = true;
-    setStatus("Refreshing poe.ninja character snapshot...");
+    setStatus("Refreshing character snapshot...");
     try {
       const next = await tauriInvoke("refresh_poeninja_character", {});
       applySnapshot(next);
       setStatus("");
-      toast("poe.ninja character refreshed", { tone: "success" });
+      toast("Character snapshot refreshed", { tone: "success" });
     } catch (err) {
       setStatus(errorText(err), "danger");
     } finally {
@@ -3024,7 +3039,7 @@ function bindGear() {
       gearFormOpen = false;
       applySnapshot(next);
       setStatus("");
-      toast("poe.ninja character unlinked", { tone: "success" });
+      toast("Character snapshot cleared", { tone: "success" });
     }
   });
 }

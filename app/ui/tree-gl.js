@@ -18,6 +18,13 @@ const MODE_ICON_DISABLED = 1;
 const MODE_MASTERY_DISABLED = 2;
 const MODE_FADE_IN = 3;
 const MODE_FADE_OUT = 4;
+const MODE_WS_TINT = 5;
+const WS_COLORS = [
+  [0.88, 0.20, 0.20],
+  [0.18, 0.88, 0.42],
+  [0.22, 0.66, 1.00],
+];
+const WS_COLORS_FLAT = new Float32Array(WS_COLORS.flat());
 const LIGHT_SECONDS = 0.5;
 const FADE_OUT_SECONDS = 1.4;
 
@@ -74,7 +81,12 @@ void main() {
   }
   float fade = mode == 3 ? k : (mode == 4 ? 1.0 - k : 1.0);
   float flash = timed && u_time >= v_fx.x ? 1.0 + 1.7 * exp(-(u_time - v_fx.x) * 3.0) * (1.0 - off) : 1.0;
-  o = vec4(rgb * v_tint.rgb * flash, texel.a) * v_tint.a * fade;
+  vec3 outRgb = rgb * v_tint.rgb * flash;
+  if (mode == 5) {
+    float lum = max(rgb.r, max(rgb.g, rgb.b));
+    outRgb = v_tint.rgb * clamp(lum * 1.15, 0.0, 1.3) * flash;
+  }
+  o = vec4(outRgb, texel.a) * v_tint.a * fade;
 }`;
 
 const TILE_VS = `#version 300 es
@@ -133,6 +145,7 @@ const EDGE_FS = `#version 300 es
 precision highp float;
 precision highp sampler2DArray;
 uniform sampler2DArray u_lines;
+uniform vec3 u_wsColor[3];
 uniform float u_width;
 uniform float u_tile;
 uniform float u_time;
@@ -183,6 +196,12 @@ void main() {
   vec4 baseTexel = strip(base, along, v);
   vec4 litTexel = strip(2, along, v);
   vec4 texel = lit ? mix(litTexel, baseTexel, gone) : baseTexel;
+  int ws = int(v_strip.w + 0.5);
+  if (ws >= 1 && ws <= 3) {
+    float lum = max(texel.r, max(texel.g, texel.b));
+    float gain = base == 2 ? 1.25 : 0.85;
+    texel.rgb = u_wsColor[ws - 1] * clamp(lum * gain, 0.0, 1.35);
+  }
   float core = 1.0 - abs(v - 0.5) * 2.0;
   vec3 rgb = texel.rgb * v_strip.y;
   float alpha = texel.a * v_strip.y;
@@ -370,6 +389,7 @@ export function createTreeRenderer(canvas, model, { loadSheet, onRestore, minZoo
 
   const nodeCount = model.nodes.length;
   const nodeState = new Uint8Array(nodeCount);
+  const nodeWeaponSet = new Uint8Array(nodeCount);
   const nodeDim = new Uint8Array(nodeCount);
   const edgeGlow = new Map();
   const nodeGlows = new Map();
@@ -378,6 +398,7 @@ export function createTreeRenderer(canvas, model, { loadSheet, onRestore, minZoo
   let shownAscendancy = null;
   let baseAscendancy = null;
   let swaps = null;
+  let classSwaps = null;
   let dirtySprites = true;
   let dirtyEdges = true;
   let dirtyGlows = true;
@@ -509,11 +530,14 @@ export function createTreeRenderer(canvas, model, { loadSheet, onRestore, minZoo
     b[1] = Math.min(b[1], y - reach);
     b[2] = Math.max(b[2], x + reach);
     b[3] = Math.max(b[3], y + reach);
+    const tr = Array.isArray(tint) ? tint[0] : tint;
+    const tg = Array.isArray(tint) ? tint[1] : tint;
+    const tb = Array.isArray(tint) ? tint[2] : tint;
     entry.data.push(
       x, y, frame.worldW, frame.worldH,
       frame.x / sheetInfo.w, frame.y / sheetInfo.h, (frame.x + frame.w) / sheetInfo.w, (frame.y + frame.h) / sheetInfo.h,
       rotation,
-      tint, tint, tint, 1,
+      tr, tg, tb, 1,
       mode,
       light?.start ?? 0, light ? LIGHT_SECONDS : 0, light?.end ?? 0,
     );
@@ -564,15 +588,19 @@ export function createTreeRenderer(canvas, model, { loadSheet, onRestore, minZoo
       const tint = tintFor(node.index);
       const light = nodeLight.get(node.index) ?? null;
       if (node.backing) pushSprite(6, node.backing, node.x, node.y, tint);
-      const icon = choiceIcons.get(node.index) ?? swaps?.get(node.index)?.icon ?? node.icon;
+      const icon = choiceIcons.get(node.index) ?? swaps?.get(node.index)?.icon ?? classSwaps?.get(node.index)?.icon ?? node.icon;
       if (icon) {
         const plain = state === STATE_ALLOCATED && !light;
         pushSprite(7, icon, node.x, node.y, tint, { mode: plain ? MODE_PLAIN : MODE_ICON_DISABLED, light });
       }
       const frame = node.frames?.[state];
+      const ws = nodeWeaponSet[node.index];
+      const wsTint = ws >= 1 && ws <= 3 && (state === STATE_ALLOCATED || state === STATE_PATH) ? WS_COLORS[ws - 1] : null;
       if (light && node.frames) {
         if (state !== STATE_ALLOCATED) pushSprite(8, frame, node.x, node.y, tint, { mode: MODE_FADE_OUT, light });
         pushSprite(8, node.frames[STATE_ALLOCATED], node.x, node.y, tint, { mode: MODE_FADE_IN, light });
+      } else if (frame && wsTint) {
+        pushSprite(8, frame, node.x, node.y, [wsTint[0] * tint, wsTint[1] * tint, wsTint[2] * tint], { mode: MODE_WS_TINT });
       } else if (frame) {
         pushSprite(8, frame, node.x, node.y, tint);
       }
@@ -593,6 +621,13 @@ export function createTreeRenderer(canvas, model, { loadSheet, onRestore, minZoo
     return 0;
   }
 
+  function edgeWeaponSet(edge) {
+    const wa = nodeWeaponSet[edge.a];
+    const wb = nodeWeaponSet[edge.b];
+    if (wa > 0 && wb > 0 && wa !== wb) return -1;
+    return wa || wb;
+  }
+
   function rebuildEdges() {
     const data = new Float32Array(model.edges.length * EDGE_FLOATS);
     let o = 0;
@@ -601,7 +636,10 @@ export function createTreeRenderer(canvas, model, { loadSheet, onRestore, minZoo
       const b = model.nodes[edge.b];
       if (!drawable(a) || !drawable(b)) continue;
       const glow = edgeGlow.get(edge.index);
-      const dim = dimming && nodeDim[edge.a] && nodeDim[edge.b] && !glow ? DIM_TINT : 1;
+      const dim = dimming && (nodeDim[edge.a] || nodeDim[edge.b]) && !glow ? DIM_TINT : 1;
+      const rawWs = edgeWeaponSet(edge);
+      const state = rawWs === -1 ? 0 : edgeState(edge);
+      const ws = rawWs > 0 && state > 0 ? rawWs : 0;
       data.set(edge.bounds, o);
       if (edge.arc) {
         const arc = edge.arc;
@@ -611,7 +649,7 @@ export function createTreeRenderer(canvas, model, { loadSheet, onRestore, minZoo
         const forward = glow ? glow.from === edge.a : true;
         data.set([a.x, a.y, b.x, b.y, 0, forward ? 1 : -1, 0, 0], o + 4);
       }
-      data.set([edgeState(edge), dim, glow?.end ?? 0, 0], o + 12);
+      data.set([state, dim, glow?.end ?? 0, ws], o + 12);
       if (glow) {
         data.set([...glow.color.slice(0, 3), glow.color[3]], o + 16);
         data.set([glow.start, glow.progress, glow.duration, glow.pulse ? 1 : 0], o + 20);
@@ -632,7 +670,8 @@ export function createTreeRenderer(canvas, model, { loadSheet, onRestore, minZoo
     let o = 0;
     for (const [index, glow] of list) {
       const node = model.nodes[index];
-      data.set([node.x, node.y, Math.max(node.radius, 40) * (glow.scale ?? 1), ...glow.color, glow.start, glow.fade, glow.pulse, glow.end ?? 0, glow.flash === false ? 0 : 1], o);
+      const alpha = glow.color[3] * (dimming && nodeDim[index] ? DIM_TINT : 1);
+      data.set([node.x, node.y, Math.max(node.radius, 40) * (glow.scale ?? 1), glow.color[0], glow.color[1], glow.color[2], alpha, glow.start, glow.fade, glow.pulse, glow.end ?? 0, glow.flash === false ? 0 : 1], o);
       o += GLOW_FLOATS;
     }
     upload(gl, glowVao, data, list.length);
@@ -769,6 +808,7 @@ export function createTreeRenderer(canvas, model, { loadSheet, onRestore, minZoo
     const lineTex = model.line ? texture(model.line.sheet) : null;
     if (lineTex && edgeVao.count) {
       useView(edgeProgram, t);
+      gl.uniform3fv(edgeProgram.uniforms.u_wsColor, WS_COLORS_FLAT);
       gl.uniform1f(edgeProgram.uniforms.u_width, model.lineWidth);
       gl.uniform1f(edgeProgram.uniforms.u_tile, model.line.tileWorld);
       gl.uniform1f(edgeProgram.uniforms.u_pxWorld, 1 / cam.zoom);
@@ -809,6 +849,18 @@ export function createTreeRenderer(canvas, model, { loadSheet, onRestore, minZoo
     requestDraw();
   }
 
+  function setWeaponSets(wsByIndex) {
+    nodeWeaponSet.fill(0);
+    if (wsByIndex) {
+      for (const [index, ws] of wsByIndex) {
+        if (ws >= 1 && ws <= 3) nodeWeaponSet[index] = ws;
+      }
+    }
+    dirtySprites = true;
+    dirtyEdges = true;
+    requestDraw();
+  }
+
   function setFocus(indices) {
     if (!indices) {
       dimming = false;
@@ -819,6 +871,7 @@ export function createTreeRenderer(canvas, model, { loadSheet, onRestore, minZoo
     }
     dirtySprites = true;
     dirtyEdges = true;
+    dirtyGlows = true;
     requestDraw();
   }
 
@@ -826,6 +879,7 @@ export function createTreeRenderer(canvas, model, { loadSheet, onRestore, minZoo
     const next = model.classes.some((cls) => cls.name === name && cls.ascendancies.length) ? name : null;
     if (next === centerClass) return;
     centerClass = next;
+    classSwaps = next ? (model.classVariants?.get(next) ?? null) : null;
     dirtySprites = true;
     requestDraw();
   }
@@ -1054,12 +1108,13 @@ export function createTreeRenderer(canvas, model, { loadSheet, onRestore, minZoo
     camera: cam,
     requestDraw,
     setNodeStates,
+    setWeaponSets,
     setFocus,
     setCenterClass,
     setAscendancy,
     setChoices,
     isDrawn: (index) => drawable(model.nodes[index]),
-    node: (index) => nodeView(model, index, shownAscendancy),
+    node: (index) => nodeView(model, index, shownAscendancy, centerClass),
     highlight,
     unhighlight,
     highlightEdges,

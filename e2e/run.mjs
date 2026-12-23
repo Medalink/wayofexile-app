@@ -2246,6 +2246,255 @@ async function appLane(ctx, lane) {
       await noBanner("tree-gear-filter");
       noProblems("tree-gear-filter");
     });
+
+    await check("app: Gear preserves XML paste, bare links, waiting isolation, set-specific grading, and Tree handles overrides and weapon sets 1-3", async () => {
+      const encodePob = (xml) => zlib.deflateSync(Buffer.from(xml, "utf8")).toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+      const makeDuelistXml = (set3Mods, includeClassOverride = true) => `<?xml version="1.0" encoding="UTF-8"?>
+<PathOfBuilding2>
+  <Build level="72" className="Duelist" ascendClassName="Master at Arms"/>
+  <Tree activeSpec="1">
+    <Spec title="Weapon Sets" nodes="25482,61472,36389,53989,60620,45992,54485,51702,50042${includeClassOverride ? ",64678" : ""}" ascendancyInternalId="Duelist1">
+      <WeaponSet1 nodes="61472,36389"/>
+      <WeaponSet2 nodes="60620,45992,53989"/>
+      <WeaponSet3 nodes="54485,57703"/>
+    </Spec>
+  </Tree>
+  <Skills activeSkillSet="1">
+    <SkillSet id="1">
+      <Skill enabled="true">
+        <Gem gemId="Metadata/Items/Gems/SkillGemIceNova" nameSpec="Ice Nova" level="16" quality="20" enabled="true"/>
+        <Gem gemId="Metadata/Items/Gems/SupportGemChanceToFreeze" nameSpec="Chance to Freeze" level="16" quality="0" enabled="true"/>
+      </Skill>
+    </SkillSet>
+  </Skills>
+  <Items activeItemSet="1">
+    <Item id="1">
+Rarity: RARE
+Demo Fang
+Rattling Sceptre
+Item Level: 70
+Implicits: 0
++25 to maximum Mana
+16% increased Spell Damage
+    </Item>
+    <Item id="2">
+Rarity: RARE
+Demo Edge
+Rattling Sceptre
+Item Level: 70
+Implicits: 0
++20 to Spirit
++15% to Cold Resistance
+    </Item>
+    <Item id="3">
+Rarity: RARE
+Demo Pike
+Rattling Sceptre
+Item Level: 72
+Implicits: 0
+${set3Mods}
+    </Item>
+    <ItemSet id="1">
+      <Slot name="Weapon 1" itemId="1"/>
+      <Slot name="Weapon 1 Swap" itemId="2"/>
+      <Slot name="Weapon 1 Set 3" itemId="3"/>
+    </ItemSet>
+  </Items>
+</PathOfBuilding2>`;
+      const duelistXml = makeDuelistXml("+40 to maximum Life\n+18% to Fire Resistance", true);
+      const duelistBuildXml = makeDuelistXml("+99 to Armour\n+30% to Chaos Resistance", true);
+      const duelistCode = encodePob(duelistXml);
+      const wsBuildJson = JSON.stringify({
+        name: "Demo Duelist Sets",
+        author: "Fixture Author",
+        ascendancy: "Duelist1",
+        skills: [
+          { id: "Metadata/Items/Gems/SkillGemIceNova", level_interval: [1, 80], support_skills: [] },
+        ],
+        inventory_slots: [],
+        passives: [
+          { id: "strength102" },
+          { id: "strength107", weapon_set: 1 },
+          { id: "rage21", weapon_set: 1 },
+          { id: "strength106", weapon_set: 2 },
+          { id: "armour22", weapon_set: 2 },
+          { id: "rage20", weapon_set: 2 },
+          { id: "strength105", weapon_set: 3 },
+          { id: "attributes32", weapon_set: 3 },
+          { id: "strength104" },
+          { id: "projectiles18" },
+        ],
+      });
+
+      const beforeChars = await app.evaluate(`window.__TAURI__.core.invoke("app_state").then((s) => s.characters.map((c) => c.name))`);
+      await view("gear");
+      await app.evaluate(`(() => { const el = document.getElementById("gr-url"); el.value = "https://pobb.in/demo-pob"; el.dispatchEvent(new Event("input", { bubbles: true })); return true; })()`);
+      await app.evaluate(click("#gr-link-btn"));
+      await app.until(`!document.getElementById("gr-summary").hidden && ${text("#gr-summary")}.includes("Blood Mage")`, "named character saves linked snapshot before waiting-mode test", 10_000);
+      const linkedState = await app.evaluate(`window.__TAURI__.core.invoke("app_state")`);
+      expectTrue("named character has logged passive armour7 before waiting mode", linkedState.run.allocatedPassiveIds.includes("armour7"));
+      const linkedCharEntry = linkedState.characters.find((c) => c.name === CHARACTER);
+      expectEqual("pobb.in linked character reports snapshotSource pobb.in", linkedCharEntry?.snapshotSource, "pobb.in");
+      expectEqual("pobb.in linked character sets hasPoeninjaLink false", linkedCharEntry?.hasPoeninjaLink, false);
+
+      await app.evaluate(`window.__TAURI__.core.invoke("clear_active_character")`);
+      await app.until(`${text("#gr-badge")} === "Not loaded"`, "clearing active character enters waiting mode with isolated _default snapshot", 8000);
+      const gateText = await app.evaluate(`document.getElementById("jx-char-gate-list")?.textContent ?? ""`);
+      expectTrue(`waiting-mode character picker shows pobb.in badge (saw ${gateText})`, gateText.includes("pobb.in") && !gateText.includes("poe.ninja"));
+      expectEqual("#gr-url is a textarea preserving newlines", await app.evaluate(`document.getElementById("gr-url").tagName`), "TEXTAREA");
+      await app.evaluate(`(() => { const el = document.getElementById("gr-url"); el.value = ${js(duelistXml)}; el.dispatchEvent(new Event("input", { bubbles: true })); return el.value.includes("\\n"); })()`);
+      expectTrue("#gr-url textarea preserved XML newlines", await app.evaluate(`document.getElementById("gr-url").value.includes("\\n")`));
+      await app.evaluate(click("#gr-link-btn"));
+      await app.until(`!document.getElementById("gr-summary").hidden && ${text("#gr-summary")}.includes("Master at Arms")`, "raw multi-line PoB2 XML loads Duelist snapshot without selecting a character", 10_000);
+      const afterAnon = await app.evaluate(`window.__TAURI__.core.invoke("app_state")`);
+      expectEqual("anonymous PoB2 XML paste does not create bogus characters", afterAnon.characters.map((c) => c.name), beforeChars);
+      expectEqual("waiting mode excludes previous character logged passive armour7 (1913)", afterAnon.allocatedPassiveGraphIds.includes(1913), false);
+      const set1OnlyGrades = (afterAnon.linkedCharacter?.equippedItems ?? []).map((item) => ({ slot: item.slot, gradePct: item.gradePct, verdict: item.verdict }));
+      expectTrue("Set 1 grades against active Set 1-only build", set1OnlyGrades[0]?.slot === "Weapon 1" && set1OnlyGrades[0]?.gradePct !== null && set1OnlyGrades[0]?.verdict !== null);
+      expectEqual("Set 2 and Set 3 stay ungraded against Set 1-only build", set1OnlyGrades.slice(1), [
+        { slot: "Weapon 1 (Set 2)", gradePct: null, verdict: null },
+        { slot: "Weapon 1 (Set 3)", gradePct: null, verdict: null },
+      ]);
+      const set1OnlyBadges = await app.evaluate(`[...document.querySelectorAll("#gr-items .gr-card")].map((card) => ({ slot: card.querySelector(".gr-slot").textContent.trim(), badge: card.querySelector(".sd-badge").textContent.trim() }))`);
+      expectEqual("Set 2 and Set 3 UI badges show neutral rarity against Set 1-only build", set1OnlyBadges.slice(1), [
+        { slot: "Weapon 1 (Set 2)", badge: "Rare" },
+        { slot: "Weapon 1 (Set 3)", badge: "Rare" },
+      ]);
+      expectEqual("anonymous PoB2 XML paste keeps Refresh hidden", await app.evaluate(`document.getElementById("gr-refresh-btn").hidden`), true);
+      expectEqual("anonymous PoB2 XML paste shows Clear button", await app.evaluate(`document.getElementById("gr-unlink-btn").hidden`), false);
+      expectEqual("anonymous PoB2 XML paste clears input box", await app.evaluate(`document.getElementById("gr-url").value`), "");
+      expectTrue("raw PoB2 XML parsed item mods cleanly", (await app.evaluate(count("#gr-items .gr-mods li"))) >= 6);
+      const gearSummary = await app.evaluate(text("#gr-summary"));
+      expectTrue(`Gear summary notes PoB2 paste (saw ${gearSummary})`, gearSummary.includes("PoB2 paste") && gearSummary.includes("Level 72 Master at Arms"));
+      const slots = await app.evaluate(`[...document.querySelectorAll("#gr-items .gr-slot")].map((el) => el.textContent.trim())`);
+      expectEqual("Gear renders Weapon Set 1, 2, and 3 slots", slots, ["Weapon 1", "Weapon 1 (Set 2)", "Weapon 1 (Set 3)"]);
+      expectEqual("PoB2 WeaponSet1/2/3 parsed into allocatedPassiveWeaponSets including Set 3-only and cross-set nodes", afterAnon.allocatedPassiveWeaponSets, {
+        36389: 1,
+        45992: 2,
+        53989: 2,
+        54485: 3,
+        57703: 3,
+        60620: 2,
+        61472: 1,
+      });
+      await shot("gear-pob");
+
+      await app.evaluate(`window.__TAURI__.core.invoke("select_character", { name: ${js(CHARACTER)} })`);
+      await app.until(`${text("#gr-summary")}.includes("Blood Mage")`, "named character snapshot stayed untouched after waiting-mode paste", 8000);
+      await app.evaluate(`window.__TAURI__.core.invoke("clear_active_character")`);
+      await app.until(`${text("#gr-summary")}.includes("Master at Arms")`, "returning to waiting mode restores _default snapshot", 8000);
+
+      await app.evaluate(click("#gr-change-btn"));
+      await app.until(`!document.getElementById("gr-link-form").hidden`, "Change opens Gear input for bare host link");
+      await app.evaluate(`(() => { const el = document.getElementById("gr-url"); el.value = "pobb.in/demo-pob"; el.dispatchEvent(new Event("input", { bubbles: true })); el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })); return true; })()`);
+      await app.until(`document.getElementById("gr-link-form").hidden && ${text("#gr-summary")}.includes("Blood Mage")`, "bare pobb.in link submits via Enter and loads into Gear", 10_000);
+      expectEqual("bare pobb.in link keeps Refresh visible", await app.evaluate(`document.getElementById("gr-refresh-btn").hidden`), false);
+      await app.evaluate(click("#gr-unlink-btn"));
+      await app.until(`document.getElementById("gr-summary").hidden === true`, "Clear removes _default snapshot cleanly");
+
+      await app.evaluate(`(() => { const el = document.getElementById("gr-url"); el.value = ${js(duelistCode)}; el.dispatchEvent(new Event("input", { bubbles: true })); return true; })()`);
+      await app.evaluate(click("#gr-link-btn"));
+      await app.until(`!document.getElementById("gr-summary").hidden && ${text("#gr-summary")}.includes("Master at Arms")`, "Duelist PoB2 share code reloads into waiting mode", 10_000);
+
+      const nonDuelistBuild = await app.evaluate(`window.__TAURI__.core.invoke("import_build", { source: ${js(JSON.stringify({ name: "Demo Witch Plain", author: "Fixture Author", ascendancy: "Witch1", skills: [{ id: "Metadata/Items/Gems/SkillGemIceNova", level_interval: [1, 80], support_skills: [] }], inventory_slots: [], passives: [{ id: "strength102" }] }))}, name: "Demo Witch Plain" })`);
+      await view("tree");
+      await app.until(`document.getElementById("tr-empty").hidden === true`, "Tree loads for standalone Master at Arms check with non-Duelist build", 10_000);
+      expectEqual("Set 3 button visible from linked Master at Arms even with non-Duelist build", await app.evaluate(`document.getElementById("tr-ws-3").hidden`), false);
+      await app.evaluate(`window.__TAURI__.core.invoke("delete_imported_build", { buildId: ${js(nonDuelistBuild.build.id)} })`);
+
+      const pobBuildRes = await app.evaluate(`window.__TAURI__.core.invoke("import_build", { source: ${js(encodePob(duelistBuildXml))}, name: "Demo Duelist PoB" })`);
+      expectEqual("PoB2 share code build imports weapon sets 1-3", pobBuildRes.snapshot.activeBuild?.passiveWeaponSets, {
+        36389: 1,
+        45992: 2,
+        53989: 2,
+        54485: 3,
+        57703: 3,
+        60620: 2,
+        61472: 1,
+      });
+
+      await view("gear");
+      await app.until(`document.querySelectorAll("#gr-items .gr-card").length === 3`, "Gear shows 3 weapon set items for set-specific grading", 8000);
+      const grades = await app.evaluate(`[...document.querySelectorAll("#gr-items .gr-card")].map((card) => ({ slot: card.querySelector(".gr-slot").textContent.trim(), badge: card.querySelector(".sd-badge").textContent.trim() }))`);
+      expectEqual("Set 1 and Set 2 grade Upgrade 100% while Set 3 grades against its own target (Low match 20%)", grades, [
+        { slot: "Weapon 1", badge: "Upgrade 100%" },
+        { slot: "Weapon 1 (Set 2)", badge: "Upgrade 100%" },
+        { slot: "Weapon 1 (Set 3)", badge: "Low match 20%" },
+      ]);
+
+      const wsBuildRes = await app.evaluate(`window.__TAURI__.core.invoke("import_build", { source: ${js(wsBuildJson)}, name: "Demo Duelist Sets" })`);
+      expectEqual(".build weapon_set 1-3 populates activeBuild.passiveWeaponSets", wsBuildRes.snapshot.activeBuild?.passiveWeaponSets, {
+        36389: 1,
+        45992: 2,
+        53989: 2,
+        54485: 3,
+        57703: 3,
+        60620: 2,
+        61472: 1,
+      });
+
+      await view("tree");
+      await app.until(`document.getElementById("tr-empty").hidden === true`, "Passive tree graph loads for weapon sets check", 10_000);
+      expectEqual("Weapon set filter group visible", await app.evaluate(`document.getElementById("tr-ws-group").hidden`), false);
+      expectEqual("Weapon set 3 button visible", await app.evaluate(`document.getElementById("tr-ws-3").hidden`), false);
+      expectEqual("Weapon set 1 legend visible", await app.evaluate(`document.getElementById("tr-leg-ws1").hidden`), false);
+      expectEqual("Weapon set 2 legend visible", await app.evaluate(`document.getElementById("tr-leg-ws2").hidden`), false);
+      expectEqual("Weapon set 3 legend visible", await app.evaluate(`document.getElementById("tr-leg-ws3").hidden`), false);
+
+      await app.evaluate(`(() => { const el = document.getElementById("tr-lvl"); el.value = "80"; el.dispatchEvent(new Event("input", { bubbles: true })); return true; })()`);
+      expectTrue("mixed base+override plan includes base graphId 59915", wsBuildRes.snapshot.activeBuild?.passiveGraphIds.includes(59915));
+      await app.evaluate(`window.__TAURI__.core.invoke("toggle_passive_node", { graphId: 64678, allocated: false })`);
+      await app.until(`${text("#tr-due-list")}.includes("Attack Damage")`, "Duelist class override 64678 displays as Attack Damage in due list (not base Projectile Damage)", 8000);
+      expectEqual("Base node name Projectile Damage is overridden", (await app.evaluate(text("#tr-due-list"))).includes("Projectile Damage"), false);
+      await app.evaluate(`([...document.querySelectorAll("#tr-due-list button")].find((b) => b.textContent.includes("Attack Damage"))).click()`);
+      await app.until(`${text("#tr-inspector")}.includes("Attack Damage")`, "Selecting override node shows Attack Damage in inspector", 8000);
+      await app.evaluate(click("#tr-toggle-alloc"));
+      await app.until(`!${text("#tr-due-list")}.includes("Attack Damage") && document.getElementById("tr-clear-manual").hidden === true`, "Re-allocating override node via UI sends raw graphId 64678 and clears manual override", 8000);
+      const afterRoundTrip = await app.evaluate(`window.__TAURI__.core.invoke("app_state")`);
+      expectEqual("mixed base 59915 + override 64678 round trip leaves manualPassiveCount 0", afterRoundTrip.manualPassiveCount, 0);
+
+      await app.evaluate(click("#tr-fit-build"));
+      await sleep(350);
+      const wsAllShot = ctx.shots ? path.join(ctx.shots, "tree-weapon-sets.png") : null;
+      await app.evaluate(click(`#tr-ws-group [data-ws="0"]`));
+      expectEqual("All filter active", await app.evaluate(`document.querySelector('#tr-ws-group [data-ws="0"]').getAttribute("aria-pressed")`), "true");
+      const allBuf = await app.evaluate(`(() => { const c = document.getElementById("tr-canvas"); return [c.width, c.height]; })()`);
+      expectTrue("Tree canvas has non-zero size", allBuf[0] > 0 && allBuf[1] > 0);
+      if (wsAllShot) {
+        await sleep(300);
+        await shot("tree-weapon-sets");
+      }
+
+      await app.evaluate(click(`#tr-ws-group [data-ws="1"]`));
+      expectEqual("Set 1 filter active", await app.evaluate(`document.querySelector('#tr-ws-group [data-ws="1"]').getAttribute("aria-pressed")`), "true");
+      await sleep(250);
+      if (ctx.shots) await shot("tree-weapon-set1-filter");
+      await app.evaluate(click(`#tr-ws-group [data-ws="2"]`));
+      expectEqual("Set 2 filter active", await app.evaluate(`document.querySelector('#tr-ws-group [data-ws="2"]').getAttribute("aria-pressed")`), "true");
+      await app.evaluate(click(`#tr-ws-group [data-ws="3"]`));
+      expectEqual("Set 3 filter active", await app.evaluate(`document.querySelector('#tr-ws-group [data-ws="3"]').getAttribute("aria-pressed")`), "true");
+      await app.evaluate(click(`#tr-ws-group [data-ws="0"]`));
+      expectEqual("All filter restored", await app.evaluate(`document.querySelector('#tr-ws-group [data-ws="0"]').getAttribute("aria-pressed")`), "true");
+
+      await app.evaluate(`(() => { const el = document.getElementById("tr-lvl"); el.value = "80"; el.dispatchEvent(new Event("input", { bubbles: true })); return true; })()`);
+      await app.evaluate(`window.__TAURI__.core.invoke("toggle_passive_node", { graphId: 57703, allocated: false })`);
+      await app.until(`Boolean(document.querySelector('#tr-due-list .tr-ws-badge[data-ws="3"]'))`, "Unallocated Set 3 node appears in due list with Set 3 badge", 8000);
+      const badgeFontPx = await app.evaluate(`parseFloat(getComputedStyle(document.querySelector('#tr-due-list .tr-ws-badge[data-ws="3"]')).fontSize)`);
+      expectTrue(`.tr-ws-badge font size >= 14px (saw ${badgeFontPx})`, badgeFontPx >= 14);
+      await app.evaluate(`document.querySelector('#tr-due-list .tr-ws-badge[data-ws="3"]').closest("button").click()`);
+      await app.until(`${text("#tr-inspector")}.includes("Weapon Set 3")`, "Selecting Set 3 node shows Weapon Set 3 badge in inspector", 8000);
+      await app.evaluate(`window.__TAURI__.core.invoke("toggle_passive_node", { graphId: 57703, allocated: true })`);
+      await app.until(`!document.querySelector('#tr-due-list .tr-ws-badge[data-ws="3"]')`, "Re-allocating Set 3 node clears due badge", 8000);
+
+      await app.evaluate(`window.__TAURI__.core.invoke("delete_imported_build", { buildId: ${js(pobBuildRes.build.id)} })`);
+      await app.evaluate(`window.__TAURI__.core.invoke("delete_imported_build", { buildId: ${js(wsBuildRes.build.id)} })`);
+      await app.evaluate(`window.__TAURI__.core.invoke("unlink_poeninja_character")`);
+      await app.evaluate(`window.__TAURI__.core.invoke("select_character", { name: ${js(CHARACTER)} })`);
+      await app.evaluate(`window.__TAURI__.core.invoke("unlink_poeninja_character")`);
+      await view("journey");
+      await noBanner("gear-pob-tree-weapon-sets");
+      noProblems("gear-pob-tree-weapon-sets");
+    });
   }
 }
 

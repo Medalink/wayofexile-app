@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::io::Read;
 
 use flate2::read::{DeflateDecoder, ZlibDecoder};
@@ -104,20 +104,34 @@ fn valid_token(value: &str, min_len: usize, max_len: usize) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
+const BARE_URL_PREFIXES: [&str; 11] = [
+    "pobb.in/",
+    "www.pobb.in/",
+    "poe.ninja/",
+    "www.poe.ninja/",
+    "poe2.ninja/",
+    "www.poe2.ninja/",
+    "maxroll.gg/",
+    "www.maxroll.gg/",
+    "planners.maxroll.gg/",
+    "mobalytics.gg/",
+    "www.mobalytics.gg/",
+];
+
 fn split_http_url(text: &str) -> Option<(String, String, Option<String>)> {
-    let rest = text
-        .strip_prefix("https://")
-        .or_else(|| text.strip_prefix("http://"))
-        .or_else(|| {
-            let lower = text.to_ascii_lowercase();
-            if lower.starts_with("https://") {
-                Some(&text[8..])
-            } else if lower.starts_with("http://") {
-                Some(&text[7..])
-            } else {
-                None
-            }
-        })?;
+    let lower = text.to_ascii_lowercase();
+    let rest = if lower.starts_with("https://") {
+        &text[8..]
+    } else if lower.starts_with("http://") {
+        &text[7..]
+    } else if BARE_URL_PREFIXES
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+    {
+        text
+    } else {
+        return None;
+    };
     let before_fragment = rest.split('#').next().unwrap_or(rest);
     let (before_query, query) = match before_fragment.split_once('?') {
         Some((head, q)) if !q.is_empty() => (head, Some(q.to_owned())),
@@ -915,6 +929,8 @@ pub fn maxroll_slot_label(slot: &str) -> Option<&'static str> {
         "Offhand" | "Offhand1" => Some("Offhand"),
         "Weapon2" => Some("Weapon2"),
         "Offhand2" => Some("Offhand2"),
+        "Weapon3" => Some("Weapon3"),
+        "Offhand3" => Some("Offhand3"),
         "Helm" => Some("Helm"),
         "BodyArmour" => Some("BodyArmour"),
         "Gloves" => Some("Gloves"),
@@ -1976,7 +1992,7 @@ fn parse_pob_gear_item(
         item_level,
         mods: mods.clone(),
     };
-    let grade = active_build.map(|build| grader::grade(&parsed, Some(build)));
+    let grade = grader::grade_equipped(&parsed, active_build, slot);
     Some(LinkedGearItem {
         slot: slot.to_owned(),
         name,
@@ -2026,14 +2042,9 @@ pub fn regrade_linked_character(
             item_level: item.item_level,
             mods: item.mods.clone(),
         };
-        if let Some(build) = active_build {
-            let grade = grader::grade(&parsed, Some(build));
-            item.grade_pct = Some(grade.score_pct);
-            item.verdict = Some(grade.verdict);
-        } else {
-            item.grade_pct = None;
-            item.verdict = None;
-        }
+        let grade = grader::grade_equipped(&parsed, active_build, &item.slot);
+        item.grade_pct = grade.as_ref().map(|g| g.score_pct);
+        item.verdict = grade.as_ref().map(|g| g.verdict);
     }
 }
 
@@ -2043,6 +2054,40 @@ pub struct PoeNinjaCharacterMeta<'a> {
     pub account: &'a str,
     pub character_name: &'a str,
     pub fetched_ts_ms: i64,
+}
+
+pub fn parse_pob_weapon_sets(spec: roxmltree::Node<'_, '_>) -> BTreeMap<u32, u8> {
+    let mut weapon_sets = BTreeMap::new();
+    for child in spec.children() {
+        let Some(suffix) = child.tag_name().name().strip_prefix("WeaponSet") else {
+            continue;
+        };
+        let Ok(set_num) = suffix.parse::<u8>() else {
+            continue;
+        };
+        if !(1..=3).contains(&set_num) {
+            continue;
+        }
+        for graph_id in child
+            .attribute("nodes")
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|part| part.trim().parse::<u32>().ok())
+        {
+            weapon_sets.insert(graph_id, set_num);
+        }
+    }
+    weapon_sets
+}
+
+fn normalize_pob_slot_name(slot: &str) -> &str {
+    match slot {
+        "Weapon 1 Swap" => "Weapon 1 (Set 2)",
+        "Weapon 2 Swap" => "Weapon 2 (Set 2)",
+        "Weapon 1 Set 3" => "Weapon 1 (Set 3)",
+        "Weapon 2 Set 3" => "Weapon 2 (Set 3)",
+        other => other,
+    }
 }
 
 pub fn parse_poeninja_character_snapshot(
@@ -2056,7 +2101,7 @@ pub fn parse_poeninja_character_snapshot(
     let root = doc.root_element();
     if !root.has_tag_name("PathOfBuilding2") {
         return Err(Error::message(
-            "poe.ninja response did not contain PathOfBuilding2 XML.",
+            "Snapshot did not contain PathOfBuilding2 XML.",
         ));
     }
 
@@ -2100,13 +2145,19 @@ pub fn parse_poeninja_character_snapshot(
         .unwrap_or_default();
 
     let mut seen_nodes = HashSet::new();
-    let passive_graph_ids: Vec<u32> = active_spec
+    let mut passive_graph_ids: Vec<u32> = active_spec
         .and_then(|spec| spec.attribute("nodes"))
         .unwrap_or_default()
         .split(',')
         .filter_map(|part| part.trim().parse::<u32>().ok())
         .filter(|id| seen_nodes.insert(*id))
         .collect();
+    let passive_weapon_sets = active_spec.map(parse_pob_weapon_sets).unwrap_or_default();
+    for &graph_id in passive_weapon_sets.keys() {
+        if seen_nodes.insert(graph_id) {
+            passive_graph_ids.push(graph_id);
+        }
+    }
 
     let mut equipped_items = Vec::new();
     if let Some(items_node) = root.children().find(|n| n.has_tag_name("Items")) {
@@ -2135,13 +2186,14 @@ pub fn parse_poeninja_character_snapshot(
                 else {
                     continue;
                 };
-                if item_id == "0" || slot_name.contains("Swap") {
+                if item_id == "0" {
                     continue;
                 }
                 let Some(raw) = by_id.get(item_id) else {
                     continue;
                 };
-                if let Some(gear) = parse_pob_gear_item(game, slot_name, raw, active_build) {
+                let display_slot = normalize_pob_slot_name(slot_name);
+                if let Some(gear) = parse_pob_gear_item(game, display_slot, raw, active_build) {
                     equipped_items.push(gear);
                 }
             }
@@ -2217,6 +2269,7 @@ pub fn parse_poeninja_character_snapshot(
         level,
         fetched_ts_ms: meta.fetched_ts_ms,
         passive_graph_ids,
+        passive_weapon_sets,
         equipped_items,
         equipped_skills,
     };

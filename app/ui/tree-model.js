@@ -203,6 +203,7 @@ export function buildTreeModel(data, atlas) {
   const classes = (data.classes ?? []).map((raw, classIndex) => ({
     index: classIndex,
     name: raw.name,
+    overridePairs: raw.overridePairs && !Array.isArray(raw.overridePairs) ? raw.overridePairs : null,
     ascendancies: (raw.ascendancies ?? [])
       .map((asc, slot) => asc && {
         id: asc.id,
@@ -251,6 +252,29 @@ export function buildTreeModel(data, atlas) {
         ascendancyStart.set(asc.id, ascendancyStart.get(base));
       }
     }
+  }
+
+  const classVariants = new Map();
+  for (const cls of classes) {
+    if (!cls.overridePairs) continue;
+    const swaps = new Map();
+    for (const [from, to] of Object.entries(cls.overridePairs)) {
+      const index = bySkill.get(Number(from));
+      const raw = data.skillOverrides?.[String(to)];
+      if (index === undefined || !raw) continue;
+      const node = nodes[index];
+      swaps.set(index, {
+        ...node,
+        key: raw.id ?? node.key,
+        name: raw.name || node.name,
+        stats: raw.stats ?? node.stats,
+        flavour: raw.flavourText ?? node.flavour,
+        icon: nodeIcon(frames, node.kind, raw.icon) ?? node.icon,
+      });
+      if (Number.isFinite(raw.skill) && !bySkill.has(raw.skill)) bySkill.set(raw.skill, index);
+      if (raw.id && !byKey.has(raw.id)) byKey.set(raw.id, index);
+    }
+    if (swaps.size) classVariants.set(cls.name, swaps);
   }
 
   const artClasses = new Map();
@@ -304,6 +328,7 @@ export function buildTreeModel(data, atlas) {
     ascendancyArt,
     ascendancyNames,
     variants,
+    classVariants,
     effects,
     groupMembers,
     lineWidth,
@@ -326,8 +351,10 @@ export function classIndexFor(model, name) {
   return null;
 }
 
-export function nodeView(model, index, ascendancy) {
-  return model.variants.get(ascendancy)?.swaps.get(index) ?? model.nodes[index];
+export function nodeView(model, index, ascendancy, className) {
+  return model.variants.get(ascendancy)?.swaps.get(index)
+    ?? model.classVariants?.get(className)?.get(index)
+    ?? model.nodes[index];
 }
 
 export function attributeChoices(model, build) {
