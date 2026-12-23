@@ -1324,14 +1324,25 @@ function overlayState() {
   return overlayCfg ?? snap?.overlay ?? null;
 }
 
+function applyOverlayCfg(next, { allowEqual = false } = {}) {
+  if (!next) return false;
+  if (overlayCfg) {
+    const heldRev = finite(overlayCfg.revision) ? overlayCfg.revision : 0;
+    const nextRev = finite(next.revision) ? next.revision : 0;
+    if (allowEqual ? nextRev < heldRev : nextRev <= heldRev) return false;
+  }
+  overlayCfg = next;
+  return true;
+}
+
 async function saveOverlay(next) {
   const prev = overlayCfg;
   overlayCfg = next;
   renderOverlay();
   const saved = await call("set_overlay_config", { config: next });
   if (saved) {
-    overlayCfg = saved;
-  } else {
+    applyOverlayCfg(saved, { allowEqual: true });
+  } else if (overlayCfg === next) {
     overlayCfg = prev;
   }
   renderOverlay();
@@ -1435,12 +1446,12 @@ function buildOverlayView() {
 
   $("ov-visible").addEventListener("change", async (event) => {
     const cfg = await call("set_overlay_visible", { visible: event.target.checked });
-    if (cfg) overlayCfg = cfg;
+    applyOverlayCfg(cfg, { allowEqual: true });
     renderOverlay();
   });
   $("ov-edit").addEventListener("change", async (event) => {
     const cfg = await call("set_overlay_edit_mode", { editMode: event.target.checked });
-    if (cfg) overlayCfg = cfg;
+    applyOverlayCfg(cfg, { allowEqual: true });
     renderOverlay();
   });
   $("ov-autohide").addEventListener("change", (event) => saveOverlay({ ...overlayState(), autoHideUnfocused: event.target.checked }));
@@ -3427,7 +3438,7 @@ function renderCharacters() {
 
 function onState(next) {
   snap = next;
-  overlayCfg = next.overlay;
+  applyOverlayCfg(next.overlay);
   updater = next.updater ?? updater;
   if (!game) {
     loadGame();
@@ -3659,7 +3670,7 @@ function bindChrome() {
     try {
       const visible = !Boolean(overlayState()?.visible);
       const cfg = await call("set_overlay_visible", { visible });
-      if (cfg) overlayCfg = cfg;
+      applyOverlayCfg(cfg, { allowEqual: true });
       renderOverlay();
     } finally {
       button.disabled = false;
@@ -4301,8 +4312,7 @@ async function boot() {
   if (!window.__TAURI__?.core?.invoke) showError("The Tauri bridge is missing. Open Way of Exile through the desktop app.");
   await tauriListen("wayofexile:state", onState);
   await tauriListen("wayofexile:overlay", (cfg) => {
-    overlayCfg = cfg;
-    renderOverlay();
+    if (applyOverlayCfg(cfg)) renderOverlay();
   });
   await tauriListen("wayofexile:item-graded", (grade) => {
     syncGrade(grade);

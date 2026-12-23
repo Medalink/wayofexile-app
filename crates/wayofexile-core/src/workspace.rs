@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -55,6 +56,7 @@ pub struct Workspace {
     journal: Mutex<JournalCache>,
     filters: Mutex<filter::FilterCache>,
     write_lock: Mutex<()>,
+    last_overlay_revision: AtomicU64,
 }
 
 pub fn client_log_path(settings: &Settings) -> Option<PathBuf> {
@@ -280,6 +282,7 @@ impl Workspace {
             journal: Mutex::new(JournalCache::default()),
             filters: Mutex::new(filter::FilterCache::default()),
             write_lock: Mutex::new(()),
+            last_overlay_revision: AtomicU64::new(0),
         })
     }
 
@@ -371,13 +374,22 @@ impl Workspace {
         Ok(config.with_current_layout())
     }
 
+    fn save_overlay(&self, mut config: OverlayConfig) -> Result<OverlayConfig> {
+        let current: OverlayConfig = store::read_json_or_default(&self.paths.overlay())?;
+        let floor = self.last_overlay_revision.load(Ordering::Relaxed);
+        config.revision = current.revision.max(floor).saturating_add(1);
+        store::write_json(&self.paths.overlay(), &config)?;
+        self.last_overlay_revision
+            .store(config.revision, Ordering::Relaxed);
+        Ok(config)
+    }
+
     pub fn set_overlay_config(&self, mut config: OverlayConfig) -> Result<OverlayConfig> {
         let _guard = self.guard();
         if config.fitted_height.is_none() {
             config.fitted_height = self.load_overlay()?.fitted_height;
         }
-        store::write_json(&self.paths.overlay(), &config)?;
-        Ok(config)
+        self.save_overlay(config)
     }
 
     pub fn fit_overlay_to_screen(
@@ -399,24 +411,21 @@ impl Workspace {
             f64::from(height) / scale_factor.max(1.0)
         });
         config.fit_to_screen(height);
-        store::write_json(&self.paths.overlay(), &config)?;
-        Ok(config)
+        self.save_overlay(config)
     }
 
     pub fn set_overlay_visible(&self, visible: bool) -> Result<OverlayConfig> {
         let _guard = self.guard();
         let mut config = self.load_overlay()?;
         config.visible = visible;
-        store::write_json(&self.paths.overlay(), &config)?;
-        Ok(config)
+        self.save_overlay(config)
     }
 
     pub fn set_overlay_edit_mode(&self, edit_mode: bool) -> Result<OverlayConfig> {
         let _guard = self.guard();
         let mut config = self.load_overlay()?;
         config.edit_mode = edit_mode;
-        store::write_json(&self.paths.overlay(), &config)?;
-        Ok(config)
+        self.save_overlay(config)
     }
 
     pub fn ingest_now(&self) -> Result<IngestReport> {

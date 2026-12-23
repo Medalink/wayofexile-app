@@ -981,6 +981,8 @@ pub struct OverlayConfig {
     pub layout: u8,
     #[serde(default)]
     pub fitted_height: Option<u32>,
+    #[serde(default)]
+    pub revision: u64,
 }
 
 impl OverlayConfig {
@@ -1066,6 +1068,7 @@ impl Default for OverlayConfig {
             widgets,
             layout: OVERLAY_LAYOUT,
             fitted_height: None,
+            revision: 0,
         }
     }
 }

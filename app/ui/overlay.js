@@ -1,4 +1,4 @@
-import { WIDGETS, MOMENT_WIDGETS, h, ignoresClicks, tips, errorText, stepLists, pobImpactSummary, tauriInvoke, tauriListen, indexGame, withWidget, createWidgetNode, fillWidget, placeWidgetNode, attachDrag, applyOverlayStyle } from "./shared.js";
+import { WIDGETS, MOMENT_WIDGETS, h, finite, ignoresClicks, tips, errorText, stepLists, pobImpactSummary, tauriInvoke, tauriListen, indexGame, withWidget, createWidgetNode, fillWidget, placeWidgetNode, attachDrag, applyOverlayStyle } from "./shared.js";
 import { loadTreeModel, treeSpriteUrl } from "./tree-loader.js";
 import { classIndexFor, ascendancyIdFor, attributeChoices, choiceName, nodeView } from "./tree-model.js";
 import { nextPassiveRoute, passiveChain, planLevels } from "./tree-route.js";
@@ -387,11 +387,23 @@ function watchLevel(state) {
   if (effectiveVisible()) markFresh(state, previous.level);
 }
 
+function applyCfg(next, { allowEqual = false } = {}) {
+  if (!next) return false;
+  if (cfg) {
+    const heldRev = finite(cfg.revision) ? cfg.revision : 0;
+    const nextRev = finite(next.revision) ? next.revision : 0;
+    if (allowEqual ? nextRev < heldRev : nextRev <= heldRev) return false;
+  }
+  cfg = next;
+  return true;
+}
+
 async function save(next) {
   cfg = next;
   render();
   try {
-    cfg = await tauriInvoke("set_overlay_config", { config: next });
+    const saved = await tauriInvoke("set_overlay_config", { config: next });
+    applyCfg(saved, { allowEqual: true });
   } catch (err) {
     report("set_overlay_config", err);
   }
@@ -459,8 +471,8 @@ function render() {
 
 document.getElementById("lock-btn").addEventListener("click", async () => {
   try {
-    cfg = await tauriInvoke("set_overlay_edit_mode", { editMode: false });
-    render();
+    const saved = await tauriInvoke("set_overlay_edit_mode", { editMode: false });
+    if (applyCfg(saved, { allowEqual: true })) render();
   } catch (err) {
     report("set_overlay_edit_mode", err);
   }
@@ -469,15 +481,14 @@ document.getElementById("lock-btn").addEventListener("click", async () => {
 async function boot() {
   await tauriListen("wayofexile:state", (next) => {
     snap = next;
-    cfg = next.overlay;
+    applyCfg(next.overlay);
     if (!next.lastGradedItem && toastKind === "item") hideToast();
     render();
     watchLevel(next);
     watchArea(next);
   });
   await tauriListen("wayofexile:overlay", (next) => {
-    cfg = next;
-    render();
+    if (applyCfg(next)) render();
   });
   await tauriListen("wayofexile:item-graded", (grade) => {
     if (snap) snap = { ...snap, lastGradedItem: grade };
@@ -493,7 +504,7 @@ async function boot() {
     const [data, state] = await Promise.all([tauriInvoke("get_game_data"), tauriInvoke("app_state")]);
     game = indexGame(data);
     snap = state;
-    cfg = state.overlay;
+    applyCfg(state.overlay);
     levelSeen ??= { name: state.run?.characterName ?? null, level: state.run?.level };
     areaSeen ??= { name: state.run?.characterName ?? null, areaId: state.run?.areaId ?? null };
     render();
