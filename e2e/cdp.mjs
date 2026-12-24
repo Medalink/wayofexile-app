@@ -36,6 +36,25 @@ export function noteSlowWait(started, what) {
   if (took >= SLOW_WAIT_MS) process.stdout.write(`     wait ${String(Math.round(took)).padStart(5)}ms  ${what.split("\n")[0]}\n`);
 }
 
+export async function waitFile(predicate, what, ms = 5000) {
+  const started = performance.now();
+  const end = started + ms;
+  let last = "";
+  while (performance.now() < end) {
+    try {
+      const value = predicate();
+      if (value) {
+        noteSlowWait(started, what);
+        return value;
+      }
+    } catch (error) {
+      last = error.message;
+    }
+    await pause(10);
+  }
+  throw new Error(`${what}\n  not true after ${ms} ms ${last}`);
+}
+
 export const js = (value) => (JSON.stringify(value) ?? "undefined").replace(/[<>/]/g, (c) => UNSAFE_IN_CODE[c]);
 
 export const STARTUP_MS = 20000;

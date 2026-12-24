@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import http from "node:http";
-import { launch, js, STARTUP_MS } from "./cdp.mjs";
+import { launch, js, STARTUP_MS, waitFile } from "./cdp.mjs";
 import { mockSyncServer } from "./app-shell.mjs";
 import { areaLines, logWriter } from "./fixture.mjs";
 import { proofBuilds, TEST_RING } from "./pob-advisor.mjs";
@@ -13,6 +13,12 @@ const slug = "conquerors-of-wraeclast";
 const runtime = path.join(process.env.APPDATA ?? "", "Path of Building Community (PoE2)");
 const read = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
 const write = (file, data) => fs.writeFileSync(file, JSON.stringify(data));
+const jsonIn = (folder) => {
+  const names = fs.readdirSync(folder);
+  const name = names.find((f) => f.endsWith(".json"));
+  if (!name) throw new Error(`no .json file in ${folder}, saw ${JSON.stringify(names)}`);
+  return path.join(folder, name);
+};
 const status = `document.getElementById("advisor").dataset.status`;
 const selected = `document.querySelector('.ad-row[aria-pressed="true"]')`;
 const gen = `Number(document.getElementById("advisor").dataset.generation)`;
@@ -325,11 +331,7 @@ Implicits: 0
           assert(!(await app.evaluate("document.querySelector('.ad-top').innerText.includes('Assumed')")));
         });
         await verify("cache names the engine rules", async () => {
-          const folder = path.join(dir, "advisor-cache");
-          const file = path.join(
-            folder,
-            fs.readdirSync(folder).find((f) => f.endsWith(".json")),
-          );
+          const file = await waitFile(() => jsonIn(path.join(dir, "advisor-cache")), "Advisor cache saved after all six sections");
           assert(read(file).rules?.length);
         });
         for (const [kind, slot, stat] of [
@@ -776,10 +778,7 @@ Implicits: 0
       });
       const dir = path.join(home, "prices");
       const expire = () => {
-        const file = path.join(
-          dir,
-          fs.readdirSync(dir).find((f) => f.endsWith(".json")),
-        );
+        const file = jsonIn(dir);
         const cached = read(file);
         assert.equal(cached.etag, '"market-v1"');
         write(file, { ...cached, checkedMs: 0 });
@@ -911,11 +910,7 @@ Implicits: 0
         assert.deepEqual(Object.values(current.preferences.dismissed), ["skip"]);
         assert.deepEqual(read(prefs).Other, other);
         await stop();
-        const folder = path.join(dir, "advisor-cache");
-        const file = path.join(
-          folder,
-          fs.readdirSync(folder).find((f) => f.endsWith(".json")),
-        );
+        const file = jsonIn(path.join(dir, "advisor-cache"));
         write(file, { ...read(file), version: "old-engine" });
         await start(dir);
         await waitState("loading");

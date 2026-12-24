@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { parseArgs } from "node:util";
 import zlib from "node:zlib";
-import { EXIT_WINDOW_ON_ACTIVE_DESKTOP, STARTUP_MS, js, launch, noteSlowWait } from "./cdp.mjs";
+import { EXIT_WINDOW_ON_ACTIVE_DESKTOP, STARTUP_MS, js, launch, waitFile } from "./cdp.mjs";
 import { appShellChecks } from "./app-shell.mjs";
 import { coreCorrectnessChecks } from "./core-correctness.mjs";
 import { cFindings2Checks, sessionOwnerSimCheck } from "./session-owner-sim.mjs";
@@ -4732,24 +4732,6 @@ function exeRunning(exe) {
     throw new Error(`process check failed (exit ${run.status}): ${out} ${(run.stderr ?? "").trim()}`);
   }
   return Number(out) > 0;
-}
-
-async function waitFile(predicate, what, ms = 5000) {
-  const started = performance.now();
-  const end = Date.now() + ms;
-  let last = "";
-  while (Date.now() < end) {
-    try {
-      if (predicate()) {
-        noteSlowWait(started, what);
-        return;
-      }
-    } catch (error) {
-      last = error.message;
-    }
-    await sleep(10);
-  }
-  throw new Error(`${what}\n  not true after ${ms} ms ${last}`);
 }
 
 function removeTree(dir) {
