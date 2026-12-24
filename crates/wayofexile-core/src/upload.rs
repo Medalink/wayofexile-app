@@ -43,6 +43,7 @@ pub struct UploadState {
     pub linked: bool,
     pub account_name: Option<String>,
     pub last_payload_hash: Option<String>,
+    pub last_timers_running: bool,
     pub last_sync_ms: Option<i64>,
     pub total_uploads: u64,
     pub log: Vec<UploadLogEntry>,
@@ -57,6 +58,7 @@ impl UploadState {
             self.linked = false;
             self.account_name = None;
             self.last_payload_hash = None;
+            self.last_timers_running = false;
         }
     }
 
@@ -66,6 +68,7 @@ impl UploadState {
         self.linked = false;
         self.account_name = None;
         self.last_payload_hash = None;
+        self.last_timers_running = false;
     }
 
     pub fn push_log(&mut self, entry: UploadLogEntry) {
@@ -93,7 +96,35 @@ pub struct UploadStatusView {
     pub total_uploads: u64,
     pub last_error: Option<String>,
     pub note: Option<String>,
+    pub party_warning: Option<String>,
     pub log: Vec<UploadLogEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebsiteCharacter {
+    pub name: String,
+    pub slug: String,
+    #[serde(default)]
+    pub class: Option<String>,
+    #[serde(default)]
+    pub level: Option<u8>,
+    #[serde(default)]
+    pub last_synced_at: Option<String>,
+    #[serde(default)]
+    pub seen_in_party: bool,
+    #[serde(default)]
+    pub kept: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebsiteCharactersView {
+    pub status: String,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub characters: Vec<WebsiteCharacter>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -694,27 +725,13 @@ pub fn build_payload_with_pob(
                 .or(snapshot.linked_poeninja_url.as_deref()),
             2048,
         );
-        let passive_source = if !snapshot.allocated_passive_graph_ids.is_empty() {
-            snapshot.allocated_passive_graph_ids.as_slice()
-        } else {
-            linked
-                .map(|c| c.passive_graph_ids.as_slice())
-                .unwrap_or(&[])
-        };
-        let weapon_set_source = if !snapshot.allocated_passive_weapon_sets.is_empty() {
-            Some(&snapshot.allocated_passive_weapon_sets)
-        } else {
-            linked.map(|c| &c.passive_weapon_sets)
-        };
-        let passive_weapon_sets = weapon_set_source
-            .map(|map| {
-                map.iter()
-                    .filter(|&(&id, &ws)| id <= MAX_PASSIVE_GRAPH_ID && (1..=3).contains(&ws))
-                    .take(MAX_GEAR_WEAPON_SETS)
-                    .map(|(&id, &ws)| (id, ws))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let passive_weapon_sets = snapshot
+            .allocated_passive_weapon_sets
+            .iter()
+            .filter(|&(&id, &ws)| id <= MAX_PASSIVE_GRAPH_ID && (1..=3).contains(&ws))
+            .take(MAX_GEAR_WEAPON_SETS)
+            .map(|(&id, &ws)| (id, ws))
+            .collect();
         let equipped_items = linked
             .map(|c| {
                 c.equipped_items
@@ -737,7 +754,8 @@ pub fn build_payload_with_pob(
             ascendancy,
             league,
             source_url,
-            passive_graph_ids: passive_source
+            passive_graph_ids: snapshot
+                .allocated_passive_graph_ids
                 .iter()
                 .copied()
                 .filter(|&id| id <= MAX_PASSIVE_GRAPH_ID)
@@ -757,41 +775,43 @@ pub fn build_payload_with_pob(
         app_version: crate::VERSION.to_owned(),
         groups: enabled_group_keys(groups),
         character: UploadCharacter {
-            name: run.character_name.clone(),
-            class: run.character_class.clone(),
+            name: cap_opt_str(run.character_name.as_deref(), 80),
+            class: cap_opt_str(run.character_class.as_deref(), 64),
             level: run.level,
-            patch: run.patch.clone(),
-            area_id: run.area_id.clone(),
-            area_name: run.area_name.clone(),
+            patch: cap_opt_str(run.patch.as_deref(), 32),
+            area_id: cap_opt_str(run.area_id.as_deref(), 96),
+            area_name: cap_opt_str(run.area_name.as_deref(), 120),
         },
         sessions: groups.sessions.then_some(UploadSessions {
             session_secs: run.session_secs,
             load_secs: run.load_secs,
         }),
         areas: groups.areas.then(|| UploadAreas {
-            visited_areas: run.visited_areas.clone(),
+            visited_areas: run.visited_areas.iter().map(|id| cap_str(id, 96)).collect(),
             map_runs: run
                 .map_runs
                 .iter()
+                .take(200)
                 .map(|entry| UploadMapRun {
-                    area_id: entry.area_id.clone(),
-                    area_name: entry.area_name.clone(),
-                    area_level: entry.area_level,
-                    tier: entry.tier,
+                    area_id: cap_str(&entry.area_id, 96),
+                    area_name: cap_str(&entry.area_name, 120),
+                    area_level: entry.area_level.min(100),
+                    tier: entry.tier.min(30),
                     started_ts: entry.started_ts.clone(),
-                    secs: entry.secs,
-                    deaths: entry.deaths,
-                    portals: entry.portals,
+                    secs: entry.secs.min(86_400),
+                    deaths: entry.deaths.min(10_000),
+                    portals: entry.portals.min(1000),
                     active: entry.active,
                 })
                 .collect(),
             maps_completed: run.maps_completed,
-            map_avg_secs: run.map_avg_secs,
+            map_avg_secs: run.map_avg_secs.map(|s| s.min(86_400)),
         }),
         levels: groups.levels.then(|| UploadLevels {
             level_times: run
                 .level_times
                 .iter()
+                .take(100)
                 .map(|entry| UploadLevelTime {
                     level: entry.level,
                     secs: entry.secs,
@@ -799,18 +819,46 @@ pub fn build_payload_with_pob(
                     done: entry.done,
                 })
                 .collect(),
-            xp_per_hour: run.xp_per_hour,
+            xp_per_hour: run.xp_per_hour.map(|xp| xp.min(100_000_000_000)),
         }),
         deaths: groups.deaths.then_some(UploadDeaths { deaths: run.deaths }),
         rewards: groups.rewards.then(|| UploadRewards {
-            rewards_earned: run.rewards_earned.clone(),
-            campaign_bonuses: run.campaign_bonuses.clone(),
+            rewards_earned: run
+                .rewards_earned
+                .iter()
+                .map(|reward| cap_str(reward, 160))
+                .collect(),
+            campaign_bonuses: run.campaign_bonuses.iter().take(100).cloned().collect(),
         }),
         build,
         gear,
     };
     trim_payload_to_budget(&mut payload);
     payload
+}
+
+pub fn payload_stable_hash(payload: &UploadPayload) -> String {
+    let mut stable = payload.clone();
+    if let Some(sessions) = stable.sessions.as_mut() {
+        sessions.session_secs = 0;
+    }
+    if let Some(areas) = stable.areas.as_mut() {
+        for map_run in &mut areas.map_runs {
+            if map_run.active {
+                map_run.secs = 0;
+            }
+        }
+    }
+    if let Some(levels) = stable.levels.as_mut() {
+        for entry in &mut levels.level_times {
+            if !entry.done {
+                entry.secs = 0;
+            }
+        }
+    }
+    serde_json::to_string(&stable)
+        .map(|body| payload_hash(&body))
+        .unwrap_or_default()
 }
 
 pub fn payload_hash(body: &str) -> String {

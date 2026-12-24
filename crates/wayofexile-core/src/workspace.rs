@@ -1,7 +1,8 @@
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -14,10 +15,11 @@ use crate::game_data::GameData;
 use crate::grader;
 use crate::import::{self, ImportSource, ImportedMaxrollBuild};
 use crate::model::{
-    ActiveBuild, AppSnapshot, BuildFormat, BuildSummary, CharacterProfile, CharacterSummary,
-    DiscoveredPaths, FriendProfile, FriendWebStats, GuildMemberSummary, GuildSummary, HealthInfo,
-    ItemGrade, LinkedCharacter, LogEvent, LogEventKind, LootFilterRef, LootFilterReport,
-    OverlayConfig, PobCalcSummary, ProgressState, RunState, Settings, SettingsPatch, StepKind,
+    ActiveBuild, AppSnapshot, BuildFormat, BuildSummary, CharacterConfidence, CharacterPick,
+    CharacterProfile, CharacterSummary, DeathCause, DiscoveredPaths, FriendProfile, FriendWebStats,
+    GuildMemberSummary, GuildSummary, HealthInfo, ItemGrade, LinkedCharacter, LogEvent,
+    LogEventKind, LootFilterRef, LootFilterReport, OverlayConfig, PassiveChanges, PassiveDelta,
+    PobCalcSummary, ProgressState, RunState, Settings, SettingsPatch, SnapshotOffer, StepKind,
     UnmatchedLine, UpdaterStatus, VendorRegex, VettingEntry, VettingReport,
 };
 use crate::reducer;
@@ -27,6 +29,7 @@ use crate::tail::{self, IngestReport, TailState};
 const MAX_ART_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_ART_KEY_CHARS: usize = 128;
 const MAX_LEVEL: u8 = 100;
+pub const PASSIVE_SNAPSHOT_GRACE_MS: i64 = 24 * 60 * 60 * 1000;
 const BASE64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 #[derive(Debug, Clone)]
@@ -42,11 +45,20 @@ enum StoredGradedItem {
     Legacy(ItemGrade),
 }
 
+type OfferCacheKey = (PathBuf, Option<SystemTime>, u64);
+type OfferIdentity = (u8, String, String);
+#[derive(Clone, Default)]
+struct SharedJournal {
+    events: Vec<LogEvent>,
+    other_players: HashSet<String>,
+    redaction_names: HashSet<String>,
+}
+
 #[derive(Default)]
 struct JournalCache {
     len: u64,
     modified: Option<SystemTime>,
-    events: Vec<LogEvent>,
+    data: Arc<SharedJournal>,
 }
 
 pub struct Workspace {
@@ -55,6 +67,10 @@ pub struct Workspace {
     catalog: Mutex<BuildCatalog>,
     journal: Mutex<JournalCache>,
     filters: Mutex<filter::FilterCache>,
+    offer_cache: Mutex<HashMap<OfferCacheKey, Option<OfferIdentity>>>,
+    last_offer: Mutex<Option<(String, SnapshotOffer)>>,
+    vetting_cleanup_error: Mutex<Option<String>>,
+    last_redaction_names: Mutex<HashSet<String>>,
     write_lock: Mutex<()>,
     last_overlay_revision: AtomicU64,
 }
@@ -275,15 +291,75 @@ impl Workspace {
         let downloads = old_fetcher_downloads(&ggg_dir);
         remove_dead_art_dir(&art_dir.join("items"), |name| downloads.contains_key(name));
         remove_dead_art_dir(&ggg_dir, is_old_fetcher_ggg_file);
-        Ok(Self {
+        let workspace = Self {
             paths,
             game: GameData::get(),
             catalog: Mutex::new(BuildCatalog::default()),
             journal: Mutex::new(JournalCache::default()),
             filters: Mutex::new(filter::FilterCache::default()),
+            offer_cache: Mutex::new(HashMap::new()),
+            last_offer: Mutex::new(None),
+            vetting_cleanup_error: Mutex::new(None),
+            last_redaction_names: Mutex::new(HashSet::new()),
             write_lock: Mutex::new(()),
             last_overlay_revision: AtomicU64::new(0),
-        })
+        };
+        if workspace.paths.vetting().is_file() || workspace.paths.vetting_report().is_file() {
+            let result = workspace.load_events_cached().and_then(|journal| {
+                workspace.run_vetting_cleanup(&journal.redaction_names, &journal.events, true)
+            });
+            if let Err(err) = result {
+                *workspace
+                    .vetting_cleanup_error
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner) = Some(err.to_string());
+            }
+        }
+        Ok(workspace)
+    }
+
+    pub fn vetting_cleanup_error(&self) -> Option<String> {
+        self.vetting_cleanup_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn run_vetting_cleanup(
+        &self,
+        redaction_names: &HashSet<String>,
+        events: &[LogEvent],
+        force: bool,
+    ) -> Result<()> {
+        let mut previous = self
+            .last_redaction_names
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if !force && self.vetting_cleanup_error().is_none() && *previous == *redaction_names {
+            return Ok(());
+        }
+        let result = (|| -> Result<()> {
+            tail::purge_vetting_with_names(&self.paths, redaction_names)?;
+            let path = self.paths.vetting_report();
+            if path.is_file() {
+                let unmatched =
+                    Self::unmatched_lines(self.load_vetting_entries()?, redaction_names);
+                let report = reducer::build_vetting_with_names(events, &unmatched, redaction_names);
+                store::write_json(&path, &report)?;
+            }
+            previous.clone_from(redaction_names);
+            Ok(())
+        })();
+        *self
+            .vetting_cleanup_error
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) =
+            result.as_ref().err().map(ToString::to_string);
+        result
+    }
+
+    pub fn party_member_names(&self) -> Result<HashSet<String>> {
+        Ok(self.load_events_cached()?.other_players.clone())
     }
 
     pub fn paths(&self) -> &Paths {
@@ -450,55 +526,126 @@ impl Workspace {
         self.save_overlay(config)
     }
 
+    fn cached_redaction_names(&self) -> Option<HashSet<String>> {
+        let cache = self.journal.lock().unwrap_or_else(PoisonError::into_inner);
+        if cache.len == 0 || cache.data.events.is_empty() {
+            return None;
+        }
+        let meta = fs::metadata(self.paths.journal()).ok()?;
+        (meta.len() == cache.len && meta.modified().ok() == cache.modified)
+            .then(|| cache.data.redaction_names.clone())
+    }
+
+    fn update_cache_after_ingest(&self, reset: bool, pre_journal_len: u64, added: &[LogEvent]) {
+        let mut cache = self.journal.lock().unwrap_or_else(PoisonError::into_inner);
+        if reset || cache.len != pre_journal_len || (cache.len > 0 && cache.data.events.is_empty())
+        {
+            *cache = JournalCache::default();
+            return;
+        }
+        let Ok(meta) = fs::metadata(self.paths.journal()) else {
+            *cache = JournalCache::default();
+            return;
+        };
+        let shared = Arc::make_mut(&mut cache.data);
+        shared
+            .redaction_names
+            .extend(tail::names_from_events(added));
+        shared
+            .other_players
+            .extend(reducer::other_player_names(added));
+        shared.events.extend_from_slice(added);
+        cache.len = meta.len();
+        cache.modified = meta.modified().ok();
+    }
+
     pub fn ingest_now(&self) -> Result<IngestReport> {
         let _guard = self.guard();
         let settings = self.load_settings()?;
         let Some(log) = client_log_path(&settings) else {
             return Ok(IngestReport::default());
         };
-        let (report, added_events) = tail::ingest_with_events(&self.paths, &log)?;
+        let cached_names = self.cached_redaction_names();
+        let (report, added_events, pre_journal_len) =
+            tail::ingest_with_events(&self.paths, &log, cached_names.as_ref())?;
+        if !added_events.is_empty() || report.reset {
+            self.update_cache_after_ingest(report.reset, pre_journal_len, &added_events);
+        }
         if !added_events.is_empty() {
             let mut progress = self.load_progress()?;
             let mut dirty = false;
-            let all_events = self.load_events()?;
-            let discovered = reducer::discovered_characters(&all_events, self.game);
-            if merge_discovered_characters(&mut progress, &discovered) {
-                dirty = true;
-            }
-            let entered_char_select = batch_ended_at_character_select(
-                &added_events,
-                progress.pinned_character.as_deref(),
+            let journal = self.load_events_cached()?;
+            let (all_events, other_players, redaction_names) = (
+                &journal.events,
+                &journal.other_players,
+                &journal.redaction_names,
             );
-            if entered_char_select && progress.pinned_character.is_some() {
-                if let Some(prev) = progress.pinned_character.clone() {
-                    sync_active_profile(&mut progress, &prev);
-                }
-                progress.pinned_character = None;
-                progress.selected_character_session_ms = None;
+            let tail_state = self.load_tail_state();
+            let now_log_ms = system_now_ms() + tail_state.tz_offset_ms;
+            let sessions = reducer::resolve_sessions_for_progress(
+                all_events,
+                other_players,
+                self.game,
+                &progress,
+            );
+            let _ = self.run_vetting_cleanup(redaction_names, all_events, false);
+            let latest = sessions.last();
+            let confirmed = latest
+                .filter(|s| {
+                    s.confidence == CharacterConfidence::Confirmed && s.view_override.is_none()
+                })
+                .and_then(|s| s.owner.as_deref())
+                .filter(|name| !reducer::is_hidden_character(&progress, name));
+            let newly_named = confirmed.is_some_and(|name| {
+                added_events.iter().any(|e| match &e.kind {
+                    LogEventKind::LevelUp { name: who, .. }
+                    | LogEventKind::CharacterWhois { name: who, .. }
+                    | LogEventKind::Death { name: who } => who.eq_ignore_ascii_case(name),
+                    _ => false,
+                })
+            });
+            if progress.waiting_for_character && newly_named {
+                progress.waiting_for_character = false;
                 dirty = true;
             }
-            let reduced_for_pin =
-                reducer::reduce(&all_events, self.game, &ProgressState::default(), 0);
-            if progress.pinned_character.is_none()
-                && reduced_for_pin.detected_in_session
-                && let Some(name) = reduced_for_pin.character_name
-            {
-                let identified_in_batch = added_events.iter().any(|event| {
-                    matches!(
-                        &event.kind,
-                        LogEventKind::LevelUp { name: event_name, .. }
-                            | LogEventKind::CharacterWhois { name: event_name, .. }
-                            if event_name == &name
-                    )
+            if !progress.waiting_for_character {
+                if let Some(name) = confirmed {
+                    let inherit = owns_first_choices(&progress, name);
+                    let discovered =
+                        reducer::discovered_characters(all_events, &sessions, self.game);
+                    dirty |= merge_discovered_characters(&mut progress, other_players, &discovered);
+                    if inherit {
+                        sync_active_profile(&mut progress, name);
+                        dirty = true;
+                    }
+                }
+                let shown = latest
+                    .and_then(|s| s.view_override.as_deref().or(s.owner.as_deref()))
+                    .filter(|n| !reducer::is_hidden_character(&progress, n));
+                let excluded = progress.pinned_character.as_deref().is_some_and(|pin| {
+                    reducer::is_other_player_name(other_players, pin)
+                        || reducer::is_hidden_character(&progress, pin)
                 });
-                if identified_in_batch {
-                    progress.hidden_characters.remove(&name);
-                    activate_character_profile(&mut progress, &name, None, true);
+                if excluded
+                    || confirmed.is_some()
+                        && (newly_named || progress.pinned_character.is_some())
+                        && progress.pinned_character.as_deref() != confirmed
+                {
+                    align_profile(&mut progress, shown);
                     dirty = true;
                 }
             }
-            if settings.auto_select_build {
-                let reduced = reducer::reduce(&all_events, self.game, &progress, self.log_now_ms());
+            if settings.auto_select_build && confirmed.is_some() && !progress.waiting_for_character
+            {
+                let reduced_after = &reducer::reduce_full_with_sessions(
+                    all_events,
+                    other_players,
+                    &sessions,
+                    self.game,
+                    &progress,
+                    now_log_ms,
+                )
+                .run;
                 let builds = self.refresh_builds_for(&settings);
                 let newly_loaded = added_events
                     .iter()
@@ -511,32 +658,28 @@ impl Workspace {
                     progress
                         .selected_build_id
                         .is_none()
-                        .then_some(reduced.build_loaded_name.as_deref())
+                        .then_some(reduced_after.build_loaded_name.as_deref())
                         .flatten()
                 });
                 if let Some(loaded_name) = target_loaded
                     && let Some(matched) = find_matching_loaded_build(&builds, loaded_name)
                     && progress.selected_build_id.as_deref() != Some(matched.id.as_str())
                 {
-                    let char_key = loaded_character_key(&progress, &reduced);
+                    let char_key = loaded_character_key(&progress, other_players, reduced_after);
                     progress.selected_build_id = Some(matched.id.clone());
                     progress.ticked_step_ids.clear();
                     clear_build_unticked_steps(&mut progress, &char_key, &matched.id);
-                    if let Some(active) = progress.pinned_character.clone() {
-                        sync_active_profile(&mut progress, &active);
-                    }
+                    sync_shown_profile(&mut progress, &journal, &char_key);
                     dirty = true;
                 }
-                if let Some(level) = reduced.level
+                if let Some(level) = reduced_after.level
                     && advance_variant_for_level(&mut progress, &builds, level)
                 {
-                    let char_key = loaded_character_key(&progress, &reduced);
+                    let char_key = loaded_character_key(&progress, other_players, reduced_after);
                     if let Some(next_id) = progress.selected_build_id.clone() {
                         clear_build_unticked_steps(&mut progress, &char_key, &next_id);
                     }
-                    if let Some(active) = progress.pinned_character.clone() {
-                        sync_active_profile(&mut progress, &active);
-                    }
+                    sync_shown_profile(&mut progress, &journal, &char_key);
                     dirty = true;
                 }
             }
@@ -547,14 +690,14 @@ impl Workspace {
         Ok(report)
     }
 
-    pub fn load_events(&self) -> Result<Vec<LogEvent>> {
+    fn load_events_cached(&self) -> Result<Arc<SharedJournal>> {
         let path = self.paths.journal();
         let meta = match fs::metadata(&path) {
             Ok(meta) => meta,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 let mut cache = self.journal.lock().unwrap_or_else(PoisonError::into_inner);
                 *cache = JournalCache::default();
-                return Ok(Vec::new());
+                return Ok(Arc::clone(&cache.data));
             }
             Err(err) => return Err(Error::io(format!("reading {}", path.display()), err)),
         };
@@ -564,39 +707,60 @@ impl Workspace {
             let cache = self.journal.lock().unwrap_or_else(PoisonError::into_inner);
             if cache.len == len
                 && cache.modified == modified
-                && (len == 0 || !cache.events.is_empty())
+                && (len == 0 || !cache.data.events.is_empty())
             {
-                return Ok(cache.events.clone());
+                return Ok(Arc::clone(&cache.data));
             }
         }
-        let events = store::read_jsonl(&path)?;
+        let events: Vec<LogEvent> = store::read_jsonl(&path)?;
+        let other_players = reducer::other_player_names(&events);
+        let redaction_names = tail::names_from_events(&events);
+        let data = Arc::new(SharedJournal {
+            events,
+            other_players,
+            redaction_names,
+        });
         let mut cache = self.journal.lock().unwrap_or_else(PoisonError::into_inner);
         cache.len = len;
         cache.modified = modified;
-        cache.events.clone_from(&events);
-        Ok(events)
+        cache.data = Arc::clone(&data);
+        Ok(data)
+    }
+
+    pub fn load_events(&self) -> Result<Vec<LogEvent>> {
+        Ok(self.load_events_cached()?.events.clone())
     }
 
     fn load_vetting_entries(&self) -> Result<Vec<VettingEntry>> {
         store::read_jsonl(&self.paths.vetting())
     }
 
-    fn unmatched_lines(entries: Vec<VettingEntry>) -> Vec<UnmatchedLine> {
+    fn unmatched_lines(
+        entries: Vec<VettingEntry>,
+        known_other_names: &HashSet<String>,
+    ) -> Vec<UnmatchedLine> {
         entries
             .into_iter()
             .filter_map(|entry| match entry {
                 VettingEntry::Unmatched { ts_ms, ts, text } => {
-                    Some(UnmatchedLine { ts_ms, ts, text })
+                    crate::parser::redact_unmatched_system_line_with_names(&text, known_other_names)
+                        .map(|redacted| UnmatchedLine {
+                            ts_ms,
+                            ts,
+                            text: redacted,
+                        })
                 }
                 VettingEntry::Signal { .. } => None,
             })
             .collect()
     }
 
+    fn load_tail_state(&self) -> TailState {
+        store::read_json_or_default(&self.paths.tail_state()).unwrap_or_default()
+    }
+
     pub fn log_now_ms(&self) -> i64 {
-        let state: TailState =
-            store::read_json_or_default(&self.paths.tail_state()).unwrap_or_default();
-        system_now_ms() + state.tz_offset_ms
+        system_now_ms() + self.load_tail_state().tz_offset_ms
     }
 
     pub fn refresh_builds(&self) -> Result<Vec<BuildSummary>> {
@@ -626,21 +790,87 @@ impl Workspace {
         let settings = self.load_settings()?;
         self.refresh_builds_for(&settings);
         let progress = self.load_progress()?;
-        Ok(progress
-            .selected_build_id
-            .as_deref()
-            .and_then(|id| self.catalog_active(id)))
+        let key = self.current_char_key(&progress)?;
+        Ok(selected_build_for(&progress, &key).and_then(|id| self.catalog_active(id)))
     }
 
-    pub fn run_state(&self) -> Result<RunState> {
+    pub fn load_death_causes(
+        &self,
+    ) -> Result<std::collections::BTreeMap<String, std::collections::BTreeMap<String, DeathCause>>>
+    {
+        store::read_json_or_default(&self.paths.death_causes())
+    }
+
+    pub fn tag_death(&self, ts_ms: i64, cause: Option<&str>) -> Result<()> {
+        self.tag_death_at(ts_ms, 0, cause)
+    }
+
+    pub fn tag_death_at(&self, ts_ms: i64, occurrence: u32, cause: Option<&str>) -> Result<()> {
+        let parsed = match cause.map(str::trim).filter(|value| !value.is_empty()) {
+            Some(raw) => Some(DeathCause::parse(raw).ok_or_else(|| {
+                Error::message(
+                    "Death cause must be physical, fire, cold, lightning, chaos, or unsure.",
+                )
+            })?),
+            None => None,
+        };
+        let _guard = self.guard();
+        let journal = self.load_events_cached()?;
+        let (events, other_players) = (&journal.events, &journal.other_players);
         let progress = self.load_progress()?;
-        let events = self.load_events()?;
-        Ok(reducer::reduce(
-            &events,
+        let reduced = reducer::reduce_full_with_others(
+            events,
+            other_players,
             self.game,
             &progress,
             self.log_now_ms(),
-        ))
+        );
+        let (char_key, character_loaded) =
+            loaded_character_state(&progress, other_players, &reduced.run);
+        if !character_loaded {
+            return Err(Error::message(
+                "Select or detect a character before tagging deaths.",
+            ));
+        }
+        let key = reducer::death_key(ts_ms, occurrence);
+        if !reduced.own_death_keys.contains(&key) {
+            return Err(Error::message(
+                "No matching death found for the active character.",
+            ));
+        }
+        let mut all = self.load_death_causes()?;
+        match parsed {
+            Some(value) => {
+                all.entry(char_key).or_default().insert(key, value);
+            }
+            None => {
+                if let Some(map) = all.get_mut(&char_key) {
+                    map.remove(&key);
+                    if map.is_empty() {
+                        all.remove(&char_key);
+                    }
+                }
+            }
+        }
+        store::write_json(&self.paths.death_causes(), &all)
+    }
+
+    pub fn run_state(&self) -> Result<RunState> {
+        let journal = self.load_events_cached()?;
+        let (events, other_players) = (&journal.events, &journal.other_players);
+        let progress = self.load_progress()?;
+        let mut run = reducer::reduce_with_others(
+            events,
+            other_players,
+            self.game,
+            &progress,
+            self.log_now_ms(),
+        );
+        let (char_key, character_loaded) = loaded_character_state(&progress, other_players, &run);
+        if character_loaded && let Some(causes) = self.load_death_causes()?.get(&char_key) {
+            reducer::apply_death_causes(&mut run, causes);
+        }
+        Ok(run)
     }
 
     fn health(&self, settings: &Settings, builds: &[BuildSummary]) -> HealthInfo {
@@ -677,27 +907,63 @@ impl Workspace {
     }
 
     pub fn load_snapshot(&self) -> Result<AppSnapshot> {
+        static NEXT_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+        let guard = self.guard();
+        let sequence = NEXT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let settings = self.load_settings()?;
+        let journal = self.load_events_cached()?;
+        let (events, other_players, redaction_names) = (
+            &journal.events,
+            &journal.other_players,
+            &journal.redaction_names,
+        );
         let mut progress = self.load_progress()?;
-        let events = self.load_events()?;
-        let unmatched = Self::unmatched_lines(self.load_vetting_entries()?);
-        let discovered = reducer::discovered_characters(&events, self.game);
-        merge_discovered_characters(&mut progress, &discovered);
-        let run = reducer::reduce(&events, self.game, &progress, self.log_now_ms());
+        let tail_state = self.load_tail_state();
+        drop(guard);
+        let sessions =
+            reducer::resolve_sessions_for_progress(events, other_players, self.game, &progress);
+        let reduced = reducer::reduce_full_with_sessions(
+            events,
+            other_players,
+            &sessions,
+            self.game,
+            &progress,
+            system_now_ms() + tail_state.tz_offset_ms,
+        );
+        let mut run = reduced.run;
+        let attributed_ops = reduced.attributed_passive_ops;
+        let first_owner = run
+            .character_name
+            .as_deref()
+            .filter(|name| owns_first_choices(&progress, name));
+        let discovered = reducer::discovered_characters(events, &sessions, self.game);
+        merge_discovered_characters(&mut progress, other_players, &discovered);
+        if let Some(name) = first_owner {
+            sync_active_profile(&mut progress, name);
+        }
+        let unmatched = Self::unmatched_lines(self.load_vetting_entries()?, redaction_names);
         let builds = self.refresh_builds_for(&settings);
         let health = self.health(&settings, &builds);
-        let in_game_detected = run.detected_in_session && run.character_name.is_some();
-        let (char_key, character_loaded) = loaded_character_state(&progress, &run);
-        let active_character = if character_loaded {
-            progress
+        let in_game_detected = run.detected_in_session && !run.game_closed;
+        let (char_key, character_loaded) = loaded_character_state(&progress, other_players, &run);
+        if character_loaded && let Some(causes) = self.load_death_causes()?.get(&char_key) {
+            reducer::apply_death_causes(&mut run, causes);
+        }
+        if character_loaded {
+            run.snapshot_offer = self.detect_snapshot_offer(&char_key, &settings, &progress);
+        }
+        let active_character = character_loaded.then(|| char_key.clone());
+        if character_loaded
+            && progress
                 .pinned_character
-                .clone()
-                .or_else(|| run.character_name.clone())
-        } else {
-            None
-        };
+                .as_deref()
+                .is_none_or(|pin| !pin.eq_ignore_ascii_case(&char_key))
+        {
+            align_profile(&mut progress, Some(&char_key));
+        }
         let characters = build_character_summaries(
             &progress,
+            other_players,
             active_character.as_deref(),
             in_game_detected
                 .then_some(run.character_name.as_deref())
@@ -705,10 +971,6 @@ impl Workspace {
         );
         let linked_poeninja_url = progress.poeninja_links.get(&char_key).cloned();
         let mut linked_character = progress.linked_characters.get(&char_key).cloned();
-        let linked_graph_ids: Vec<u32> = linked_character
-            .as_ref()
-            .map(|character| character.passive_graph_ids.clone())
-            .unwrap_or_default();
         let manual_passives = progress.manual_passive_nodes.get(&char_key);
         let manual_passive_count = manual_passives.map_or(0, |map| map.len() as u32);
         let logged_passives: &[String] = if character_loaded {
@@ -716,20 +978,23 @@ impl Workspace {
         } else {
             &[]
         };
-        let mut allocated_set: std::collections::BTreeSet<u32> = logged_passives
-            .iter()
-            .filter_map(|pid| self.game.passives.get(pid).map(|p| p.graph_id))
-            .collect();
-        allocated_set.extend(linked_graph_ids.iter().copied());
-        if let Some(overrides) = manual_passives {
-            for (&graph_id, &on) in overrides {
-                if on {
-                    allocated_set.insert(graph_id);
-                } else {
-                    allocated_set.remove(&graph_id);
-                }
-            }
-        }
+        let empty_ops: &[(i64, String, bool)] = &[];
+        let (allocated_set, passive_changes) = resolve_passives(
+            self.game,
+            linked_character
+                .as_ref()
+                .map(|character| character.passive_graph_ids.as_slice()),
+            linked_character
+                .as_ref()
+                .map(|character| character.fetched_ts_ms),
+            tail_state.tz_offset_ms,
+            if character_loaded {
+                &attributed_ops
+            } else {
+                empty_ops
+            },
+            manual_passives,
+        );
         let allocated_passive_weapon_sets: std::collections::BTreeMap<u32, u8> = linked_character
             .as_ref()
             .map(|character| {
@@ -741,7 +1006,7 @@ impl Workspace {
                     .collect()
             })
             .unwrap_or_default();
-        let allocated_passive_graph_ids: Vec<u32> = allocated_set.into_iter().collect();
+        let allocated_passive_graph_ids: Vec<u32> = allocated_set.iter().copied().collect();
         let active_build = progress
             .selected_build_id
             .as_deref()
@@ -751,11 +1016,14 @@ impl Workspace {
                 builds::apply_auto_ticks(
                     self.game,
                     &mut build,
-                    logged_passives,
-                    linked_character.as_ref(),
-                    manual_passives,
-                    unticked,
-                    run.level,
+                    &builds::AutoTickInput {
+                        allocated_nodes: &allocated_set,
+                        logged_passives,
+                        linked: linked_character.as_ref(),
+                        manual_overrides: manual_passives,
+                        unticked_step_ids: unticked,
+                        current_level: run.level,
+                    },
                 );
                 if let Some(custom) = progress.custom_vendor_regexes.get(&build.id) {
                     build.vendor_regexes.retain(|item| item.pattern != *custom);
@@ -808,7 +1076,8 @@ impl Workspace {
             )
         };
         for tree in &self.game.atlas {
-            let count = effective_atlas_count(&progress, &run, &tree.id).min(tree.notables);
+            let count =
+                effective_atlas_count(&progress, &run, &char_key, &tree.id).min(tree.notables);
             progress.atlas_counts.insert(tree.id.clone(), count);
         }
         let gem_progression = active_build.as_ref().and_then(|active| {
@@ -817,7 +1086,7 @@ impl Workspace {
                 .unwrap_or_else(PoisonError::into_inner)
                 .gem_progression(active, &builds)
         });
-        let current_ctx = self.grade_context_key(&progress, &run);
+        let current_ctx = self.grade_context_key(&progress, other_players, &run);
         let last_graded_item =
             match store::read_json_opt::<StoredGradedItem>(&self.paths.last_item())? {
                 Some(StoredGradedItem::Tagged { context, grade }) if context == current_ctx => {
@@ -830,7 +1099,30 @@ impl Workspace {
                 }
                 _ => None,
             };
+        let mut character_candidates = Vec::new();
+        for event in events
+            .iter()
+            .rev()
+            .take_while(|e| !crate::session_owner::is_session_boundary(e))
+        {
+            let name = match &event.kind {
+                LogEventKind::CharacterWhois { name, .. }
+                | LogEventKind::LevelUp { name, .. }
+                | LogEventKind::Death { name } => name,
+                _ => continue,
+            };
+            if !reducer::is_other_player_name(other_players, name)
+                && !characters.iter().any(|c| c.name.eq_ignore_ascii_case(name))
+                && !character_candidates
+                    .iter()
+                    .any(|n: &String| n.eq_ignore_ascii_case(name))
+            {
+                character_candidates.push(name.clone());
+            }
+        }
         Ok(AppSnapshot {
+            sequence,
+            character_candidates,
             health,
             updater: UpdaterStatus::baseline(settings.track.as_deref()),
             settings,
@@ -849,9 +1141,10 @@ impl Workspace {
             linked_character,
             allocated_passive_graph_ids,
             allocated_passive_weapon_sets,
+            passive_changes,
             manual_passive_count,
             loot_filter,
-            vetting: reducer::build_vetting(&events, &unmatched),
+            vetting: reducer::build_vetting_with_names(events, &unmatched, redaction_names),
         })
     }
 
@@ -863,13 +1156,13 @@ impl Workspace {
             return Err(Error::message(format!("unknown build id {build_id}")));
         }
         let mut progress = self.load_progress()?;
+        let journal = self.load_events_cached()?;
         let char_key = self.current_char_key(&progress)?;
+        prepare_profile_edit(&mut progress, &journal, &char_key);
         progress.selected_build_id = Some(build_id.to_owned());
         progress.ticked_step_ids.clear();
         clear_build_unticked_steps(&mut progress, &char_key, build_id);
-        if let Some(active) = progress.pinned_character.clone() {
-            sync_active_profile(&mut progress, &active);
-        }
+        sync_shown_profile(&mut progress, &journal, &char_key);
         self.save_progress(&progress)?;
         Ok(progress)
     }
@@ -883,13 +1176,13 @@ impl Workspace {
             .find(|build| build.id == id)
             .ok_or_else(|| Error::message("Imported build could not be loaded after saving."))?;
         let mut progress = self.load_progress()?;
+        let journal = self.load_events_cached()?;
         let char_key = self.current_char_key(&progress)?;
+        prepare_profile_edit(&mut progress, &journal, &char_key);
         progress.selected_build_id = Some(summary.id.clone());
         progress.ticked_step_ids.clear();
         clear_build_unticked_steps(&mut progress, &char_key, &summary.id);
-        if let Some(active) = progress.pinned_character.clone() {
-            sync_active_profile(&mut progress, &active);
-        }
+        sync_shown_profile(&mut progress, &journal, &char_key);
         self.save_progress(&progress)?;
         Ok(summary)
     }
@@ -1115,9 +1408,12 @@ impl Workspace {
             .ok_or_else(|| Error::message("Imported builds list was empty."))?;
         let mut progress = self.load_progress()?;
         let char_key = self.current_char_key(&progress)?;
+        let journal = self.load_events_cached()?;
+        prepare_profile_edit(&mut progress, &journal, &char_key);
         progress.selected_build_id = Some(chosen.id.clone());
         progress.ticked_step_ids.clear();
         clear_build_unticked_steps(&mut progress, &char_key, &chosen.id);
+        sync_shown_profile(&mut progress, &journal, &char_key);
         self.save_progress(&progress)?;
         Ok((imported, chosen))
     }
@@ -1287,10 +1583,20 @@ impl Workspace {
 
     pub fn tick_step(&self, step_id: &str, on: bool) -> Result<ProgressState> {
         let _guard = self.guard();
+        let journal = self.load_events_cached()?;
+        let (events, other_players) = (&journal.events, &journal.other_players);
         let mut progress = self.load_progress()?;
-        let events = self.load_events()?;
-        let run = reducer::reduce(&events, self.game, &progress, self.log_now_ms());
-        let (char_key, character_loaded) = loaded_character_state(&progress, &run);
+        let tail_state = self.load_tail_state();
+        let reduced = reducer::reduce_full_with_others(
+            events,
+            other_players,
+            self.game,
+            &progress,
+            system_now_ms() + tail_state.tz_offset_ms,
+        );
+        let (char_key, character_loaded) =
+            loaded_character_state(&progress, other_players, &reduced.run);
+        prepare_profile_edit(&mut progress, &journal, &char_key);
         let selected_build_id = progress.selected_build_id.clone();
         progress.ticked_step_ids.retain(|known| known != step_id);
         if on {
@@ -1306,20 +1612,36 @@ impl Workspace {
                 .and_then(|id| self.catalog_active(id))
                 .is_some_and(|mut build| {
                     let logged_passives: &[String] = if character_loaded {
-                        &run.allocated_passive_ids
+                        &reduced.run.allocated_passive_ids
                     } else {
                         &[]
                     };
                     let linked_character = progress.linked_characters.get(&char_key);
                     let manual_passives = progress.manual_passive_nodes.get(&char_key);
+                    let empty_ops: &[(i64, String, bool)] = &[];
+                    let (allocated_set, _) = resolve_passives(
+                        self.game,
+                        linked_character.map(|c| c.passive_graph_ids.as_slice()),
+                        linked_character.map(|c| c.fetched_ts_ms),
+                        tail_state.tz_offset_ms,
+                        if character_loaded {
+                            &reduced.attributed_passive_ops
+                        } else {
+                            empty_ops
+                        },
+                        manual_passives,
+                    );
                     builds::apply_auto_ticks(
                         self.game,
                         &mut build,
-                        logged_passives,
-                        linked_character,
-                        manual_passives,
-                        &[],
-                        run.level,
+                        &builds::AutoTickInput {
+                            allocated_nodes: &allocated_set,
+                            logged_passives,
+                            linked: linked_character,
+                            manual_overrides: manual_passives,
+                            unticked_step_ids: &[],
+                            current_level: reduced.run.level,
+                        },
                     );
                     build
                         .steps
@@ -1330,9 +1652,7 @@ impl Workspace {
                 insert_unticked_step(&mut progress, &char_key, build_id, step_id);
             }
         }
-        if let Some(active) = progress.pinned_character.clone() {
-            sync_active_profile(&mut progress, &active);
-        }
+        sync_shown_profile(&mut progress, &journal, &char_key);
         self.save_progress(&progress)?;
         Ok(progress)
     }
@@ -1341,20 +1661,43 @@ impl Workspace {
         let _guard = self.guard();
         let settings = self.load_settings()?;
         self.refresh_builds_for(&settings);
+        let journal = self.load_events_cached()?;
+        let (events, other_players) = (&journal.events, &journal.other_players);
         let mut progress = self.load_progress()?;
-        let events = self.load_events()?;
-        let run = reducer::reduce(&events, self.game, &progress, self.log_now_ms());
-        let Some(level) = run.level else {
+        let tail_state = self.load_tail_state();
+        let reduced = reducer::reduce_full_with_others(
+            events,
+            other_players,
+            self.game,
+            &progress,
+            system_now_ms() + tail_state.tz_offset_ms,
+        );
+        let Some(level) = reduced.run.level else {
             return Ok(progress);
         };
-        let (char_key, character_loaded) = loaded_character_state(&progress, &run);
+        let (char_key, character_loaded) =
+            loaded_character_state(&progress, other_players, &reduced.run);
+        prepare_profile_edit(&mut progress, &journal, &char_key);
         let logged_passives: &[String] = if character_loaded {
-            &run.allocated_passive_ids
+            &reduced.run.allocated_passive_ids
         } else {
             &[]
         };
         let linked_character = progress.linked_characters.get(&char_key);
         let manual_passives = progress.manual_passive_nodes.get(&char_key);
+        let empty_ops: &[(i64, String, bool)] = &[];
+        let (allocated_set, _) = resolve_passives(
+            self.game,
+            linked_character.map(|c| c.passive_graph_ids.as_slice()),
+            linked_character.map(|c| c.fetched_ts_ms),
+            tail_state.tz_offset_ms,
+            if character_loaded {
+                &reduced.attributed_passive_ops
+            } else {
+                empty_ops
+            },
+            manual_passives,
+        );
         let selected_build_id = progress.selected_build_id.clone();
         let due: Vec<String> = selected_build_id
             .as_deref()
@@ -1364,11 +1707,14 @@ impl Workspace {
                 builds::apply_auto_ticks(
                     self.game,
                     &mut build,
-                    logged_passives,
-                    linked_character,
-                    manual_passives,
-                    unticked,
-                    run.level,
+                    &builds::AutoTickInput {
+                        allocated_nodes: &allocated_set,
+                        logged_passives,
+                        linked: linked_character,
+                        manual_overrides: manual_passives,
+                        unticked_step_ids: unticked,
+                        current_level: reduced.run.level,
+                    },
                 );
                 build
                     .steps
@@ -1388,9 +1734,7 @@ impl Workspace {
                 progress.ticked_step_ids.push(id);
             }
         }
-        if let Some(active) = progress.pinned_character.clone() {
-            sync_active_profile(&mut progress, &active);
-        }
+        sync_shown_profile(&mut progress, &journal, &char_key);
         self.save_progress(&progress)?;
         Ok(progress)
     }
@@ -1407,10 +1751,18 @@ impl Workspace {
                 "unknown campaign bonus stop {stop_id}"
             )));
         }
+        let journal = self.load_events_cached()?;
+        let (events, other_players) = (&journal.events, &journal.other_players);
         let mut progress = self.load_progress()?;
-        let events = self.load_events()?;
-        let run = reducer::reduce(&events, self.game, &progress, self.log_now_ms());
-        let char_key = loaded_character_key(&progress, &run);
+        let run = reducer::reduce_with_others(
+            events,
+            other_players,
+            self.game,
+            &progress,
+            self.log_now_ms(),
+        );
+        let char_key = loaded_character_key(&progress, other_players, &run);
+        prepare_profile_edit(&mut progress, &journal, &char_key);
         progress
             .claimed_bonuses
             .entry(char_key)
@@ -1425,24 +1777,47 @@ impl Workspace {
         let Some(tree) = self.game.atlas.iter().find(|tree| tree.id == tree_id) else {
             return Err(Error::message(format!("unknown atlas tree {tree_id}")));
         };
+        let journal = self.load_events_cached()?;
+        let (events, other_players) = (&journal.events, &journal.other_players);
         let mut progress = self.load_progress()?;
-        let events = self.load_events()?;
-        let run = reducer::reduce(&events, self.game, &progress, self.log_now_ms());
-        let current = i64::from(effective_atlas_count(&progress, &run, tree_id));
+        let run = reducer::reduce_with_others(
+            events,
+            other_players,
+            self.game,
+            &progress,
+            self.log_now_ms(),
+        );
+        let char_key = loaded_character_key(&progress, other_players, &run);
+        prepare_profile_edit(&mut progress, &journal, &char_key);
+        let current = i64::from(effective_atlas_count(&progress, &run, &char_key, tree_id));
         let next = u32::try_from((current + i64::from(delta)).clamp(0, i64::from(tree.notables)))
             .unwrap_or(0);
+        progress
+            .league_atlas
+            .entry(run.atlas_key)
+            .or_default()
+            .insert(tree_id.to_owned(), next);
         progress.atlas_overrides.insert(tree_id.to_owned(), next);
         progress.atlas_counts.insert(tree_id.to_owned(), next);
-        if let Some(active) = progress.pinned_character.clone() {
-            sync_active_profile(&mut progress, &active);
-        }
+        sync_shown_profile(&mut progress, &journal, &char_key);
         self.save_progress(&progress)?;
         Ok(progress)
     }
 
     pub fn set_manual_level(&self, level: Option<u8>) -> Result<ProgressState> {
         let _guard = self.guard();
+        let journal = self.load_events_cached()?;
+        let (events, other_players) = (&journal.events, &journal.other_players);
         let mut progress = self.load_progress()?;
+        let run = reducer::reduce_with_others(
+            events,
+            other_players,
+            self.game,
+            &progress,
+            self.log_now_ms(),
+        );
+        let char_key = loaded_character_key(&progress, other_players, &run);
+        prepare_profile_edit(&mut progress, &journal, &char_key);
         match level {
             Some(value) => {
                 if !(1..=MAX_LEVEL).contains(&value) {
@@ -1464,13 +1839,10 @@ impl Workspace {
             if advance_variant_for_level(&mut progress, &builds, value)
                 && let Some(next_id) = progress.selected_build_id.clone()
             {
-                let char_key = self.current_char_key(&progress)?;
                 clear_build_unticked_steps(&mut progress, &char_key, &next_id);
             }
         }
-        if let Some(active) = progress.pinned_character.clone() {
-            sync_active_profile(&mut progress, &active);
-        }
+        sync_shown_profile(&mut progress, &journal, &char_key);
         self.save_progress(&progress)?;
         Ok(progress)
     }
@@ -1493,17 +1865,42 @@ impl Workspace {
             ));
         }
         let _guard = self.guard();
+        let journal = self.load_events_cached()?;
+        let other_players = &journal.other_players;
         let mut progress = self.load_progress()?;
-        let events = self.load_events()?;
-        let discovered = reducer::discovered_characters(&events, self.game);
-        merge_discovered_characters(&mut progress, &discovered);
-        let run = reducer::reduce(&events, self.game, &progress, self.log_now_ms());
-        if let Some(prev) = progress.pinned_character.clone() {
+        if reducer::is_other_player_name(other_players, name) {
+            return Ok(progress);
+        }
+        let sessions = reducer::resolve_sessions_for_progress(
+            &journal.events,
+            other_players,
+            self.game,
+            &progress,
+        );
+        let discovered = reducer::discovered_characters(&journal.events, &sessions, self.game);
+        merge_discovered_characters(&mut progress, other_players, &discovered);
+        let canonical = progress
+            .characters
+            .keys()
+            .find(|n| n.eq_ignore_ascii_case(name))
+            .cloned();
+        let name = canonical.as_deref().unwrap_or(name);
+        if let Some(prev) = progress.pinned_character.clone()
+            && !reducer::is_other_player_name(other_players, &prev)
+        {
             sync_active_profile(&mut progress, &prev);
         }
-        progress.hidden_characters.remove(name);
-        let session_mark = run.latest_session_ts_ms.max(1);
-        activate_character_profile(&mut progress, name, Some(session_mark), false);
+        progress
+            .hidden_characters
+            .retain(|hidden| !hidden.eq_ignore_ascii_case(name));
+        progress.picked_characters.insert(name.to_owned());
+        progress.waiting_for_character = false;
+        let pick_ts = self.log_now_ms().max(1);
+        progress.character_picks.push(CharacterPick {
+            ts_ms: pick_ts,
+            name: name.to_owned(),
+        });
+        activate_character_profile(&mut progress, name, Some(pick_ts));
         self.save_progress(&progress)?;
         Ok(progress)
     }
@@ -1516,6 +1913,7 @@ impl Workspace {
         }
         progress.pinned_character = None;
         progress.selected_character_session_ms = None;
+        progress.waiting_for_character = true;
         self.save_progress(&progress)?;
         Ok(progress)
     }
@@ -1524,25 +1922,15 @@ impl Workspace {
         let name = raw_name.trim();
         let _guard = self.guard();
         let mut progress = self.load_progress()?;
-        progress.characters.remove(name);
-        progress.claimed_bonuses.remove(name);
-        progress.poeninja_links.remove(name);
-        progress.linked_characters.remove(name);
-        progress.manual_passive_nodes.remove(name);
-        progress.unticked_steps.remove(name);
-        if !name.is_empty() {
-            progress.hidden_characters.insert(name.to_owned());
-            let _ = fs::remove_file(self.paths.snapshot_xml(name));
+        if progress
+            .pinned_character
+            .as_deref()
+            .is_some_and(|pin| pin.eq_ignore_ascii_case(name))
+        {
+            align_profile(&mut progress, None);
         }
-        if progress.pinned_character.as_deref() == Some(name) {
-            progress.pinned_character = None;
-            progress.selected_character_session_ms = None;
-            progress.selected_build_id = None;
-            progress.ticked_step_ids.clear();
-            progress.atlas_counts.clear();
-            progress.atlas_overrides.clear();
-            progress.manual_level_override = None;
-            progress.manual_level_set_ms = None;
+        if !name.is_empty() && !reducer::is_hidden_character(&progress, name) {
+            progress.hidden_characters.insert(name.to_owned());
         }
         self.save_progress(&progress)?;
         Ok(progress)
@@ -1558,6 +1946,7 @@ impl Workspace {
             ..ProgressState::default()
         };
         let _ = fs::remove_dir_all(self.paths.snapshots_dir());
+        let _ = fs::remove_file(self.paths.death_causes());
         self.save_progress(&progress)?;
         Ok(progress)
     }
@@ -1874,9 +2263,16 @@ impl Workspace {
     }
 
     fn current_char_key(&self, progress: &ProgressState) -> Result<String> {
-        let events = self.load_events()?;
-        let run = reducer::reduce(&events, self.game, progress, self.log_now_ms());
-        Ok(loaded_character_key(progress, &run))
+        let journal = self.load_events_cached()?;
+        let (events, other_players) = (&journal.events, &journal.other_players);
+        let run = reducer::reduce_with_others(
+            events,
+            other_players,
+            self.game,
+            progress,
+            self.log_now_ms(),
+        );
+        Ok(loaded_character_key(progress, other_players, &run))
     }
 
     pub fn active_character_key(&self) -> Result<String> {
@@ -1895,11 +2291,18 @@ impl Workspace {
         let mut progress = self.load_progress()?;
         let target_key = if char_key == "_default" && !linked.character_name.trim().is_empty() {
             let name = linked.character_name.trim().to_owned();
-            let events = self.load_events()?;
-            let run = reducer::reduce(&events, self.game, &progress, self.log_now_ms());
+            let journal = self.load_events_cached()?;
+            let (events, other_players) = (&journal.events, &journal.other_players);
+            let run = reducer::reduce_with_others(
+                events,
+                other_players,
+                self.game,
+                &progress,
+                self.log_now_ms(),
+            );
             progress.hidden_characters.remove(&name);
             let session_mark = run.latest_session_ts_ms.max(1);
-            activate_character_profile(&mut progress, &name, Some(session_mark), false);
+            activate_character_profile(&mut progress, &name, Some(session_mark));
             name
         } else {
             char_key.to_owned()
@@ -1947,12 +2350,214 @@ impl Workspace {
         Ok(true)
     }
 
+    pub fn detect_snapshot_offer(
+        &self,
+        char_key: &str,
+        settings: &Settings,
+        progress: &ProgressState,
+    ) -> Option<SnapshotOffer> {
+        let pob_dir = settings.pob_dir.as_deref().map(Path::new)?;
+        let entries = fs::read_dir(pob_dir).ok()?;
+        let linked = progress.linked_characters.get(char_key);
+        let profile = progress.characters.get(char_key);
+        let baseline_ts_ms = linked.map_or(0, |c| c.fetched_ts_ms);
+        let baseline_level = linked.map_or(0, |c| c.level);
+        let expected_class = linked
+            .map(|c| c.class_name.as_str())
+            .filter(|s| !s.is_empty())
+            .or_else(|| profile.and_then(|p| p.class_name.as_deref()));
+        let expected_asc = linked
+            .map(|c| c.ascendancy.as_str())
+            .filter(|s| !s.is_empty())
+            .or_else(|| profile.and_then(|p| p.ascendancy.as_deref()));
+        let char_lower = char_key.to_ascii_lowercase();
+        let mut best: Option<SnapshotOffer> = None;
+
+        for entry in entries.filter_map(std::result::Result::ok) {
+            let path = entry.path();
+            if !path
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("xml"))
+            {
+                continue;
+            }
+            let stem_lower = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if stem_lower != char_lower {
+                continue;
+            }
+            let Ok(meta) = fs::metadata(&path) else {
+                continue;
+            };
+            if !meta.is_file() || meta.len() > import::MAX_IMPORT_XML_BYTES as u64 {
+                continue;
+            }
+            let modified = meta.modified().ok();
+            let Some(saved_ts_ms) = modified
+                .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                .and_then(|elapsed| i64::try_from(elapsed.as_millis()).ok())
+            else {
+                continue;
+            };
+            if saved_ts_ms <= baseline_ts_ms {
+                continue;
+            }
+            let size = meta.len();
+            let cache_key = (path.clone(), modified, size);
+            let identity = {
+                let cache = self
+                    .offer_cache
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                cache.get(&cache_key).cloned()
+            };
+            let parsed = match identity {
+                Some(hit) => hit,
+                None => {
+                    let result = fs::read_to_string(&path)
+                        .ok()
+                        .and_then(|xml| parse_pob_build_identity(&xml));
+                    let mut cache = self
+                        .offer_cache
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner);
+                    cache.insert(cache_key, result.clone());
+                    result
+                }
+            };
+            let Some((xml_level, xml_class, xml_asc)) = parsed else {
+                continue;
+            };
+            if xml_level < baseline_level {
+                continue;
+            }
+            let class_matches = match (expected_class, expected_asc) {
+                (Some(cls), Some(asc)) => {
+                    xml_class.eq_ignore_ascii_case(cls)
+                        || xml_asc.eq_ignore_ascii_case(asc)
+                        || xml_class.eq_ignore_ascii_case(asc)
+                        || xml_asc.eq_ignore_ascii_case(cls)
+                }
+                (Some(cls), None) => {
+                    xml_class.eq_ignore_ascii_case(cls) || xml_asc.eq_ignore_ascii_case(cls)
+                }
+                (None, Some(asc)) => {
+                    xml_asc.eq_ignore_ascii_case(asc) || xml_class.eq_ignore_ascii_case(asc)
+                }
+                (None, None) => true,
+            };
+            if !class_matches {
+                continue;
+            }
+            if best
+                .as_ref()
+                .is_none_or(|prev| saved_ts_ms > prev.saved_ts_ms)
+            {
+                best = Some(SnapshotOffer {
+                    path: path.to_string_lossy().into_owned(),
+                    saved_ts_ms,
+                    level: xml_level,
+                    size,
+                });
+            }
+        }
+        let mut stored = self
+            .last_offer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *stored = best.clone().map(|offer| (char_key.to_owned(), offer));
+        best
+    }
+
+    pub fn accept_snapshot_offer(&self) -> Result<()> {
+        let settings = self.load_settings()?;
+        let journal = self.load_events_cached()?;
+        let (events, other_players) = (&journal.events, &journal.other_players);
+        let progress = self.load_progress()?;
+        let run = reducer::reduce_with_others(
+            events,
+            other_players,
+            self.game,
+            &progress,
+            self.log_now_ms(),
+        );
+        let (char_key, character_loaded) = loaded_character_state(&progress, other_players, &run);
+        if !character_loaded {
+            return Err(Error::message("No active character loaded."));
+        }
+        let stored_offer = {
+            self.last_offer
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+                .filter(|(key, _)| key.eq_ignore_ascii_case(&char_key))
+                .map(|(_, offer)| offer.clone())
+        };
+        let offer = stored_offer
+            .or_else(|| self.detect_snapshot_offer(&char_key, &settings, &progress))
+            .ok_or_else(|| Error::message("No newer PoB2 XML snapshot found."))?;
+        let meta_on_disk = fs::metadata(&offer.path)
+            .map_err(|err| Error::io(format!("reading {}", offer.path), err))?;
+        let disk_ts_ms = meta_on_disk
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+            .and_then(|elapsed| i64::try_from(elapsed.as_millis()).ok())
+            .unwrap_or(0);
+        if disk_ts_ms != offer.saved_ts_ms || meta_on_disk.len() != offer.size {
+            let mut stored = self
+                .last_offer
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            *stored = None;
+            return Err(Error::message(
+                "The offered PoB2 snapshot changed on disk. Review the updated offer before accepting.",
+            ));
+        }
+        let xml = fs::read_to_string(&offer.path)
+            .map_err(|err| Error::io(format!("reading {}", offer.path), err))?;
+        let existing = progress.linked_characters.get(&char_key);
+        let active_build =
+            selected_build_for(&progress, &char_key).and_then(|id| self.catalog_active(id));
+        let meta = import::PoeNinjaCharacterMeta {
+            url: existing.map_or("", |c| c.url.as_str()),
+            league: existing.map_or("", |c| c.league.as_str()),
+            account: existing.map_or("", |c| c.account.as_str()),
+            character_name: &char_key,
+            fetched_ts_ms: offer.saved_ts_ms,
+        };
+        let mut linked = import::parse_poeninja_character_snapshot(
+            self.game,
+            &xml,
+            &meta,
+            active_build.as_ref(),
+        )?;
+        linked.source = Some("local_xml".to_owned());
+        self.save_linked_character(&char_key, linked, Some(&xml), None)?;
+        let mut stored = self
+            .last_offer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *stored = None;
+        Ok(())
+    }
+
     pub fn unlink_poeninja_character(&self) -> Result<ProgressState> {
         let _guard = self.guard();
+        let journal = self.load_events_cached()?;
+        let (events, other_players) = (&journal.events, &journal.other_players);
         let mut progress = self.load_progress()?;
-        let events = self.load_events()?;
-        let run = reducer::reduce(&events, self.game, &progress, self.log_now_ms());
-        let char_key = loaded_character_key(&progress, &run);
+        let run = reducer::reduce_with_others(
+            events,
+            other_players,
+            self.game,
+            &progress,
+            self.log_now_ms(),
+        );
+        let char_key = loaded_character_key(&progress, other_players, &run);
         progress.poeninja_links.remove(&char_key);
         progress.linked_characters.remove(&char_key);
         let _ = fs::remove_file(self.paths.snapshot_xml(&char_key));
@@ -1962,10 +2567,17 @@ impl Workspace {
 
     pub fn active_pob_xml(&self) -> Result<Option<(String, String)>> {
         let settings = self.load_settings()?;
+        let journal = self.load_events_cached()?;
+        let (events, other_players) = (&journal.events, &journal.other_players);
         let progress = self.load_progress()?;
-        let events = self.load_events()?;
-        let run = reducer::reduce(&events, self.game, &progress, self.log_now_ms());
-        let char_key = loaded_character_key(&progress, &run);
+        let run = reducer::reduce_with_others(
+            events,
+            other_players,
+            self.game,
+            &progress,
+            self.log_now_ms(),
+        );
+        let char_key = loaded_character_key(&progress, other_players, &run);
         let snap_path = self.paths.snapshot_xml(&char_key);
         if snap_path.is_file()
             && let Ok(xml) = fs::read_to_string(&snap_path)
@@ -1974,7 +2586,7 @@ impl Workspace {
             return Ok(Some(("character".to_owned(), xml)));
         }
         let builds = self.refresh_builds_for(&settings);
-        if let Some(build_id) = progress.selected_build_id.as_deref()
+        if let Some(build_id) = selected_build_for(&progress, &char_key)
             && let Some(summary) = builds.iter().find(|entry| entry.id == build_id)
             && summary.format == BuildFormat::Pob2
             && let Ok(xml) = fs::read_to_string(&summary.path)
@@ -1997,9 +2609,14 @@ impl Workspace {
         discover::find_pob_runtime(Some(&self.paths.pob_runtime_dir()))
     }
 
-    fn grade_context_key(&self, progress: &ProgressState, run: &RunState) -> String {
-        let char_key = loaded_character_key(progress, run);
-        let build_id = progress.selected_build_id.as_deref().unwrap_or("");
+    fn grade_context_key(
+        &self,
+        progress: &ProgressState,
+        other_players: &HashSet<String>,
+        run: &RunState,
+    ) -> String {
+        let char_key = loaded_character_key(progress, other_players, run);
+        let build_id = selected_build_for(progress, &char_key).unwrap_or("");
         let fetched_ts = progress
             .linked_characters
             .get(&char_key)
@@ -2010,10 +2627,17 @@ impl Workspace {
 
     pub fn save_last_graded_item(&self, grade: &ItemGrade) -> Result<()> {
         let _guard = self.guard();
+        let journal = self.load_events_cached()?;
+        let (events, other_players) = (&journal.events, &journal.other_players);
         let progress = self.load_progress()?;
-        let events = self.load_events()?;
-        let run = reducer::reduce(&events, self.game, &progress, self.log_now_ms());
-        let context = self.grade_context_key(&progress, &run);
+        let run = reducer::reduce_with_others(
+            events,
+            other_players,
+            self.game,
+            &progress,
+            self.log_now_ms(),
+        );
+        let context = self.grade_context_key(&progress, other_players, &run);
         let stored = StoredGradedItem::Tagged {
             context,
             grade: grade.clone(),
@@ -2033,23 +2657,72 @@ impl Workspace {
         }
     }
 
+    pub fn live_passive_delta(&self) -> Result<PassiveDelta> {
+        let journal = self.load_events_cached()?;
+        let (events, other_players) = (&journal.events, &journal.other_players);
+        let progress = self.load_progress()?;
+        let tail_state = self.load_tail_state();
+        let reduced = reducer::reduce_full_with_others(
+            events,
+            other_players,
+            self.game,
+            &progress,
+            system_now_ms() + tail_state.tz_offset_ms,
+        );
+        let (char_key, character_loaded) =
+            loaded_character_state(&progress, other_players, &reduced.run);
+        if !character_loaded {
+            return Ok(PassiveDelta::default());
+        }
+        let linked = progress.linked_characters.get(&char_key);
+        let manual = progress.manual_passive_nodes.get(&char_key);
+        let (_, changes) = resolve_passives(
+            self.game,
+            linked.map(|c| c.passive_graph_ids.as_slice()),
+            linked.map(|c| c.fetched_ts_ms),
+            tail_state.tz_offset_ms,
+            &reduced.attributed_passive_ops,
+            manual,
+        );
+        Ok(PassiveDelta {
+            added: changes.added,
+            removed: changes.removed,
+        })
+    }
+
     pub fn toggle_passive_node(&self, graph_id: u32, allocated: bool) -> Result<ProgressState> {
         let _guard = self.guard();
+        let journal = self.load_events_cached()?;
+        let (events, other_players) = (&journal.events, &journal.other_players);
         let mut progress = self.load_progress()?;
-        let events = self.load_events()?;
-        let run = reducer::reduce(&events, self.game, &progress, self.log_now_ms());
-        let (char_key, character_loaded) = loaded_character_state(&progress, &run);
-        let base_from_log = character_loaded
-            && run
-                .allocated_passive_ids
-                .iter()
-                .filter_map(|pid| self.game.passives.get(pid).map(|p| p.graph_id))
-                .any(|id| id == graph_id);
-        let base_from_linked = progress
-            .linked_characters
-            .get(&char_key)
-            .is_some_and(|c| c.passive_graph_ids.contains(&graph_id));
-        let base_allocated = base_from_log || base_from_linked;
+        let tail_state = self.load_tail_state();
+        let reduced = reducer::reduce_full_with_others(
+            events,
+            other_players,
+            self.game,
+            &progress,
+            system_now_ms() + tail_state.tz_offset_ms,
+        );
+        let (char_key, character_loaded) =
+            loaded_character_state(&progress, other_players, &reduced.run);
+        prepare_profile_edit(&mut progress, &journal, &char_key);
+        let base_allocated = {
+            let linked = progress.linked_characters.get(&char_key);
+            let empty_ops: &[(i64, String, bool)] = &[];
+            let (base_set, _) = resolve_passives(
+                self.game,
+                linked.map(|c| c.passive_graph_ids.as_slice()),
+                linked.map(|c| c.fetched_ts_ms),
+                tail_state.tz_offset_ms,
+                if character_loaded {
+                    &reduced.attributed_passive_ops
+                } else {
+                    empty_ops
+                },
+                None,
+            );
+            base_set.contains(&graph_id)
+        };
         if allocated == base_allocated {
             if let Some(map) = progress.manual_passive_nodes.get_mut(&char_key) {
                 map.remove(&graph_id);
@@ -2066,10 +2739,8 @@ impl Workspace {
         }
         let settings = self.load_settings()?;
         self.refresh_builds_for(&settings);
-        if let Some(build) = progress
-            .selected_build_id
-            .as_deref()
-            .and_then(|id| self.catalog_active(id))
+        if let Some(build) =
+            selected_build_for(&progress, &char_key).and_then(|id| self.catalog_active(id))
         {
             for step in build
                 .steps
@@ -2085,17 +2756,23 @@ impl Workspace {
 
     pub fn clear_manual_passives(&self) -> Result<ProgressState> {
         let _guard = self.guard();
+        let journal = self.load_events_cached()?;
+        let (events, other_players) = (&journal.events, &journal.other_players);
         let mut progress = self.load_progress()?;
-        let events = self.load_events()?;
-        let run = reducer::reduce(&events, self.game, &progress, self.log_now_ms());
-        let char_key = loaded_character_key(&progress, &run);
+        let run = reducer::reduce_with_others(
+            events,
+            other_players,
+            self.game,
+            &progress,
+            self.log_now_ms(),
+        );
+        let char_key = loaded_character_key(&progress, other_players, &run);
+        prepare_profile_edit(&mut progress, &journal, &char_key);
         progress.manual_passive_nodes.remove(&char_key);
         let settings = self.load_settings()?;
         self.refresh_builds_for(&settings);
-        if let Some(build) = progress
-            .selected_build_id
-            .as_deref()
-            .and_then(|id| self.catalog_active(id))
+        if let Some(build) =
+            selected_build_for(&progress, &char_key).and_then(|id| self.catalog_active(id))
         {
             for step in build
                 .steps
@@ -2111,15 +2788,21 @@ impl Workspace {
 
     pub fn inspect_loot_filters(&self, force_rescan: bool) -> Result<LootFilterReport> {
         let settings = self.load_settings()?;
+        let journal = self.load_events_cached()?;
+        let (events, other_players) = (&journal.events, &journal.other_players);
         let progress = self.load_progress()?;
-        let events = self.load_events()?;
-        let run = reducer::reduce(&events, self.game, &progress, self.log_now_ms());
+        let run = reducer::reduce_with_others(
+            events,
+            other_players,
+            self.game,
+            &progress,
+            self.log_now_ms(),
+        );
         let builds = self.refresh_builds_for(&settings);
         let health = self.health(&settings, &builds);
-        let active_build = progress
-            .selected_build_id
-            .as_deref()
-            .and_then(|id| self.catalog_active(id));
+        let key = loaded_character_key(&progress, other_players, &run);
+        let active_build =
+            selected_build_for(&progress, &key).and_then(|id| self.catalog_active(id));
         let active_filter_hints: Vec<&str> = [
             run.filter_loaded_id.as_deref(),
             health.config_filter_id.as_deref(),
@@ -2153,15 +2836,21 @@ impl Workspace {
                 "Set your Path of Exile 2 Documents folder in Settings before writing a filter.",
             )
         })?;
+        let journal = self.load_events_cached()?;
+        let (events, other_players) = (&journal.events, &journal.other_players);
         let progress = self.load_progress()?;
-        let events = self.load_events()?;
-        let run = reducer::reduce(&events, self.game, &progress, self.log_now_ms());
+        let run = reducer::reduce_with_others(
+            events,
+            other_players,
+            self.game,
+            &progress,
+            self.log_now_ms(),
+        );
         let builds = self.refresh_builds_for(&settings);
         let health = self.health(&settings, &builds);
-        let active_build = progress
-            .selected_build_id
-            .as_deref()
-            .and_then(|id| self.catalog_active(id));
+        let key = loaded_character_key(&progress, other_players, &run);
+        let active_build =
+            selected_build_for(&progress, &key).and_then(|id| self.catalog_active(id));
         let active_filter_hints: Vec<&str> = [
             run.filter_loaded_id.as_deref(),
             health.config_filter_id.as_deref(),
@@ -2186,15 +2875,12 @@ impl Workspace {
         let Some(item) = grader::parse_item(raw) else {
             return Ok(None);
         };
+        if !grader::is_gradable_gear(&item.item_class) {
+            return Ok(None);
+        }
         let _guard = self.guard();
-        let settings = self.load_settings()?;
-        self.refresh_builds_for(&settings);
-        let progress = self.load_progress()?;
-        let active = progress
-            .selected_build_id
-            .as_deref()
-            .and_then(|id| self.catalog_active(id));
-        Ok(Some(grader::grade(&item, active.as_ref())))
+        let active = self.active_build()?;
+        Ok(grader::grade(&item, active.as_ref()))
     }
 
     pub fn grade_item_text(&self, raw: &str) -> Result<Option<ItemGrade>> {
@@ -2206,16 +2892,24 @@ impl Workspace {
     }
 
     pub fn vetting_report(&self) -> Result<VettingReport> {
-        let events = self.load_events()?;
-        let unmatched = Self::unmatched_lines(self.load_vetting_entries()?);
-        Ok(reducer::build_vetting(&events, &unmatched))
+        let journal = self.load_events_cached()?;
+        let unmatched =
+            Self::unmatched_lines(self.load_vetting_entries()?, &journal.redaction_names);
+        Ok(reducer::build_vetting_with_names(
+            &journal.events,
+            &unmatched,
+            &journal.redaction_names,
+        ))
     }
 
     pub fn export_vetting_report(&self) -> Result<PathBuf> {
         let _guard = self.guard();
-        let report = self.vetting_report()?;
+        let journal = self.load_events_cached()?;
+        self.run_vetting_cleanup(&journal.redaction_names, &journal.events, true)?;
         let path = self.paths.vetting_report();
-        store::write_json(&path, &report)?;
+        if !path.is_file() {
+            store::write_json(&path, &self.vetting_report()?)?;
+        }
         Ok(path)
     }
 
@@ -2294,18 +2988,115 @@ fn insert_unticked_step(
     }
 }
 
-fn loaded_character_state(progress: &ProgressState, run: &RunState) -> (String, bool) {
-    reducer::resolve_loaded_character(
-        progress.pinned_character.as_deref(),
-        progress.selected_character_session_ms,
-        run.detected_in_session,
-        run.character_name.as_deref(),
-        run.latest_session_ts_ms,
-    )
+pub fn resolve_passives(
+    game: &GameData,
+    snapshot_nodes: Option<&[u32]>,
+    snapshot_fetched_ts_ms: Option<i64>,
+    tz_offset_ms: i64,
+    attributed_ops: &[(i64, String, bool)],
+    manual_overrides: Option<&std::collections::BTreeMap<u32, bool>>,
+) -> (std::collections::BTreeSet<u32>, PassiveChanges) {
+    let cutoff_log_ts_ms = if snapshot_nodes.is_some() {
+        snapshot_fetched_ts_ms.map(|ts| {
+            ts.saturating_add(tz_offset_ms)
+                .saturating_sub(PASSIVE_SNAPSHOT_GRACE_MS)
+        })
+    } else {
+        None
+    };
+    let since_ts_ms = if snapshot_nodes.is_some() {
+        snapshot_fetched_ts_ms.map(|ts| ts.saturating_sub(PASSIVE_SNAPSHOT_GRACE_MS))
+    } else {
+        None
+    };
+    let base_set: std::collections::BTreeSet<u32> = snapshot_nodes
+        .map(|nodes| nodes.iter().copied().collect())
+        .unwrap_or_default();
+    let mut effective = base_set.clone();
+    let mut last_by_node: std::collections::BTreeMap<u32, bool> = std::collections::BTreeMap::new();
+    for (ts_ms, pid, allocated) in attributed_ops {
+        if cutoff_log_ts_ms.is_none_or(|cutoff| *ts_ms >= cutoff)
+            && let Some(passive) = game.passives.get(pid)
+            && passive.is_character_tree()
+        {
+            last_by_node.insert(passive.graph_id, *allocated);
+        }
+    }
+    for (graph_id, allocated) in last_by_node {
+        if allocated {
+            effective.insert(graph_id);
+        } else {
+            effective.remove(&graph_id);
+        }
+    }
+    if let Some(overrides) = manual_overrides {
+        for (&graph_id, &on) in overrides {
+            if on {
+                effective.insert(graph_id);
+            } else {
+                effective.remove(&graph_id);
+            }
+        }
+    }
+    let changes = if snapshot_nodes.is_some() {
+        PassiveChanges {
+            added: effective.difference(&base_set).copied().collect(),
+            removed: base_set.difference(&effective).copied().collect(),
+            since_ts_ms,
+        }
+    } else {
+        PassiveChanges {
+            added: effective.iter().copied().collect(),
+            removed: Vec::new(),
+            since_ts_ms: None,
+        }
+    };
+    (effective, changes)
 }
 
-fn loaded_character_key(progress: &ProgressState, run: &RunState) -> String {
-    loaded_character_state(progress, run).0
+fn loaded_character_state(
+    progress: &ProgressState,
+    other_players: &HashSet<String>,
+    run: &RunState,
+) -> (String, bool) {
+    if run.character_confidence == CharacterConfidence::None {
+        return ("_default".to_owned(), false);
+    }
+    let key = run
+        .character_name
+        .as_deref()
+        .filter(|name| {
+            !reducer::is_other_player_name(other_players, name)
+                && !reducer::is_hidden_character(progress, name)
+        })
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("_default")
+        .to_owned();
+    let loaded = key != "_default";
+    (key, loaded)
+}
+
+fn loaded_character_key(
+    progress: &ProgressState,
+    other_players: &HashSet<String>,
+    run: &RunState,
+) -> String {
+    loaded_character_state(progress, other_players, run).0
+}
+
+fn parse_pob_build_identity(xml: &str) -> Option<(u8, String, String)> {
+    let trimmed = xml.trim_start_matches('\u{feff}').trim();
+    let doc = roxmltree::Document::parse(trimmed).ok()?;
+    let build = doc.descendants().find(|node| node.has_tag_name("Build"))?;
+    let level = build.attribute("level")?.parse::<u8>().ok()?;
+    let class_name = build.attribute("className").unwrap_or_default().to_owned();
+    let asc_name = build
+        .attribute("ascendClassName")
+        .filter(|name| !name.eq_ignore_ascii_case("None"))
+        .unwrap_or_default()
+        .to_owned();
+    Some((level, class_name, asc_name))
 }
 
 fn json_has_name(raw: &str) -> bool {
@@ -2396,14 +3187,98 @@ fn advance_variant_for_level(
     true
 }
 
-fn effective_atlas_count(progress: &ProgressState, run: &RunState, tree_id: &str) -> u32 {
+fn effective_atlas_count(
+    progress: &ProgressState,
+    run: &RunState,
+    char_key: &str,
+    tree_id: &str,
+) -> u32 {
+    if let Some(&value) = progress
+        .league_atlas
+        .get(&run.atlas_key)
+        .and_then(|m| m.get(tree_id))
+    {
+        return value;
+    }
     if let Some(&override_val) = progress.atlas_overrides.get(tree_id) {
         return override_val;
     }
     if let Some(&saved) = progress.atlas_counts.get(tree_id).filter(|&&v| v > 0) {
         return saved;
     }
+    if progress.pinned_character.is_none()
+        && let Some(profile) = progress.characters.get(char_key)
+    {
+        if let Some(&override_val) = profile.atlas_overrides.get(tree_id) {
+            return override_val;
+        }
+        if let Some(&saved) = profile.atlas_counts.get(tree_id).filter(|&&v| v > 0) {
+            return saved;
+        }
+    }
     run.auto_atlas_counts.get(tree_id).copied().unwrap_or(0)
+}
+
+fn sync_shown_profile(progress: &mut ProgressState, journal: &SharedJournal, char_key: &str) {
+    if char_key != "_default"
+        && !reducer::is_other_player_name(&journal.other_players, char_key)
+        && !reducer::is_hidden_character(progress, char_key)
+    {
+        sync_active_profile(progress, char_key);
+    }
+}
+
+fn align_profile(progress: &mut ProgressState, shown: Option<&str>) {
+    if let Some(pin) = progress.pinned_character.clone() {
+        sync_active_profile(progress, &pin);
+    }
+    if let Some(name) = shown {
+        activate_character_profile(progress, name, None);
+    } else {
+        progress.pinned_character = None;
+        progress.selected_character_session_ms = None;
+        progress.selected_build_id = None;
+        progress.ticked_step_ids.clear();
+        progress.atlas_counts.clear();
+        progress.atlas_overrides.clear();
+        progress.manual_level_override = None;
+        progress.manual_level_set_ms = None;
+    }
+}
+
+fn selected_build_for<'a>(progress: &'a ProgressState, key: &str) -> Option<&'a str> {
+    if key == "_default"
+        || progress
+            .pinned_character
+            .as_deref()
+            .is_some_and(|pin| pin.eq_ignore_ascii_case(key))
+    {
+        progress.selected_build_id.as_deref()
+    } else {
+        progress.characters.get(key)?.selected_build_id.as_deref()
+    }
+}
+
+fn prepare_profile_edit(progress: &mut ProgressState, journal: &SharedJournal, char_key: &str) {
+    if char_key == "_default" {
+        return;
+    }
+    if progress
+        .pinned_character
+        .as_deref()
+        .is_none_or(|pin| !pin.eq_ignore_ascii_case(char_key))
+    {
+        let assumed = progress
+            .characters
+            .get(char_key)
+            .is_none_or(|p| !p.has_saved_choices())
+            && !progress.picked_characters.contains(char_key)
+            && !progress.linked_characters.contains_key(char_key);
+        align_profile(progress, Some(char_key));
+        if assumed && let Some(profile) = progress.characters.get_mut(char_key) {
+            profile.detected_in_journal_ms = journal.events.first().map(|e| e.ts_ms);
+        }
+    }
 }
 
 fn sync_active_profile(progress: &mut ProgressState, name: &str) {
@@ -2424,35 +3299,31 @@ fn sync_active_profile(progress: &mut ProgressState, name: &str) {
     entry.manual_level_set_ms = progress.manual_level_set_ms;
 }
 
-fn profile_has_saved_state(profile: &CharacterProfile) -> bool {
-    profile.selected_build_id.is_some()
-        || !profile.ticked_step_ids.is_empty()
-        || profile.atlas_counts.values().any(|&v| v > 0)
-        || !profile.atlas_overrides.is_empty()
-        || profile.manual_level_override.is_some()
+fn owns_first_choices(progress: &ProgressState, name: &str) -> bool {
+    progress.pinned_character.is_none()
+        && !progress.waiting_for_character
+        && progress.picked_characters.is_empty()
+        && !progress.characters.contains_key(name)
+        && (progress.selected_build_id.is_some()
+            || !progress.ticked_step_ids.is_empty()
+            || !progress.atlas_counts.is_empty()
+            || !progress.atlas_overrides.is_empty()
+            || progress.manual_level_override.is_some())
+        && !progress
+            .characters
+            .values()
+            .any(CharacterProfile::has_saved_choices)
 }
 
-fn activate_character_profile(
-    progress: &mut ProgressState,
-    name: &str,
-    session_mark: Option<i64>,
-    from_ingame_detection: bool,
-) {
-    let profile_has_state = progress
-        .characters
-        .get(name)
-        .is_some_and(profile_has_saved_state);
-    let any_profile_has_state = progress.characters.values().any(profile_has_saved_state);
+fn activate_character_profile(progress: &mut ProgressState, name: &str, session_mark: Option<i64>) {
+    let known = progress.characters.contains_key(name);
     let switching_from_other = progress
         .pinned_character
         .as_deref()
         .is_some_and(|prev| prev != name);
     progress.pinned_character = Some(name.to_owned());
     progress.selected_character_session_ms = session_mark;
-    if profile_has_state
-        || any_profile_has_state
-        || (!from_ingame_detection && switching_from_other)
-    {
+    if known || switching_from_other {
         let profile = progress
             .characters
             .entry(name.to_owned())
@@ -2474,11 +3345,14 @@ fn activate_character_profile(
 
 fn merge_discovered_characters(
     progress: &mut ProgressState,
+    other_players: &HashSet<String>,
     discovered: &[CharacterProfile],
 ) -> bool {
     let mut changed = false;
     for found in discovered {
-        if progress.hidden_characters.contains(&found.name) {
+        if reducer::is_hidden_character(progress, &found.name)
+            || reducer::is_other_player_name(other_players, &found.name)
+        {
             continue;
         }
         let entry = progress
@@ -2488,6 +3362,9 @@ fn merge_discovered_characters(
                 changed = true;
                 CharacterProfile {
                     name: found.name.clone(),
+                    detected_in_journal_ms: found
+                        .detected_in_journal_ms
+                        .filter(|_| progress.pinned_character.as_deref() != Some(&found.name)),
                     ..CharacterProfile::default()
                 }
             });
@@ -2503,7 +3380,7 @@ fn merge_discovered_characters(
             entry.area_name.clone_from(&found.area_name);
             changed = true;
         }
-        if found.last_seen_ms > entry.last_seen_ms {
+        if found.last_seen_ms != entry.last_seen_ms {
             entry.last_seen_ms = found.last_seen_ms;
             changed = true;
         }
@@ -2511,32 +3388,19 @@ fn merge_discovered_characters(
     changed
 }
 
-fn batch_ended_at_character_select(events: &[LogEvent], pinned: Option<&str>) -> bool {
-    let mut at_select = false;
-    for event in events {
-        match &event.kind {
-            LogEventKind::AreaEntered { area_id, .. } if area_id == "CharacterSelect" => {
-                at_select = true;
-            }
-            LogEventKind::LevelUp { name, .. } | LogEventKind::CharacterWhois { name, .. }
-                if pinned.is_none_or(|p| p == name) =>
-            {
-                at_select = false;
-            }
-            _ => {}
-        }
-    }
-    at_select
-}
-
 fn build_character_summaries(
     progress: &ProgressState,
+    other_players: &HashSet<String>,
     active_name: Option<&str>,
     detected_name: Option<&str>,
 ) -> Vec<CharacterSummary> {
     let mut list: Vec<CharacterSummary> = progress
         .characters
         .values()
+        .filter(|profile| {
+            !reducer::is_hidden_character(progress, &profile.name)
+                && !reducer::is_other_player_name(other_players, &profile.name)
+        })
         .map(|profile| {
             let linked = progress.linked_characters.get(&profile.name);
             let url_lower = progress

@@ -280,7 +280,7 @@ fn parse_poeninja_character(
     })
 }
 
-pub fn parse_poeninja_snapshot_name(raw_json: &str, league: &str) -> Result<String> {
+pub fn parse_poeninja_snapshot(raw_json: &str, league: &str) -> Result<(String, String)> {
     let entries: Vec<Value> = serde_json::from_str(raw_json)
         .map_err(|err| Error::json("parsing poe.ninja snapshot versions", err))?;
     let chosen = entries
@@ -302,7 +302,15 @@ pub fn parse_poeninja_snapshot_name(raw_json: &str, league: &str) -> Result<Stri
                 "poe.ninja returned no valid snapshot for league '{league}'."
             ))
         })?;
-    Ok(snapshot.to_owned())
+    let name = chosen
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| {
+            !name.is_empty() && name.chars().count() <= 96 && !name.chars().any(char::is_control)
+        })
+        .unwrap_or(league);
+    Ok((snapshot.to_owned(), name.to_owned()))
 }
 
 pub fn classify_source(input: &str) -> Result<ImportSource> {
@@ -2795,6 +2803,7 @@ pub fn parse_poeninja_character_snapshot(
         ascendancy,
         level,
         fetched_ts_ms: meta.fetched_ts_ms,
+        source: None,
         passive_graph_ids,
         passive_weapon_sets,
         passive_variant_overrides,

@@ -15,6 +15,7 @@ Each actor owns its own file (no mixed writes):
 - `upload-state.json`: `UploadState` (`server`, `installId`, `token`, `linked`, `accountName`, `lastPayloadHash`, `lastSyncMs`, `totalUploads`, `log`; credentials clear automatically when switching servers and `token` is never returned over IPC).
 - `progress.json`: `ProgressState` (`selectedBuildId`, `pinnedCharacter`, `tickedStepIds`, `untickedSteps`, `claimedBonuses`, `atlasCounts`, `atlasOverrides`, `manualLevelOverride`, `recentKeys`, `friends`, `guilds`).
 - `overlay.json`: `OverlayConfig` (`visible`, `editMode`, `opacity`, `snapGrid`, `widgets` map of `id -> { enabled, x, y, width, ignoreClicks, autoFit }`, `layout`, `fittedHeight`, `revision`). `revision` increments on every write and never goes back while the app runs, even when the file is deleted or reset (values sent in through `set_overlay_config` are ignored). Windows ignore an overlay config from `wayofexile:state`, `wayofexile:overlay` or `app_state` whose `revision` is not newer than the one they hold, and a command's own reply whose `revision` is older. `x`/`y` are screen percentages of each widget's anchor: top-left for most, bottom-centre for `xp` and `xprisk`, bottom-left for `gems`, bottom-right for `gear`, top-right for `vendor` and `passive`. No default position sits in the middle of the screen (25–75% across, 15–85% down). `xprisk` aligns over PoE2's bottom-center 20-segment XP bar (19 ticks at 5% intervals) and shows only during endgame combat or in edit mode. When `xprisk.autoFit` is `true` or absent (migrating older saved positions once to automatic only in fullscreen, borderless, or when `poe2_production_Config.ini` cannot be read, and keeping windowed placements smaller than the primary monitor with `autoFit: false`, without moving other widgets), the UI derives its centre (`50%` shifted `-1.11 / 1440` × height, clamped to screen bounds), width (`1910 / 1440` × height, capped to screen width), vertical centre (`10 / 1440` × height above the bottom edge), and bar height (`7 / 1440` × height, independent of `fontScale`) from the overlay window's logical screen size (`overlayScreen` on `AppSnapshot` in the settings preview, `window.innerWidth`/`innerHeight` in `overlay.html`). `xprisk` is exempt from snap-to-grid during moves and resizes; all widgets require 4 px of travel before a drag starts. Moving `xprisk` from automatic stores only `x`, `y`, and `autoFit: false` (no `width`); resizing or moving the width slider stores `width` and `autoFit: false`; **Fit to game bar** restores `autoFit: true`. When `overlayScreen` is absent and `xprisk` is automatic, the width slider is disabled and does not save a guess. `passive` (the next passive after a level-up: the last three nodes on your path and the next one, held 10 s after it lands) `bonus` (the campaign bonus when you enter its zone, held 20 s) and `trial` (open Trials of Ascendancy when an unascended character enters town, held 20 s) show only during their moment, or in edit mode. A level-up also animates the newly due gems and gear into the `gems` and `gear` strips. `gems`, `gear`, `item` and `vendor` take clicks by default; the `vendor` widget is a Copy Regex button shown in town. When `layout` is below the current layout (4), loading resets every widget's position to the defaults (keeping `xprisk` on automatic fit), keeps its on/off and click settings, and drops widgets that no longer exist. The first time the overlay is shown and `fittedHeight` is null, the app sets `fontScale` from the screen height (1440 logical px = 100%, rounded to 5, clamped to 75–150) and records that height in `fittedHeight`; it never refits after that. The height comes from `[DISPLAY] resolution_height` in `poe2_production_Config.ini` (divided by the Windows display scale) when the game is not in borderless windowed mode, otherwise from the primary monitor. A `fontScale` other than 100 counts as the player's own choice and is kept.
+- `death-causes.json`: Per-character map of death `tsMs` strings to player-chosen damage causes (`"physical" | "fire" | "cold" | "lightning" | "chaos" | "unsure"`). Owned separately from `progress.json`.
 - `art/`: Optional local icon overrides read before the bundled game-extracted WebP icons in `app/ui/art/icons/`. Dark-masked zone banners live in `app/ui/art/zones/`; passive tree data and art are bundled in `app/ui/art/tree/` (`data.json`, `atlas.json`, WebP sheets) and read by the UI directly.
 - `builds/`: Imported builds (`.xml` PoB2 exports, `.build` Build Planner files, `.maxroll.json` Maxroll profiles) plus `cache/` (24h local cache for fetched Maxroll guides/planners, `poe.ninja` characters/PoBs, and `pobb.in` pastes).
 - `snapshots/`: Per-character raw PoB2 XML snapshots (`<short_hash(char_key)>.xml`) saved on character import/refresh for real PoB2 calculations and deleted on unlink, character removal, or progress reset.
@@ -34,8 +35,18 @@ Each actor owns its own file (no mixed writes):
 
 ## Snapshot (`AppSnapshot`, returned by `app_state` and emitted on `wayofexile:state`)
 
+Each window ignores snapshots with a lower `sequence` than its current state. The counter starts before reading each snapshot. Overlay edits and their replies also use `overlay.revision` because they can arrive without a snapshot.
+
+The running or last session determines character confidence. Only a confirmed identity can sync. A pick, a linked profile or saved choices establish a known name. A pin alone is insufficient. A known player's level-up or death confirms the session. When nobody known fits, two level-ups by one candidate in different play areas can establish the player. Deaths alone cannot establish a new name. Names seen joining or leaving the party cannot own a stretch.
+
+The last pick wins even between log lines. A switch during play carries the current area, map and focus across the cut. Character select counts focused time up to the switch under the 30-minute gap rule. Restarting the game resets the clock. Returning to the same map ID and seed resumes that run. A removed name seen in the current session can appear in `characterCandidates` for restoration through `select_character`.
+
+`unclearHistory` counts included stretches that also fit another known character and unnamed stretches attributed to the first proven player. `possibleHistory` counts the converse, stretches credited to another character that could fit this one. Seconds measure focused play. Maps count starts, areas count first visits and passives count character allocations and refunds. Neither field changes the sync decision. With an unknown league, `unclearAtlasCounts` reports the other characters' held notables by tree.
+
 ```json
 {
+  "sequence": 1,
+  "characterCandidates": ["names offered for selection without claiming their sessions"],
   "settings": {
     "gameDir": "string | null",
     "docsDir": "string | null",
@@ -68,10 +79,17 @@ Each actor owns its own file (no mixed writes):
   },
   "run": {
     "hasRealEvents": true,
+    "characterConfidence": "confirmed | assumed | none",
+    "ownerReason": "knownEvent | safeWhois | pick | viewing | newCharacter | corroborated | previous | conflict | none",
+    "gameClosed": false,
+    "atlasUncertain": true,
+    "unclearAtlasCounts": { "Delirium": 3 },
+    "unclearHistory": { "sessions": 1, "seconds": 345, "maps": 2, "areas": 1, "deaths": 0, "passives": 1 },
+    "possibleHistory": { "sessions": 0, "seconds": 0, "maps": 0, "areas": 0, "deaths": 0, "passives": 0 },
     "patch": "0.5.5h",
-    "characterName": "string | null",
-    "characterClass": "string | null",
-    "level": "number | null",
+    "characterName": "string | null (null when characterConfidence is none)",
+    "characterClass": "string | null (null when characterConfidence is none)",
+    "level": "number | null (null when characterConfidence is none)",
     "levelSource": "log | manual | unknown",
     "areaId": "G1_12",
     "areaName": "Freythorn",
@@ -99,6 +117,24 @@ Each actor owns its own file (no mixed writes):
     "xpLostLevel": 0,
     "xpLostPctLevel": 0,
     "deathXpPenaltyPct": 0,
+    "deathLog": [
+      {
+        "tsMs": 1700000000000,
+        "occurrence": 0,
+        "ts": "19:12:04",
+        "level": 86,
+        "areaId": "MapRustbowl",
+        "areaName": "Rustbowl",
+        "areaLevel": 75,
+        "secsInArea": 92,
+        "secsSincePrevDeath": 640,
+        "xpLost": 0,
+        "xpLostPct": 10,
+        "cause": "physical | fire | cold | lightning | chaos | unsure | null"
+      }
+    ],
+    "deathCauses": { "physical": 1 },
+    "snapshotOffer": { "path": "string", "savedTsMs": 1700000000000, "level": 86, "size": 124567 },
     "levelTimes": [{ "level": 1, "secs": 420, "deaths": 0, "xpLost": 0, "xpLostPct": 0, "done": true }],
     "buildLoadedName": "string | null",
     "filterLoadedId": "string | null",
@@ -295,6 +331,7 @@ Each actor owns its own file (no mixed writes):
     "ascendancy": "string",
     "level": 90,
     "fetchedTsMs": 0,
+    "source": "local_xml | undefined",
     "passiveGraphIds": [44871],
     "passiveWeaponSets": { "44871": 1 },
     "passiveVariantOverrides": { "52660": 51539 },
@@ -341,6 +378,7 @@ Each actor owns its own file (no mixed writes):
   },
   "allocatedPassiveGraphIds": [44871],
   "allocatedPassiveWeaponSets": { "44871": 1 },
+  "passiveChanges": { "added": [44871], "removed": [12345], "sinceTsMs": 1700000000000 },
   "manualPassiveCount": 0,
   "vetting": {
     "signals": [
@@ -360,7 +398,8 @@ Each actor owns its own file (no mixed writes):
       { "key": "filter_loaded", "label": "Item Filter reload", "count": 1, "sample": "string | null" },
       { "key": "window_focus", "label": "Window focus", "count": 2, "sample": "string | null" }
     ],
-    "unmatchedSystemLines": [{ "ts": "19:04:18", "text": "string" }]
+    "unmatchedSystemLines": [{ "ts": "19:04:18", "text": "string" }],
+    "cleanupError": "string | undefined (set when vetting.jsonl privacy cleanup failed)"
   },
   "updater": {
     "version": "0.0.0-dev",
@@ -401,6 +440,7 @@ A `suggested` vendor regex has two quoted groups, and the game shows only items 
 - `tick_step(step_id: String, on: bool) -> AppSnapshot`
 - `tick_all_due() -> AppSnapshot`
 - `toggle_campaign_bonus(stop_id: String, claimed: bool) -> AppSnapshot` (marks or unmarks a campaign permanent bonus manually in `progress.json`)
+- `tag_death(tsMs: i64, occurrence?: u32, cause: String | null) -> AppSnapshot` (records or clears the player-chosen damage cause `"physical" | "fire" | "cold" | "lightning" | "chaos" | "unsure"` for the exact death `(tsMs, occurrence)` in `death-causes.json`, updating `run.deathLog[].cause` and `run.deathCauses`; `occurrence` defaults to `0` so two deaths in the same second stay distinct)
 - `set_atlas(tree_id: String, delta: i32) -> AppSnapshot` (starts from the effective count: `atlasOverrides[id]`, else non-zero saved `atlasCounts[id]`, else `run.autoAtlasCounts[id]`; saves the clamped result to both `atlasOverrides` and `atlasCounts`)
 - `set_manual_level(level: Option<u8>) -> AppSnapshot`
 - `set_pinned_character(name: Option<String>) -> AppSnapshot`
@@ -408,8 +448,8 @@ A `suggested` vendor regex has two quoted groups, and the game shows only items 
 - `clear_active_character() -> AppSnapshot` (returns the overview to waiting for character selection or in-game detection)
 - `remove_character(name: String) -> AppSnapshot` (removes a saved character profile and its per-character state)
 - `reset_progress() -> AppSnapshot`
-- `grade_item_text(raw: String) -> Option<ItemGrade>`
-- `grade_clipboard() -> Option<ItemGrade>`
+- `grade_item_text(raw: String) -> Option<ItemGrade>` (returns `null` for non-items, non-gear items such as waystones and tablets, and gear when neither a guide match nor a PoB2 snapshot is available; clears `lastGradedItem` and emits `wayofexile:grade-status` so stale verdicts never linger; when PoB2 comparison fails or times out without a heuristic grade, returns a minimal `ItemGrade` carrying `pobNote`)
+- `grade_clipboard() -> Option<ItemGrade>` (same return and `wayofexile:grade-status` semantics as `grade_item_text` for the current clipboard text)
 - `set_overlay_config(config: OverlayConfig) -> OverlayConfig`
 - `set_overlay_visible(visible: bool) -> OverlayConfig`
 - `set_overlay_edit_mode(edit_mode: bool) -> OverlayConfig`
@@ -420,16 +460,21 @@ A `suggested` vendor regex has two quoted groups, and the game shows only items 
 - `update_check() -> UpdaterStatus`
 - `update_set_track(track: String) -> UpdaterStatus`
 - `update_install() -> Result<(), String>`
-- `upload_status() -> UploadStatusView` (`{ enabled, server, serverError, registered, connected, linked, accountName, linkCode, busy, lastSyncMs, totalUploads, lastError, note, log: [{ atMs, ok, groups, bytes, message }] }`; never exposes `token` or `installId`)
+- `upload_status() -> UploadStatusView` (`{ enabled, server, serverError, registered, connected, linked, accountName, linkCode, busy, lastSyncMs, totalUploads, lastError, note, partyWarning, log: [{ atMs, ok, groups, bytes, message }] }`; never exposes `token` or `installId`)
+- `partyWarning` reports unkept website characters seen in the party. The app checks the cached list for this server on startup and as the journal changes, even while uploads are paused. Keep and Delete clear the notice for the reviewed name.
 - `upload_check() -> Result<UploadStatusView, String>` (registers via `POST /api/v1/installs` if needed and calls `GET /api/v1/installs/me` with `Authorization: Bearer <token>` and `x-install-id: <installId>`)
-- `upload_sync_now() -> Result<UploadStatusView, String>` (uploads privacy-filtered `UploadPayload` `{ schemaVersion, appVersion, groups, character, sessions?, areas?, levels?, deaths?, rewards?, build?, gear? }` via `POST /api/v1/upload/sync`; `gear` is opt-in and default `false`, includes capped equipped items, skills, passive nodes, weapon sets, and optional PoB2 summary when available, and never includes `chatMessages`; switches off any groups returned in `refused` locally without modifying `enabled` or `server`; background auto-sync enforces a 30s minimum interval, exponential backoff on failure/429, and pauses on HTTP 401 until a manual check/sync)
+- `upload_sync_now() -> Result<UploadStatusView, String>` (uploads privacy-filtered `UploadPayload` `{ schemaVersion, appVersion, groups, character, sessions?, areas?, levels?, deaths?, rewards?, build?, gear? }` via `POST /api/v1/upload/sync`; both automatic and forced sync require `run.characterConfidence === "confirmed"`; `gear` is opt-in and default `false`, includes capped equipped items, skills, passive nodes, weapon sets, and optional PoB2 summary when available, and never includes `chatMessages`; switches off any groups returned in `refused` locally without modifying `enabled` or `server`; background auto-sync enforces a 30s minimum interval, exponential backoff on failure/429, pauses on HTTP 401 until a manual check/sync, always hashes with running timers zeroed and stores `lastTimersRunning` so final values upload once when timers stop (focus lost or last log line at least 30 minutes old), runs a dedicated 10-minute heartbeat timer only while focused with a fresh log line, never deletes website characters automatically, and refreshes `GET /api/v1/installs/me/characters` at most once a day after a successful sync to show a review note for any unkept party member)
 - `upload_link_code() -> Result<UploadStatusView, String>` (requests a one-time link code via `POST /api/v1/installs/link-code`)
 - `upload_unlink() -> Result<UploadStatusView, String>` (unlinks this install via `DELETE /api/v1/installs/me/link`)
+- `upload_list_characters() -> WebsiteCharactersView` (calls `GET /api/v1/installs/me/characters` and annotates rows with `seenInParty` from join/leave lines only and `kept` per server and name; returns `status: "unsupported"` when an older server lacks the route without recording anything as done)
+- `upload_delete_character(slug: String, name: String) -> WebsiteCharactersView` (calls `DELETE /api/v1/installs/me/characters/{slug}` using the slug returned by the server list; treats `2xx` and `404 { "error": "character_not_found" }` as gone, every other `404`/`405`/`501` as `"unsupported"`, then re-reads the list)
+- `upload_keep_character(name: String) -> WebsiteCharactersView` (remembers a party-member name as kept for the current server and clears its review warning from `upload_status().note`)
 - `toggle_passive_node(graph_id: u32, allocated: bool) -> AppSnapshot` (sets a manual passive allocation override for the active character)
 - `clear_manual_passives() -> AppSnapshot` (clears manual passive allocation overrides for the active character)
 - `link_poeninja_character(url: String) -> AppSnapshot` (loads a character snapshot from a PoB2 share code, PoB2 XML, `pobb.in/<id>`, `poe.ninja/poe2/pob/<id>`, or `poe.ninja/poe2/profile/<account>/<league>/character/<name>` / `/poe2/builds/<league>/character/<account>/<name>` URL—even when no character is selected yet—grades equipped gear against the active build, and auto-ticks matching skills, gear, and passives for due build steps)
-- `refresh_poeninja_character() -> AppSnapshot` (re-crawls the active character's linked remote URL)
+- `refresh_poeninja_character() -> AppSnapshot` (re-crawls the active character's linked remote URL; automatic refreshes also run when entering town or a hideout after a map on the same 15-minute cooldown while `characterConfidence === "confirmed"`, skipping invalidation when the fetched XML is unchanged, re-running any last item comparison without clearing it when the XML changed, and leaving an accepted local PoB2 XML snapshot untouched until a newer `poe.ninja` snapshot exists)
 - `unlink_poeninja_character() -> AppSnapshot` (clears the linked `poe.ninja` URL and cached gear/passive snapshot for the active character)
+- `accept_snapshot_offer() -> AppSnapshot` (verifies the offered file's `savedTsMs` and `size` still match disk, records the hash of the last `poe.ninja` XML seen for that character and the accepted level, imports the file as the active character's snapshot, and sets `linkedCharacter.source = "local_xml"` so automatic `poe.ninja` refreshes replace it only when a newer fetched XML has a different hash and level at least the accepted level)
 - `inspect_loot_filters() -> LootFilterReport` (reads local `*.filter` and subscribed `OnlineFilters/*` files, checks strictness vs current level, evaluates active build item bases, and produces a level-synced `.filter` override block)
 - `write_level_loot_filter(include_active_base: bool) -> WriteFilterResult` (`{ writtenPath, snapshot }`; writes `<docs>/wayofexile-level-sync.filter` atomically without modifying existing user filters)
 - `pob_status() -> PobEngineStatus` (`{ generation, available, runtimeDir, runtimeVersion, hasSnapshotXml, source, error, calc }`; `generation` rises whenever the active character, build or runtime changes and whenever a background calculation starts, and the UI ignores a status with a lower generation than one it already applied; non-blocking status and cached calculation summary matching the active PoB2 XML; `calc` includes `dpsMetricLabel`, `totalGemDps`, `totalGemDpsIncomplete`, `skillsDps` (`PobSkillDps[]`), `accuracyHitChance`, `isAttack`, dynamic `fireResMax`/`coldResMax`/`lightningResMax`/`chaosResMax`, and `missingFireRes`/`missingColdRes`/`missingLightningRes`). Each `PobSkillDps` entry contains `{ index, name, label, enabled, calculated, active, includeInFullDps, weaponSet, level, quality, supports, combinedDps, hitDps, dotDps, minionDps, averageDamage, speed, critChance, hitChance, manaCost, dpsSharePct, artKey }`. `totalGemDps` sums `combinedDps` across enabled calculated entries with positive DPS, `totalGemDpsIncomplete` is `true` when any enabled entry has `calculated: false`, and `dpsSharePct` is each enabled calculated entry's percentage share of `totalGemDps`.
@@ -454,7 +499,8 @@ A `suggested` vendor regex has two quoted groups, and the game shows only items 
 
 - `wayofexile:state`: emits `AppSnapshot` whenever live tailing, settings, progress, or builds change.
 - `wayofexile:overlay`: emits `OverlayConfig` whenever overlay settings or edit mode change.
-- `wayofexile:item-graded`: emits `ItemGrade` whenever clipboard grading parses a valid PoE2 item.
+- `wayofexile:item-graded`: emits `ItemGrade` when grading produces a verdict or a PoB2 unavailability note.
+- `wayofexile:grade-status`: emits `{ reason: "not-item" | "non-gear" | "needs-source" | "failed", message?: string }` when clipboard or text grading produces no `ItemGrade` and clears `lastGradedItem`.
 - `wayofexile:pob-calc`: emits `PobEngineStatus` whenever PoB2 calculation completes, fails, or runtime installation finishes.
 - `wayofexile:updater`: emits `UpdaterStatus` whenever update check/install status changes.
 - `wayofexile:upload`: emits `UploadStatusView` whenever opt-in website sync status or activity changes.

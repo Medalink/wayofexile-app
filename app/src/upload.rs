@@ -1,16 +1,19 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use reqwest::Client;
 use reqwest::redirect::Policy;
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tauri::{AppHandle, Emitter, Manager};
+use wayofexile_core::model::{AppSnapshot, CharacterConfidence};
 use wayofexile_core::upload::{
-    DEFAULT_SERVER, UploadLogEntry, UploadState, UploadStatusView, build_payload_with_pob,
-    enabled_group_keys, normalized_server, payload_hash, validate_server,
+    DEFAULT_SERVER, UploadLogEntry, UploadState, UploadStatusView, WebsiteCharacter,
+    WebsiteCharactersView, build_payload_with_pob, enabled_group_keys, normalized_server,
+    payload_stable_hash, validate_server,
 };
 use wayofexile_core::{Workspace, store};
 
@@ -19,8 +22,20 @@ use crate::{pob_engine, state};
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_RESPONSE_BYTES: usize = 256 * 1024;
 const MIN_AUTO_SYNC_INTERVAL_MS: i64 = 30_000;
+const HEARTBEAT_SYNC_INTERVAL_MS: i64 = 10 * 60 * 1000;
+const STALE_TAIL_MS: i64 = 30 * 60 * 1000;
+const CHAR_LIST_CHECK_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
 const FAILURE_BACKOFF_MS: [i64; 4] = [30_000, 120_000, 300_000, 900_000];
 const UPLOAD_EVENT: &str = "wayofexile:upload";
+const WEBSITE_CHARACTERS_FILE: &str = "website-characters.json";
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct WebsiteCharactersState {
+    last_checked_by_server: BTreeMap<String, i64>,
+    kept_by_server: BTreeMap<String, BTreeSet<String>>,
+    characters_by_server: BTreeMap<String, Vec<ServerCharacter>>,
+}
 
 struct RuntimeStatus {
     connected: bool,
@@ -30,6 +45,7 @@ struct RuntimeStatus {
     link_code: Option<String>,
     last_error: Option<String>,
     note: Option<String>,
+    party_warning: Option<String>,
 }
 
 static RUNTIME: Mutex<RuntimeStatus> = Mutex::new(RuntimeStatus {
@@ -40,10 +56,12 @@ static RUNTIME: Mutex<RuntimeStatus> = Mutex::new(RuntimeStatus {
     link_code: None,
     last_error: None,
     note: None,
+    party_warning: None,
 });
 static BG_RUNNING: AtomicBool = AtomicBool::new(false);
 static PENDING: AtomicBool = AtomicBool::new(false);
 static TIMER_SCHEDULED: AtomicBool = AtomicBool::new(false);
+static HEARTBEAT_SCHEDULED: AtomicBool = AtomicBool::new(false);
 static ACTIVE_OPS: AtomicU32 = AtomicU32::new(0);
 static OP_LOCK: OnceLock<tauri::async_runtime::Mutex<()>> = OnceLock::new();
 
@@ -188,7 +206,12 @@ pub fn status_view(app: &AppHandle) -> UploadStatusView {
     if !disk.server.is_empty() && disk.server != server {
         disk.reset_for_server(&server);
     }
-    let runtime = RUNTIME.lock().unwrap_or_else(PoisonError::into_inner);
+    let party_warning = cfg
+        .enabled
+        .then(|| cached_characters(&workspace, &server).1)
+        .flatten();
+    let mut runtime = RUNTIME.lock().unwrap_or_else(PoisonError::into_inner);
+    runtime.party_warning.clone_from(&party_warning);
     let log = disk.log.iter().rev().cloned().collect();
     UploadStatusView {
         enabled: cfg.enabled,
@@ -204,6 +227,7 @@ pub fn status_view(app: &AppHandle) -> UploadStatusView {
         total_uploads: disk.total_uploads,
         last_error: runtime.last_error.clone(),
         note: runtime.note.clone(),
+        party_warning,
         log,
     }
 }
@@ -227,6 +251,7 @@ pub fn on_settings_changed(app: &AppHandle) {
             runtime.connected = false;
             runtime.link_code = None;
             runtime.last_error = None;
+            runtime.party_warning = None;
         }
     }
     emit_status(app);
@@ -264,6 +289,19 @@ fn schedule_delayed_trigger(app: &AppHandle, wait_ms: i64) {
     });
 }
 
+fn schedule_heartbeat(app: &AppHandle, wait_ms: i64) {
+    if wait_ms <= 0 || HEARTBEAT_SCHEDULED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let handle = app.clone();
+    let delay = Duration::from_millis(wait_ms.clamp(1_000, HEARTBEAT_SYNC_INTERVAL_MS) as u64);
+    std::thread::spawn(move || {
+        std::thread::sleep(delay);
+        HEARTBEAT_SCHEDULED.store(false, Ordering::Release);
+        trigger_if_on(&handle);
+    });
+}
+
 pub fn trigger_if_on(app: &AppHandle) {
     let workspace = app.state::<Workspace>();
     let Ok(settings) = workspace.load_settings() else {
@@ -271,6 +309,15 @@ pub fn trigger_if_on(app: &AppHandle) {
     };
     if !settings.upload.enabled || validate_server(&settings.upload.server).is_err() {
         return;
+    }
+    let warning = cached_characters(&workspace, &normalized_server(&settings.upload.server)).1;
+    if RUNTIME
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .party_warning
+        != warning
+    {
+        emit_status(app);
     }
     let wait_ms = {
         let runtime = RUNTIME.lock().unwrap_or_else(PoisonError::into_inner);
@@ -334,6 +381,32 @@ struct SyncReply {
 #[serde(rename_all = "camelCase")]
 struct LinkCodeReply {
     code: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ServerCharacter {
+    name: String,
+    slug: String,
+    #[serde(default)]
+    class: Option<String>,
+    #[serde(default)]
+    level: Option<u8>,
+    #[serde(default)]
+    last_synced_at: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CharactersReply {
+    #[serde(default)]
+    characters: Vec<ServerCharacter>,
+}
+
+#[derive(Deserialize)]
+struct ApiErrorBody {
+    #[serde(default)]
+    error: String,
 }
 
 enum ApiError {
@@ -566,6 +639,415 @@ async fn check_connection_inner(app: &AppHandle) -> Result<(), String> {
     }
 }
 
+fn website_chars_path(workspace: &Workspace) -> std::path::PathBuf {
+    workspace.paths().data_dir().join(WEBSITE_CHARACTERS_FILE)
+}
+
+fn load_website_chars_state(workspace: &Workspace) -> WebsiteCharactersState {
+    store::read_json_or_default(&website_chars_path(workspace)).unwrap_or_default()
+}
+
+fn save_website_chars_state(workspace: &Workspace, state: &WebsiteCharactersState) {
+    let _ = store::write_json(&website_chars_path(workspace), state);
+}
+
+fn is_valid_slug(slug: &str) -> bool {
+    !slug.is_empty()
+        && slug
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+}
+
+fn format_party_warning(names: &[String]) -> Option<String> {
+    match names.len() {
+        0 => None,
+        1 => Some(format!(
+            "{} was in your party and is on the website. Review in Settings.",
+            names[0]
+        )),
+        _ => Some(format!(
+            "{} were in your party and are on the website. Review in Settings.",
+            names.join(", ")
+        )),
+    }
+}
+
+fn cached_characters(
+    workspace: &Workspace,
+    server: &str,
+) -> (Vec<WebsiteCharacter>, Option<String>) {
+    let mut st = load_website_chars_state(workspace);
+    let raw_chars = st.characters_by_server.remove(server).unwrap_or_default();
+    let kept_set = st.kept_by_server.remove(server).unwrap_or_default();
+    if raw_chars.is_empty() {
+        return (Vec::new(), None);
+    }
+    let party_lower = workspace.party_member_names().unwrap_or_default();
+    let mut warning_names = Vec::new();
+    let mut characters = Vec::with_capacity(raw_chars.len());
+    for entry in raw_chars {
+        let lower = entry.name.to_ascii_lowercase();
+        let seen_in_party = party_lower.contains(&lower);
+        let kept = kept_set.contains(&lower);
+        if seen_in_party
+            && !kept
+            && !warning_names
+                .iter()
+                .any(|n: &String| n.eq_ignore_ascii_case(&entry.name))
+        {
+            warning_names.push(entry.name.clone());
+        }
+        characters.push(WebsiteCharacter {
+            name: entry.name,
+            slug: entry.slug,
+            class: entry.class,
+            level: entry.level,
+            last_synced_at: entry.last_synced_at,
+            seen_in_party,
+            kept,
+        });
+    }
+    (characters, format_party_warning(&warning_names))
+}
+
+fn parse_error_code(body: &str) -> String {
+    serde_json::from_str::<ApiErrorBody>(body)
+        .map(|parsed| parsed.error)
+        .unwrap_or_default()
+}
+
+fn timers_running(workspace: &Workspace, snapshot: &AppSnapshot) -> bool {
+    let last_ts = snapshot.health.last_read_ts_ms;
+    let log_fresh = last_ts > 0 && workspace.log_now_ms().saturating_sub(last_ts) < STALE_TAIL_MS;
+    snapshot.run.game_focused && !snapshot.run.game_closed && log_fresh
+}
+
+enum FetchCharsOutcome {
+    Ok(Vec<WebsiteCharacter>),
+    Unsupported,
+    Unauthorized,
+    Offline(String),
+}
+
+async fn fetch_website_characters(
+    workspace: &Workspace,
+    server: &str,
+    creds: (&str, &str),
+    record_check_time: bool,
+) -> FetchCharsOutcome {
+    let Some(client) = client_for(server) else {
+        return FetchCharsOutcome::Offline("Could not initialize HTTP client.".to_owned());
+    };
+    let url = format!("{server}/api/v1/installs/me/characters");
+    let response = match client
+        .get(&url)
+        .timeout(REQUEST_TIMEOUT)
+        .header("x-install-id", creds.0)
+        .bearer_auth(creds.1)
+        .send()
+        .await
+    {
+        Ok(resp) => resp,
+        Err(err) => {
+            return FetchCharsOutcome::Offline(format!("Could not reach sync server: {err}"));
+        }
+    };
+    let status = response.status();
+    if status.is_redirection() {
+        return FetchCharsOutcome::Offline("Refused redirect from sync server.".to_owned());
+    }
+    let code = status.as_u16();
+    if code == 401 {
+        return FetchCharsOutcome::Unauthorized;
+    }
+    if code == 404 || code == 405 || code == 501 {
+        if record_check_time {
+            let mut st = load_website_chars_state(workspace);
+            st.last_checked_by_server
+                .insert(server.to_owned(), now_ms());
+            save_website_chars_state(workspace, &st);
+        }
+        return FetchCharsOutcome::Unsupported;
+    }
+    if code == 429 {
+        return FetchCharsOutcome::Offline(
+            "Sync server rate limit reached. Try again shortly.".to_owned(),
+        );
+    }
+    if !status.is_success() {
+        return FetchCharsOutcome::Offline(format!("Sync server returned HTTP {code}."));
+    }
+    let reply: CharactersReply = match read_json_body(response).await {
+        Ok(parsed) => parsed,
+        Err(err) => return FetchCharsOutcome::Offline(err),
+    };
+    let mut st = load_website_chars_state(workspace);
+    if record_check_time {
+        st.last_checked_by_server
+            .insert(server.to_owned(), now_ms());
+    }
+    st.characters_by_server
+        .insert(server.to_owned(), reply.characters);
+    save_website_chars_state(workspace, &st);
+    FetchCharsOutcome::Ok(cached_characters(workspace, server).0)
+}
+
+async fn maybe_refresh_website_characters(
+    workspace: &Workspace,
+    server: &str,
+    creds: (&str, &str),
+) {
+    let now = now_ms();
+    let st = load_website_chars_state(workspace);
+    if st
+        .last_checked_by_server
+        .get(server)
+        .is_some_and(|last| now.saturating_sub(*last) < CHAR_LIST_CHECK_INTERVAL_MS)
+    {
+        return;
+    }
+    let _ = fetch_website_characters(workspace, server, creds, true).await;
+}
+
+pub async fn list_characters(app: &AppHandle) -> WebsiteCharactersView {
+    let workspace = app.state::<Workspace>();
+    let server = match require_enabled_server(&workspace) {
+        Ok((_, server)) => server,
+        Err(msg) => {
+            return WebsiteCharactersView {
+                status: "disabled".to_owned(),
+                message: Some(msg),
+                characters: Vec::new(),
+            };
+        }
+    };
+    let mut disk = load_state(&workspace);
+    disk.reset_for_server(&server);
+    let (Some(install_id), Some(token)) = (disk.install_id.clone(), disk.token.clone()) else {
+        return WebsiteCharactersView {
+            status: "unregistered".to_owned(),
+            message: Some("Connect or sync once to review characters on the website.".to_owned()),
+            characters: Vec::new(),
+        };
+    };
+    let view = match fetch_website_characters(&workspace, &server, (&install_id, &token), true)
+        .await
+    {
+        FetchCharsOutcome::Ok(characters) => WebsiteCharactersView {
+            status: "ok".to_owned(),
+            message: None,
+            characters,
+        },
+        FetchCharsOutcome::Unsupported => WebsiteCharactersView {
+            status: "unsupported".to_owned(),
+            message: Some(
+                "This website does not support reviewing or deleting characters yet.".to_owned(),
+            ),
+            characters: Vec::new(),
+        },
+        FetchCharsOutcome::Unauthorized => {
+            let (msg, _) = handle_api_error(&workspace, &server, &mut disk, ApiError::Unauthorized);
+            let mut runtime = RUNTIME.lock().unwrap_or_else(PoisonError::into_inner);
+            runtime.connected = false;
+            runtime.auth_paused = true;
+            runtime.last_error = Some(msg.clone());
+            WebsiteCharactersView {
+                status: "unauthorized".to_owned(),
+                message: Some(msg),
+                characters: Vec::new(),
+            }
+        }
+        FetchCharsOutcome::Offline(msg) => WebsiteCharactersView {
+            status: "offline".to_owned(),
+            message: Some(msg),
+            characters: Vec::new(),
+        },
+    };
+    emit_status(app);
+    view
+}
+
+pub async fn delete_character(
+    app: &AppHandle,
+    slug: String,
+    name: String,
+) -> WebsiteCharactersView {
+    let trimmed_slug = slug.trim();
+    if !is_valid_slug(trimmed_slug) {
+        return WebsiteCharactersView {
+            status: "offline".to_owned(),
+            message: Some("Invalid character slug from server.".to_owned()),
+            characters: Vec::new(),
+        };
+    }
+    let workspace = app.state::<Workspace>();
+    let server = match require_enabled_server(&workspace) {
+        Ok((_, server)) => server,
+        Err(msg) => {
+            return WebsiteCharactersView {
+                status: "disabled".to_owned(),
+                message: Some(msg),
+                characters: Vec::new(),
+            };
+        }
+    };
+    let mut disk = load_state(&workspace);
+    disk.reset_for_server(&server);
+    let (Some(install_id), Some(token)) = (disk.install_id.clone(), disk.token.clone()) else {
+        return WebsiteCharactersView {
+            status: "unregistered".to_owned(),
+            message: Some("Connect or sync once to review characters on the website.".to_owned()),
+            characters: Vec::new(),
+        };
+    };
+    let Some(client) = client_for(&server) else {
+        return WebsiteCharactersView {
+            status: "offline".to_owned(),
+            message: Some("Could not initialize HTTP client.".to_owned()),
+            characters: Vec::new(),
+        };
+    };
+    let url = format!("{server}/api/v1/installs/me/characters/{trimmed_slug}");
+    let response = match client
+        .delete(&url)
+        .timeout(REQUEST_TIMEOUT)
+        .header("x-install-id", &install_id)
+        .bearer_auth(&token)
+        .send()
+        .await
+    {
+        Ok(resp) => resp,
+        Err(err) => {
+            return WebsiteCharactersView {
+                status: "offline".to_owned(),
+                message: Some(format!("Could not reach sync server: {err}")),
+                characters: Vec::new(),
+            };
+        }
+    };
+    let status = response.status();
+    if status.is_redirection() {
+        return WebsiteCharactersView {
+            status: "offline".to_owned(),
+            message: Some("Refused redirect from sync server.".to_owned()),
+            characters: Vec::new(),
+        };
+    }
+    let code = status.as_u16();
+    let mut note_message = None;
+    if code == 404 {
+        let body = response.text().await.unwrap_or_default();
+        if parse_error_code(&body) == "character_not_found" {
+            note_message = Some(format!("{name} is already gone from the website."));
+        } else {
+            return WebsiteCharactersView {
+                status: "unsupported".to_owned(),
+                message: Some("This website does not support deleting characters yet.".to_owned()),
+                characters: Vec::new(),
+            };
+        }
+    } else if code == 405 || code == 501 {
+        return WebsiteCharactersView {
+            status: "unsupported".to_owned(),
+            message: Some("This website does not support deleting characters yet.".to_owned()),
+            characters: Vec::new(),
+        };
+    } else if code == 401 {
+        let (msg, _) = handle_api_error(&workspace, &server, &mut disk, ApiError::Unauthorized);
+        let mut runtime = RUNTIME.lock().unwrap_or_else(PoisonError::into_inner);
+        runtime.connected = false;
+        runtime.auth_paused = true;
+        runtime.last_error = Some(msg.clone());
+        drop(runtime);
+        emit_status(app);
+        return WebsiteCharactersView {
+            status: "unauthorized".to_owned(),
+            message: Some(msg),
+            characters: Vec::new(),
+        };
+    } else if code == 429 {
+        return WebsiteCharactersView {
+            status: "offline".to_owned(),
+            message: Some("Sync server rate limit reached. Try again shortly.".to_owned()),
+            characters: Vec::new(),
+        };
+    } else if !(200..300).contains(&code) {
+        return WebsiteCharactersView {
+            status: "offline".to_owned(),
+            message: Some(format!("Sync server returned HTTP {code}.")),
+            characters: Vec::new(),
+        };
+    }
+    let mut st = load_website_chars_state(&workspace);
+    if let Some(kept) = st.kept_by_server.get_mut(&server) {
+        kept.remove(&name.trim().to_ascii_lowercase());
+    }
+    if let Some(list) = st.characters_by_server.get_mut(&server) {
+        list.retain(|item| item.slug != trimmed_slug);
+    }
+    save_website_chars_state(&workspace, &st);
+    let view = match fetch_website_characters(&workspace, &server, (&install_id, &token), true)
+        .await
+    {
+        FetchCharsOutcome::Ok(characters) => WebsiteCharactersView {
+            status: "ok".to_owned(),
+            message: note_message,
+            characters,
+        },
+        FetchCharsOutcome::Unsupported => WebsiteCharactersView {
+            status: "unsupported".to_owned(),
+            message: Some(
+                "This website does not support reviewing or deleting characters yet.".to_owned(),
+            ),
+            characters: Vec::new(),
+        },
+        FetchCharsOutcome::Unauthorized => {
+            let (msg, _) = handle_api_error(&workspace, &server, &mut disk, ApiError::Unauthorized);
+            let mut runtime = RUNTIME.lock().unwrap_or_else(PoisonError::into_inner);
+            runtime.connected = false;
+            runtime.auth_paused = true;
+            runtime.last_error = Some(msg.clone());
+            WebsiteCharactersView {
+                status: "unauthorized".to_owned(),
+                message: Some(msg),
+                characters: Vec::new(),
+            }
+        }
+        FetchCharsOutcome::Offline(msg) => WebsiteCharactersView {
+            status: "offline".to_owned(),
+            message: Some(msg),
+            characters: Vec::new(),
+        },
+    };
+    emit_status(app);
+    view
+}
+
+pub fn keep_character(app: &AppHandle, name: String) -> WebsiteCharactersView {
+    let workspace = app.state::<Workspace>();
+    let cfg = workspace
+        .load_settings()
+        .map(|settings| settings.upload)
+        .unwrap_or_default();
+    let server = validate_server(&cfg.server).unwrap_or_else(|_| normalized_server(&cfg.server));
+    let mut st = load_website_chars_state(&workspace);
+    let lower = name.trim().to_ascii_lowercase();
+    if !lower.is_empty() {
+        st.kept_by_server
+            .entry(server.clone())
+            .or_default()
+            .insert(lower);
+        save_website_chars_state(&workspace, &st);
+    }
+    let characters = cached_characters(&workspace, &server).0;
+    emit_status(app);
+    WebsiteCharactersView {
+        status: "ok".to_owned(),
+        message: None,
+        characters,
+    }
+}
+
 async fn sync_internal(app: &AppHandle, force: bool) -> Result<(), String> {
     let _op = op_lock().lock().await;
     let workspace = app.state::<Workspace>();
@@ -614,6 +1096,20 @@ async fn sync_internal(app: &AppHandle, force: bool) -> Result<(), String> {
             return Err(err);
         }
     };
+    if snapshot.run.character_confidence != CharacterConfidence::Confirmed {
+        if force {
+            let msg = match snapshot.run.character_confidence {
+                CharacterConfidence::Assumed if snapshot.run.game_closed => {
+                    "Confirm your character when the game is running to resume sync."
+                }
+                CharacterConfidence::Assumed => "Confirm this character before syncing.",
+                CharacterConfidence::None => "No confirmed character to sync yet.",
+                CharacterConfidence::Confirmed => unreachable!(),
+            };
+            return Err(msg.to_owned());
+        }
+        return Ok(());
+    }
     let pob_calc = pob_engine::current_calc_summary(app);
     let payload = build_payload_with_pob(&snapshot, &cfg.groups, pob_calc.as_ref());
     let body = match serde_json::to_string(&payload) {
@@ -626,7 +1122,8 @@ async fn sync_internal(app: &AppHandle, force: bool) -> Result<(), String> {
             return Err(msg);
         }
     };
-    let hash = payload_hash(&body);
+    let running = timers_running(&workspace, &snapshot);
+    let hash = payload_stable_hash(&payload);
 
     let (mut disk, install_id, token) = match ensure_registered(&workspace, &server).await {
         Ok(ok) => ok,
@@ -646,7 +1143,21 @@ async fn sync_internal(app: &AppHandle, force: bool) -> Result<(), String> {
             return Err(err);
         }
     };
-    if !force && disk.last_payload_hash.as_deref() == Some(hash.as_str()) {
+    let unchanged = disk.last_payload_hash.as_deref() == Some(hash.as_str());
+    let timers_just_stopped = !running && disk.last_timers_running;
+    let heartbeat_elapsed = disk
+        .last_sync_ms
+        .map_or(HEARTBEAT_SYNC_INTERVAL_MS, |last| {
+            now_ms().saturating_sub(last)
+        });
+    let heartbeat_due = running && heartbeat_elapsed >= HEARTBEAT_SYNC_INTERVAL_MS;
+    if !force && unchanged && !heartbeat_due && !timers_just_stopped {
+        if running {
+            let wait_ms = HEARTBEAT_SYNC_INTERVAL_MS.saturating_sub(heartbeat_elapsed);
+            if wait_ms > 0 {
+                schedule_heartbeat(app, wait_ms);
+            }
+        }
         return Ok(());
     }
 
@@ -663,6 +1174,7 @@ async fn sync_internal(app: &AppHandle, force: bool) -> Result<(), String> {
         Ok(reply) => {
             let ts = now_ms();
             disk.last_payload_hash = Some(hash);
+            disk.last_timers_running = running;
             disk.last_sync_ms = Some(ts);
             disk.total_uploads = disk.total_uploads.saturating_add(1);
             if let Some(linked) = reply.linked {
@@ -694,15 +1206,21 @@ async fn sync_internal(app: &AppHandle, force: bool) -> Result<(), String> {
                 }
             }
 
-            let mut runtime = RUNTIME.lock().unwrap_or_else(PoisonError::into_inner);
-            runtime.connected = true;
-            runtime.auth_paused = false;
-            runtime.fail_streak = 0;
-            runtime.next_auto_sync_ms = ts + MIN_AUTO_SYNC_INTERVAL_MS;
-            runtime.last_error = None;
-            if refused_note.is_some() {
-                runtime.note = refused_note;
+            {
+                let mut runtime = RUNTIME.lock().unwrap_or_else(PoisonError::into_inner);
+                runtime.connected = true;
+                runtime.auth_paused = false;
+                runtime.fail_streak = 0;
+                runtime.next_auto_sync_ms = ts + MIN_AUTO_SYNC_INTERVAL_MS;
+                runtime.last_error = None;
+                if refused_note.is_some() {
+                    runtime.note = refused_note;
+                }
             }
+            if running {
+                schedule_heartbeat(app, HEARTBEAT_SYNC_INTERVAL_MS);
+            }
+            maybe_refresh_website_characters(&workspace, &server, (&install_id, &token)).await;
             Ok(())
         }
         Err(err) => {

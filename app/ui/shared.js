@@ -82,6 +82,20 @@ export const num = (value) => Math.round(value).toLocaleString("en-US");
 export const finite = (value) => typeof value === "number" && Number.isFinite(value);
 export const compact = (value) => (finite(value) ? new Intl.NumberFormat("en-US", { notation: "compact", maximumSignificantDigits: 3 }).format(value) : "-");
 
+export function fmtDateTime(ms, { seconds = false, logClock = false } = {}) {
+  if (!finite(ms) || ms <= 0) return "-";
+  const opts = {
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    ...(seconds ? { second: "2-digit" } : {}),
+    ...(logClock ? { timeZone: "UTC" } : {}),
+  };
+  return new Date(ms).toLocaleString(undefined, opts);
+}
+
 export function duration(secs) {
   if (!finite(secs) || secs < 0) return "-";
   const total = Math.round(secs);
@@ -848,4 +862,8 @@ export function attachDrag(container, { canDrag, reference, snapOn, onCommit }) 
   container.addEventListener("pointercancel", finish);
 
   return { isDragging: (id) => Boolean(active?.started && active.id === id) };
+}
+
+export function isOlderState(current, next) {
+  return current != null && next.sequence < current.sequence;
 }

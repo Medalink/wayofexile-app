@@ -491,8 +491,10 @@ pub fn current_generation(app: &AppHandle) -> u64 {
         .generation
 }
 
-pub fn invalidate_state(app: &AppHandle) {
-    crate::commands::clear_grade_and_bump_seq(app);
+fn invalidate_inner(app: &AppHandle, clear_grade: bool) {
+    if clear_grade {
+        crate::commands::clear_grade_and_bump_seq(app);
+    }
     let current_runtime = app.state::<Workspace>().resolved_pob_runtime();
     let engine = app.state::<PobEngine>();
     {
@@ -516,6 +518,14 @@ pub fn invalidate_state(app: &AppHandle) {
     }
     let cleared = status_from_workspace(app);
     emit_status(app, &cleared);
+}
+
+pub fn invalidate_state(app: &AppHandle) {
+    invalidate_inner(app, true);
+}
+
+pub fn invalidate_keep_grade(app: &AppHandle) {
+    invalidate_inner(app, false);
 }
 
 pub fn invalidate_and_trigger(app: &AppHandle) {

@@ -1806,22 +1806,20 @@ fn skill_step_match(step: &BuildStep, equipped_skills: &[LinkedSkillGroup]) -> O
     }
 }
 
-pub fn apply_auto_ticks(
-    game: &GameData,
-    build: &mut ActiveBuild,
-    logged_passives: &[String],
-    linked: Option<&LinkedCharacter>,
-    manual_overrides: Option<&BTreeMap<u32, bool>>,
-    unticked_step_ids: &[String],
-    current_level: Option<u8>,
-) {
+pub struct AutoTickInput<'a> {
+    pub allocated_nodes: &'a std::collections::BTreeSet<u32>,
+    pub logged_passives: &'a [String],
+    pub linked: Option<&'a LinkedCharacter>,
+    pub manual_overrides: Option<&'a BTreeMap<u32, bool>>,
+    pub unticked_step_ids: &'a [String],
+    pub current_level: Option<u8>,
+}
+
+pub fn apply_auto_ticks(game: &GameData, build: &mut ActiveBuild, input: &AutoTickInput<'_>) {
     let format = build.format;
-    let allocated: HashSet<&str> = logged_passives.iter().map(String::as_str).collect();
-    let linked_graph_ids: HashSet<u32> = linked
-        .map(|character| character.passive_graph_ids.iter().copied().collect())
-        .unwrap_or_default();
-    let unticked: HashSet<&str> = unticked_step_ids.iter().map(String::as_str).collect();
-    let level_eligible = |step_level: u8| current_level.is_some_and(|lvl| step_level <= lvl);
+    let allocated: HashSet<&str> = input.logged_passives.iter().map(String::as_str).collect();
+    let unticked: HashSet<&str> = input.unticked_step_ids.iter().map(String::as_str).collect();
+    let level_eligible = |step_level: u8| input.current_level.is_some_and(|lvl| step_level <= lvl);
     for step in &mut build.steps {
         if unticked.contains(step.id.as_str()) {
             step.auto_ticked = false;
@@ -1831,16 +1829,13 @@ pub fn apply_auto_ticks(
         match step.kind {
             StepKind::Passive => {
                 let on = if let Some(graph_id) = step.passive_graph_id {
-                    if let Some(forced) =
-                        manual_overrides.and_then(|map| map.get(&graph_id).copied())
+                    if let Some(forced) = input
+                        .manual_overrides
+                        .and_then(|map| map.get(&graph_id).copied())
                     {
                         forced
-                    } else if linked_graph_ids.contains(&graph_id) {
-                        true
                     } else {
-                        step.passive_id
-                            .as_deref()
-                            .is_some_and(|passive| allocated.contains(passive))
+                        input.allocated_nodes.contains(&graph_id)
                     }
                 } else {
                     step.passive_id
@@ -1852,7 +1847,9 @@ pub fn apply_auto_ticks(
             }
             StepKind::Skill => {
                 let reason = if level_eligible(step.level) {
-                    linked.and_then(|character| skill_step_match(step, &character.equipped_skills))
+                    input
+                        .linked
+                        .and_then(|character| skill_step_match(step, &character.equipped_skills))
                 } else {
                     None
                 };
@@ -1861,7 +1858,8 @@ pub fn apply_auto_ticks(
             }
             StepKind::Item => {
                 let reason = if level_eligible(step.level) {
-                    linked
+                    input
+                        .linked
                         .and_then(|character| {
                             grader::item_step_match(game, step, format, &character.equipped_items)
                         })

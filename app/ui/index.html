@@ -59,6 +59,7 @@
     <button class="jx-rcell jx-rcell-btn jx-charbtn" type="button" id="char-btn" data-sd-open="characters" aria-label="Choose or switch character">
       <span class="jx-sq-dot" id="char-dot" data-tone="pending" aria-hidden="true"></span>
       <b id="char-btn-name">Waiting...</b>
+      <span class="sd-badge jx-char-state" id="char-state" data-tone="accent" hidden>Assumed</span>
       <span class="jx-build-caret" aria-hidden="true">&#9662;</span>
     </button>
     <button class="jx-rcell jx-rcell-btn jx-buildbtn" type="button" id="build-btn" data-sd-open="builds">
@@ -112,7 +113,7 @@
             <h3 id="jx-char-gate-h">Select a character</h3>
             <span class="sd-badge" data-tone="pending">Waiting</span>
           </header>
-          <p class="jx-char-gate-note" id="jx-char-gate-note">Pick a known character below, or level up / run /whois &lt;name&gt; in-game to detect automatically.</p>
+          <p class="jx-char-gate-note" id="jx-char-gate-note">Choose a character below or wait for a level-up or death.</p>
           <ul class="jx-char-list" id="jx-char-gate-list"></ul>
           <form class="jx-char-add" id="jx-char-gate-add">
             <input class="sd-input" id="jx-char-gate-input" type="text" maxlength="64" autocomplete="off" spellcheck="false" placeholder="Or enter character name...">
@@ -153,6 +154,7 @@
               <div class="jx-stat-inline"><span class="jx-stat-k">Session</span><b class="jx-fact-val" id="jx-sess">-</b></div>
               <div class="jx-stat-inline"><span class="jx-stat-k">Deaths</span><span class="jx-fact-val"><b id="jx-deaths">-</b> <span class="sd-badge" id="jx-xp-lost" data-tone="danger" hidden></span></span></div>
             </div>
+            <p class="history-note" id="jx-history-note" hidden></p>
             <div class="jx-skills" id="jx-skills-row" hidden>
               <span class="jx-stat-k">Active skills</span>
               <div id="jx-inuse" class="jx-inuse"></div>
@@ -357,6 +359,7 @@
             <span class="pw-panel-meta" id="rs-overview-meta"></span>
           </header>
           <div class="st-kpis" id="rs-kpis"></div>
+          <p class="history-note" id="rs-history-note" hidden></p>
         </section>
         <section class="pw-panel" aria-labelledby="rs-session-h">
           <header class="pw-panel-head">
@@ -391,6 +394,14 @@
           </header>
           <div class="st-table-wrap" id="rs-levels-table"></div>
         </section>
+
+        <section class="pw-panel" aria-labelledby="rs-deaths-h">
+          <header class="pw-panel-head">
+            <h3 id="rs-deaths-h">Deaths</h3>
+            <span class="pw-panel-meta" id="rs-deaths-meta"></span>
+          </header>
+          <div class="st-table-wrap" id="rs-deaths-table"></div>
+        </section>
         <section class="pw-panel" aria-labelledby="rs-party-h">
           <header class="pw-panel-head">
             <h3 id="rs-party-h">Session party</h3>
@@ -419,6 +430,7 @@
             </div>
           </form>
           <p class="pw-import-status" id="gr-status" role="status" aria-live="polite" hidden></p>
+          <div class="gr-offer" id="gr-offer" hidden></div>
           <div class="gr-summary" id="gr-summary" hidden></div>
         </section>
         <div class="eq-workspace">
@@ -768,6 +780,7 @@
 
       <section class="pw-page" data-page="vetting" id="vetting" aria-label="Vetting" hidden>
         <h2 class="pw-pagetitle">Vetting</h2>
+        <p class="pw-banner" id="vt-cleanup-err" role="alert" hidden></p>
         <nav class="pw-subnav" aria-label="Vetting sections" data-subnav="vetting">
           <a href="#vetting/signals" data-sub="signals" aria-current="page">Signals</a>
           <a href="#vetting/grader" data-sub="grader">Item grader</a>
@@ -836,7 +849,7 @@
           <section class="pw-panel" aria-labelledby="st-character">
             <header class="pw-panel-head"><h3 id="st-character">Character and progress</h3></header>
             <div class="pw-stack">
-              <div class="sd-field"><span class="sd-field-label">Tracked character</span><span class="sd-status" id="st-char-status" data-tone="pending">Waiting for level-up or /whois</span></div>
+              <div class="sd-field"><span class="sd-field-label">Tracked character</span><span class="sd-status" id="st-char-status" data-tone="pending">Waiting for character</span></div>
               <div class="sd-actions">
                 <button class="sd-btn" type="button" id="st-unpin" disabled>Switch character</button>
                 <button class="sd-btn" type="button" id="st-reset">Reset local progress</button>
@@ -854,6 +867,7 @@
               <label class="sd-check"><input type="checkbox" role="switch" id="sy-enabled"> Upload run and progression data</label>
               <p class="sd-field-hint">Off by default. Chat messages, server IPs, and local file paths are never uploaded.</p>
               <div class="sd-field"><label class="sd-field-label" for="sy-server">Server URL</label><input class="sd-input" id="sy-server" type="url" autocomplete="off" spellcheck="false" placeholder="https://wayofexile.com"></div>
+              <p class="pw-sync-msg" id="sy-paused" data-tone="pending" hidden></p>
               <p class="pw-sync-msg" id="sy-error" data-tone="danger" hidden></p>
               <p class="pw-sync-msg" id="sy-note" data-tone="pending" hidden></p>
               <div class="pw-toggles" id="sy-groups"></div>
@@ -868,6 +882,15 @@
                 <code class="jx-regex-code" id="sy-code"></code>
                 <button class="sd-btn sd-btn-sm" type="button" id="sy-code-copy">Copy code</button>
               </div>
+            </div>
+          </section>
+          <section class="pw-panel" aria-labelledby="sy-chars-h">
+            <header class="pw-panel-head">
+              <div class="pw-panel-title"><h3 id="sy-chars-h">Characters on the website</h3></div>
+              <button class="sd-btn sd-btn-sm" type="button" id="sy-chars-refresh">Refresh</button>
+            </header>
+            <div class="pw-stack" id="sy-chars-body">
+              <p class="pw-empty">Open Settings while sync is enabled to review characters on the website.</p>
             </div>
           </section>
           <section class="pw-panel" aria-labelledby="sy-log-h">
@@ -957,6 +980,7 @@
       </div>
     </div>
 
+    <a class="jx-rcell jx-rcell-btn" href="#settings/sync" id="sb-sync" hidden><span id="sb-sync-notice"></span></a>
     <div class="jx-rcell jx-sb-dock">
       <div class="jx-pop-wrap">
         <button class="jx-dock-btn" type="button" id="sb-dock-log" data-tone="pending" aria-label="Open parsed log" aria-describedby="sb-log-card">
@@ -1045,7 +1069,7 @@
     </section>
     <h3 class="jx-h">Known characters</h3>
     <ul class="pw-builds" id="chars-list"></ul>
-    <p class="sd-field-hint" id="chars-empty" hidden>No characters detected yet. Level up or run /whois &lt;name&gt; in-game, link a poe.ninja character, or add one above.</p>
+    <p class="sd-field-hint" id="chars-empty" hidden>No characters detected yet. Enter a name above or link a poe.ninja character.</p>
   </div>
   <div class="sd-dialog-foot"><button class="sd-btn sd-btn-ghost" type="button" data-sd-close>Close</button></div>
 </dialog>

@@ -1,4 +1,4 @@
-import { WIDGETS, MOMENT_WIDGETS, h, finite, ignoresClicks, tips, errorText, stepLists, pobImpactSummary, tauriInvoke, tauriListen, indexGame, withWidget, createWidgetNode, fillWidget, placeWidgetNode, attachDrag, applyOverlayStyle } from "./shared.js";
+import { isOlderState, WIDGETS, MOMENT_WIDGETS, h, finite, ignoresClicks, tips, errorText, stepLists, pobImpactSummary, tauriInvoke, tauriListen, indexGame, withWidget, createWidgetNode, fillWidget, placeWidgetNode, attachDrag, applyOverlayStyle } from "./shared.js";
 import { loadTreeModel, treeSpriteUrl } from "./tree-loader.js";
 import { classIndexFor, ascendancyIdFor, attributeChoices, choiceName, nodeView } from "./tree-model.js";
 import { nextPassiveRoute, passiveChain, planLevels } from "./tree-route.js";
@@ -433,7 +433,7 @@ function render() {
   if (!cfg) return;
   const shownWindow = effectiveVisible();
   document.body.hidden = !shownWindow;
-  if (!shownWindow || cfg.widgets?.item?.enabled) hideToast();
+  if (!shownWindow || (toastKind === "item" && cfg.widgets?.item?.enabled)) hideToast();
   for (const id of MOMENT_WIDGETS) {
     if (moments[id] && !(shownWindow && cfg.widgets?.[id]?.enabled)) {
       if (id === "bonus" && !shownWindow && cfg.widgets?.bonus?.enabled && snap) {
@@ -486,6 +486,7 @@ document.getElementById("lock-btn").addEventListener("click", async () => {
 
 async function boot() {
   await tauriListen("wayofexile:state", (next) => {
+    if (isOlderState(snap, next)) return;
     snap = next;
     applyCfg(next.overlay);
     if (!next.lastGradedItem && toastKind === "item") hideToast();
@@ -499,7 +500,13 @@ async function boot() {
   await tauriListen("wayofexile:item-graded", (grade) => {
     if (snap) snap = { ...snap, lastGradedItem: grade };
     render();
+    if (toastKind === "status") hideToast();
     showItemToast(grade);
+  });
+  await tauriListen("wayofexile:grade-status", (payload) => {
+    if (payload?.reason === "failed" && payload?.message) {
+      showStatusToast(payload.message);
+    }
   });
   await tauriListen("wayofexile:overlay-cursor", trackCursor);
   document.addEventListener("mousemove", (event) => trackCursor({ x: event.clientX, y: event.clientY }));
@@ -510,12 +517,12 @@ async function boot() {
   try {
     const [data, state] = await Promise.all([tauriInvoke("get_game_data"), tauriInvoke("app_state")]);
     game = indexGame(data);
-    snap = state;
-    applyCfg(state.overlay);
-    levelSeen ??= { name: state.run?.characterName ?? null, level: state.run?.level };
-    areaSeen ??= { name: state.run?.characterName ?? null, areaId: state.run?.areaId ?? null };
+    if (!isOlderState(snap, state)) snap = state;
+    applyCfg(snap.overlay);
+    levelSeen ??= { name: snap.run?.characterName ?? null, level: snap.run?.level };
+    areaSeen ??= { name: snap.run?.characterName ?? null, areaId: snap.run?.areaId ?? null };
     render();
-    if (passiveEnabled(state)) loadTreeModel();
+    if (passiveEnabled(snap)) loadTreeModel();
   } catch (err) {
     report("startup", err);
   }

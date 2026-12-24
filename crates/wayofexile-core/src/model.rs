@@ -212,6 +212,8 @@ pub enum LogEventKind {
     },
     WindowFocus {
         focused: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        closed: bool,
     },
     LevelUp {
         name: String,
@@ -446,12 +448,112 @@ pub struct RunStats {
     pub act_splits: Vec<ActSplit>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CharacterConfidence {
+    Confirmed,
+    Assumed,
+    #[default]
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DeathCause {
+    Physical,
+    Fire,
+    Cold,
+    Lightning,
+    Chaos,
+    Unsure,
+}
+
+impl DeathCause {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "physical" => Some(Self::Physical),
+            "fire" => Some(Self::Fire),
+            "cold" => Some(Self::Cold),
+            "lightning" => Some(Self::Lightning),
+            "chaos" => Some(Self::Chaos),
+            "unsure" => Some(Self::Unsure),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Physical => "physical",
+            Self::Fire => "fire",
+            Self::Cold => "cold",
+            Self::Lightning => "lightning",
+            Self::Chaos => "chaos",
+            Self::Unsure => "unsure",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeathEntry {
+    pub ts_ms: i64,
+    #[serde(default)]
+    pub occurrence: u32,
+    pub ts: String,
+    pub level: Option<u8>,
+    pub area_id: Option<String>,
+    pub area_name: Option<String>,
+    pub area_level: Option<u8>,
+    pub secs_in_area: u64,
+    pub secs_since_prev_death: Option<u64>,
+    pub xp_lost: u64,
+    pub xp_lost_pct: u32,
+    pub cause: Option<DeathCause>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotOffer {
+    pub path: String,
+    pub saved_ts_ms: i64,
+    pub level: u8,
+    #[serde(default)]
+    pub size: u64,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HistoryAmounts {
+    pub sessions: u32,
+    pub seconds: u64,
+    pub maps: u32,
+    pub areas: usize,
+    pub deaths: usize,
+    pub passives: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunState {
     pub has_real_events: bool,
     #[serde(default)]
     pub detected_in_session: bool,
+    #[serde(default)]
+    pub character_confidence: CharacterConfidence,
+    #[serde(default)]
+    pub owner_reason: crate::session_owner::OwnerReason,
+    #[serde(default)]
+    pub game_closed: bool,
+    #[serde(default)]
+    pub atlas_uncertain: bool,
+    #[serde(default)]
+    pub unclear_history: HistoryAmounts,
+    #[serde(default)]
+    pub possible_history: HistoryAmounts,
+    #[serde(default)]
+    pub unclear_atlas_counts: BTreeMap<String, u32>,
+    #[serde(default)]
+    pub atlas_key: String,
     #[serde(default)]
     pub latest_session_ts_ms: i64,
     pub patch: Option<String>,
@@ -492,6 +594,12 @@ pub struct RunState {
     pub xp_lost_pct_level: u32,
     #[serde(default)]
     pub death_xp_penalty_pct: u8,
+    #[serde(default)]
+    pub death_log: Vec<DeathEntry>,
+    #[serde(default)]
+    pub death_causes: BTreeMap<String, u32>,
+    #[serde(default)]
+    pub snapshot_offer: Option<SnapshotOffer>,
     pub level_times: Vec<LevelTime>,
     pub build_loaded_name: Option<String>,
     pub filter_loaded_id: Option<String>,
@@ -706,6 +814,8 @@ pub struct LinkedCharacter {
     pub ascendancy: String,
     pub level: u8,
     pub fetched_ts_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
     #[serde(default)]
     pub passive_graph_ids: Vec<u32>,
     #[serde(default)]
@@ -794,6 +904,8 @@ pub struct LootFilterReport {
 #[serde(rename_all = "camelCase", default)]
 pub struct CharacterProfile {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_in_journal_ms: Option<i64>,
     pub class_name: Option<String>,
     pub ascendancy: Option<String>,
     pub level: Option<u8>,
@@ -806,6 +918,16 @@ pub struct CharacterProfile {
     pub atlas_overrides: BTreeMap<String, u32>,
     pub manual_level_override: Option<u8>,
     pub manual_level_set_ms: Option<i64>,
+}
+
+impl CharacterProfile {
+    pub(crate) fn has_saved_choices(&self) -> bool {
+        self.selected_build_id.is_some()
+            || !self.ticked_step_ids.is_empty()
+            || self.atlas_counts.values().any(|&v| v > 0)
+            || !self.atlas_overrides.is_empty()
+            || self.manual_level_override.is_some()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -904,6 +1026,13 @@ pub struct GuildSummary {
     pub synced_ts_ms: Option<i64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CharacterPick {
+    pub ts_ms: i64,
+    pub name: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ProgressState {
@@ -911,7 +1040,15 @@ pub struct ProgressState {
     pub selected_build_id: Option<String>,
     pub pinned_character: Option<String>,
     pub selected_character_session_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub character_picks: Vec<CharacterPick>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub league_atlas: BTreeMap<String, BTreeMap<String, u32>>,
+    #[serde(default)]
+    pub waiting_for_character: bool,
     pub characters: BTreeMap<String, CharacterProfile>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub picked_characters: std::collections::BTreeSet<String>,
     pub hidden_characters: std::collections::BTreeSet<String>,
     pub ticked_step_ids: Vec<String>,
     #[serde(default)]
@@ -1346,9 +1483,13 @@ pub struct VettingSignal {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VettingReport {
+    #[serde(default)]
+    pub redacted: bool,
     pub patch: Option<String>,
     pub signals: Vec<VettingSignal>,
     pub unmatched_system_lines: Vec<UnmatchedLine>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup_error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1417,9 +1558,26 @@ pub struct ScreenSize {
     pub height: f64,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PassiveDelta {
+    pub added: Vec<u32>,
+    pub removed: Vec<u32>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PassiveChanges {
+    pub added: Vec<u32>,
+    pub removed: Vec<u32>,
+    pub since_ts_ms: Option<i64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSnapshot {
+    pub sequence: u64,
+    pub character_candidates: Vec<String>,
     pub settings: Settings,
     pub health: HealthInfo,
     pub run: RunState,
@@ -1446,6 +1604,8 @@ pub struct AppSnapshot {
     pub allocated_passive_graph_ids: Vec<u32>,
     #[serde(default)]
     pub allocated_passive_weapon_sets: BTreeMap<u32, u8>,
+    #[serde(default)]
+    pub passive_changes: PassiveChanges,
     #[serde(default)]
     pub manual_passive_count: u32,
     #[serde(default)]

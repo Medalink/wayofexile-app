@@ -1,5 +1,6 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use fleet_updater::Track;
 use serde::Serialize;
@@ -10,15 +11,69 @@ use wayofexile_core::model::{
     AppSnapshot, BuildSummary, DiscoveredPaths, ItemGrade, LootFilterReport, OverlayConfig,
     PobCalcOptions, PobEngineStatus, PobItemImpact, SettingsPatch, UpdaterStatus,
 };
-use wayofexile_core::upload::{UploadStatusView, validate_server};
+use wayofexile_core::upload::{UploadStatusView, WebsiteCharactersView, validate_server};
 use wayofexile_core::{GameData, Workspace};
 
 use crate::build_import::{self, ImportBuildResult};
 use crate::state::{apply_overlay_now, publish, snapshot, text};
 use crate::{clipboard, hotkey, overlay, pob_engine, social, updater, upload, watch};
 
+struct LastCompare {
+    raw: String,
+    captured_at_ms: i64,
+    pending: bool,
+}
+
+pub struct PobEnrichment {
+    pub grade: Option<ItemGrade>,
+    pub failed: bool,
+}
+
 static GRADE_SEQ: AtomicU64 = AtomicU64::new(0);
 static GRADE_COMMIT_LOCK: Mutex<()> = Mutex::new(());
+static LAST_COMPARE_RAW: Mutex<Option<LastCompare>> = Mutex::new(None);
+
+fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| i64::try_from(elapsed.as_millis()).ok())
+        .unwrap_or(0)
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GradeStatusEvent {
+    pub reason: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
+pub fn emit_grade_status(app: &AppHandle, reason: &'static str, message: Option<String>) {
+    let _ = app.emit(
+        "wayofexile:grade-status",
+        &GradeStatusEvent { reason, message },
+    );
+}
+
+pub fn remember_compare_raw(raw: &str) {
+    *LAST_COMPARE_RAW
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(LastCompare {
+        raw: raw.to_owned(),
+        captured_at_ms: now_epoch_ms(),
+        pending: true,
+    });
+}
+
+pub fn format_pob_compare_error(err: &str) -> String {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("timed out") || lower.contains("timeout") {
+        "PoB2 comparison timed out. Wait for the engine to finish and try again.".to_owned()
+    } else {
+        "PoB2 could not compare this item. Try again or recalculate in Equipment.".to_owned()
+    }
+}
 
 pub fn next_grade_seq() -> u64 {
     GRADE_SEQ.fetch_add(1, Ordering::AcqRel) + 1
@@ -33,7 +88,46 @@ pub fn clear_grade_and_bump_seq(app: &AppHandle) {
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
     GRADE_SEQ.fetch_add(1, Ordering::AcqRel);
+    *LAST_COMPARE_RAW
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = None;
     let _ = app.state::<Workspace>().clear_last_graded_item();
+}
+
+pub fn recompare_last_item(app: &AppHandle, had_verdict_on_screen: bool) {
+    let last = {
+        let guard = LAST_COMPARE_RAW
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        guard
+            .as_ref()
+            .map(|entry| (entry.raw.clone(), entry.captured_at_ms, entry.pending))
+    };
+    let Some((raw, captured_at_ms, pending)) = last else {
+        return;
+    };
+    if !pending && !had_verdict_on_screen {
+        return;
+    }
+    if captured_at_ms <= 0 || !pob_engine::is_ready_for_compare(app) {
+        return;
+    }
+    let handle = app.clone();
+    let seq = next_grade_seq();
+    let pob_gen = pob_engine::current_generation(app);
+    let _ = std::thread::Builder::new()
+        .name("pob-recompare".to_owned())
+        .spawn(move || {
+            if !is_grade_seq_current(seq) || pob_engine::current_generation(&handle) != pob_gen {
+                return;
+            }
+            let workspace = handle.state::<Workspace>();
+            let heuristic = workspace.grade_item_only(&raw).ok().flatten();
+            let enriched = apply_pob_enrichment(&handle, &raw, heuristic);
+            if let Some(ref grade) = enriched.grade {
+                let _ = commit_grade_if_current(&handle, seq, pob_gen, grade, pending);
+            }
+        });
 }
 
 pub fn commit_grade_if_current(
@@ -41,6 +135,7 @@ pub fn commit_grade_if_current(
     seq: u64,
     pob_gen: u64,
     grade: &ItemGrade,
+    emit_toast: bool,
 ) -> Result<bool, String> {
     let guard = GRADE_COMMIT_LOCK
         .lock()
@@ -48,11 +143,22 @@ pub fn commit_grade_if_current(
     if GRADE_SEQ.load(Ordering::Acquire) != seq || pob_engine::current_generation(app) != pob_gen {
         return Ok(false);
     }
+    if let Some(entry) = LAST_COMPARE_RAW
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_mut()
+    {
+        entry.pending = false;
+    }
     app.state::<Workspace>()
         .save_last_graded_item(grade)
         .map_err(text)?;
     drop(guard);
-    publish_grade(app, grade)?;
+    if emit_toast {
+        publish_grade(app, grade)?;
+    } else {
+        publish(app)?;
+    }
     Ok(true)
 }
 
@@ -79,40 +185,73 @@ pub fn apply_pob_enrichment(
     app: &AppHandle,
     raw: &str,
     mut grade: Option<ItemGrade>,
-) -> Option<ItemGrade> {
+) -> PobEnrichment {
     if !pob_engine::is_ready_for_compare(app) {
-        return grade;
+        return PobEnrichment {
+            grade,
+            failed: false,
+        };
     }
     match pob_engine::compare_item(app, raw) {
-        Ok(Some(impact)) => match grade.take() {
-            Some(mut existing) => {
-                existing.verdict = impact.verdict;
-                existing.pob_impact = Some(impact);
-                existing.pob_note = None;
-                Some(existing)
+        Ok(Some(impact)) => {
+            let enriched = match grade.take() {
+                Some(mut existing) => {
+                    existing.verdict = impact.verdict;
+                    existing.pob_impact = Some(impact);
+                    existing.pob_note = None;
+                    Some(existing)
+                }
+                None => grader::parse_item(raw).map(|item| ItemGrade {
+                    name: item.name,
+                    base: item.base,
+                    item_class: item.item_class,
+                    rarity: item.rarity,
+                    item_level: item.item_level,
+                    slot: impact.slot.clone(),
+                    score_pct: 0,
+                    verdict: impact.verdict,
+                    matched_mods: Vec::new(),
+                    pob_impact: Some(impact),
+                    pob_note: None,
+                }),
+            };
+            PobEnrichment {
+                grade: enriched,
+                failed: false,
             }
-            None => grader::parse_item(raw).map(|item| ItemGrade {
-                name: item.name,
-                base: item.base,
-                item_class: item.item_class,
-                rarity: item.rarity,
-                item_level: item.item_level,
-                slot: impact.slot.clone(),
-                score_pct: 0,
-                verdict: impact.verdict,
-                matched_mods: Vec::new(),
-                pob_impact: Some(impact),
-                pob_note: None,
-            }),
+        }
+        Ok(None) => PobEnrichment {
+            grade,
+            failed: false,
         },
-        Ok(None) => grade,
         Err(err) => {
-            if !err.contains("superseded")
-                && let Some(ref mut existing) = grade
-            {
-                existing.pob_note = Some(format!("PoB2 compare unavailable: {err}"));
+            if err.contains("superseded") {
+                return PobEnrichment {
+                    grade,
+                    failed: false,
+                };
             }
-            grade
+            let _ = std::io::Write::write_fmt(
+                &mut std::io::stderr(),
+                format_args!("PoB2 compare failed: {err}\n"),
+            );
+            let note = format_pob_compare_error(&err);
+            match grade.as_mut() {
+                Some(existing) => {
+                    existing.pob_note = Some(note);
+                    PobEnrichment {
+                        grade,
+                        failed: false,
+                    }
+                }
+                None => {
+                    emit_grade_status(app, "failed", Some(note));
+                    PobEnrichment {
+                        grade: None,
+                        failed: true,
+                    }
+                }
+            }
         }
     }
 }
@@ -123,18 +262,58 @@ pub fn publish_grade(app: &AppHandle, grade: &ItemGrade) -> Result<(), String> {
     Ok(())
 }
 
+pub fn empty_grade_reason(workspace: &Workspace, pob_ready: bool) -> &'static str {
+    if pob_ready {
+        "non-gear"
+    } else if workspace.active_build().ok().flatten().is_some() {
+        "guide-no-slot"
+    } else {
+        "needs-source"
+    }
+}
+
 pub fn grade_and_publish(app: &AppHandle, raw: &str) -> Result<Option<ItemGrade>, String> {
-    let seq = next_grade_seq();
-    let pob_gen = pob_engine::current_generation(app);
-    let workspace = app.state::<Workspace>();
-    let heuristic = workspace.grade_item_only(raw).map_err(text)?;
-    let grade = apply_pob_enrichment(app, raw, heuristic);
-    if let Some(ref g) = grade
-        && !commit_grade_if_current(app, seq, pob_gen, g)?
-    {
+    let Some(parsed) = grader::parse_item(raw) else {
+        clear_grade_and_bump_seq(app);
+        emit_grade_status(app, "not-item", None);
+        let _ = publish(app);
+        return Ok(None);
+    };
+    if !grader::is_gradable_gear(&parsed.item_class) {
+        clear_grade_and_bump_seq(app);
+        emit_grade_status(app, "non-gear", None);
+        let _ = publish(app);
         return Ok(None);
     }
-    Ok(grade)
+    let seq = next_grade_seq();
+    let pob_gen = pob_engine::current_generation(app);
+    remember_compare_raw(raw);
+    let workspace = app.state::<Workspace>();
+    let heuristic = workspace.grade_item_only(raw).map_err(text)?;
+    let pob_ready = pob_engine::is_ready_for_compare(app);
+    let enriched = apply_pob_enrichment(app, raw, heuristic);
+    match enriched.grade {
+        Some(ref g) => {
+            if !commit_grade_if_current(app, seq, pob_gen, g, true)? {
+                emit_grade_status(app, "superseded", None);
+                return Ok(None);
+            }
+            Ok(enriched.grade)
+        }
+        None => {
+            if is_grade_seq_current(seq) && pob_engine::current_generation(app) == pob_gen {
+                clear_grade_and_bump_seq(app);
+                if !enriched.failed {
+                    let reason = empty_grade_reason(&workspace, pob_ready);
+                    emit_grade_status(app, reason, None);
+                }
+                let _ = publish(app);
+            } else {
+                emit_grade_status(app, "superseded", None);
+            }
+            Ok(None)
+        }
+    }
 }
 
 fn apply_overlay(app: &AppHandle, config: OverlayConfig) -> Result<OverlayConfig, String> {
@@ -322,6 +501,20 @@ pub fn toggle_campaign_bonus(
 }
 
 #[tauri::command(async)]
+pub fn tag_death(
+    app: AppHandle,
+    state: State<'_, Workspace>,
+    ts_ms: i64,
+    occurrence: Option<u32>,
+    cause: Option<String>,
+) -> Result<AppSnapshot, String> {
+    publish_after(
+        &app,
+        state.tag_death_at(ts_ms, occurrence.unwrap_or(0), cause.as_deref()),
+    )
+}
+
+#[tauri::command(async)]
 pub fn set_atlas(
     app: AppHandle,
     state: State<'_, Workspace>,
@@ -398,7 +591,12 @@ pub fn grade_item_text(app: AppHandle, raw: String) -> Result<Option<ItemGrade>,
 pub fn grade_clipboard(app: AppHandle) -> Result<Option<ItemGrade>, String> {
     match clipboard::read_text() {
         Some(raw) => grade_and_publish(&app, &raw),
-        None => Ok(None),
+        None => {
+            clear_grade_and_bump_seq(&app);
+            emit_grade_status(&app, "not-item", None);
+            let _ = publish(&app);
+            Ok(None)
+        }
     }
 }
 
@@ -502,6 +700,25 @@ pub async fn upload_unlink(app: AppHandle) -> Result<UploadStatusView, String> {
     upload::unlink(&app).await
 }
 
+#[tauri::command]
+pub async fn upload_list_characters(app: AppHandle) -> WebsiteCharactersView {
+    upload::list_characters(&app).await
+}
+
+#[tauri::command]
+pub async fn upload_delete_character(
+    app: AppHandle,
+    slug: String,
+    name: String,
+) -> WebsiteCharactersView {
+    upload::delete_character(&app, slug, name).await
+}
+
+#[tauri::command(async)]
+pub fn upload_keep_character(app: AppHandle, name: String) -> WebsiteCharactersView {
+    upload::keep_character(&app, name)
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WriteFilterResult {
@@ -553,6 +770,24 @@ pub fn unlink_poeninja_character(
     state: State<'_, Workspace>,
 ) -> Result<AppSnapshot, String> {
     finish_context_change(&app, state.unlink_poeninja_character())
+}
+
+#[tauri::command(async)]
+pub fn accept_snapshot_offer(
+    app: AppHandle,
+    state: State<'_, Workspace>,
+) -> Result<AppSnapshot, String> {
+    let char_key = state.active_character_key().ok();
+    let offer_level = state
+        .run_state()
+        .ok()
+        .and_then(|run| run.snapshot_offer.map(|offer| offer.level))
+        .unwrap_or(0);
+    let prev_baseline = char_key.as_deref().map(|key| (key.to_owned(), offer_level));
+    if let Some((key, level)) = prev_baseline {
+        build_import::record_accepted_snapshot(&state, &key, level);
+    }
+    finish_context_change(&app, state.accept_snapshot_offer())
 }
 
 #[tauri::command(async)]

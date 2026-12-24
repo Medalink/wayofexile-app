@@ -16,6 +16,7 @@ pub fn is_active() -> bool {
 struct LogMark {
     path: PathBuf,
     len: u64,
+    modified: Option<std::time::SystemTime>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -38,12 +39,16 @@ fn sync(app: &AppHandle, mark: &mut Option<LogMark>, force: bool) {
         && let Ok(meta) = fs::metadata(&path)
     {
         let len = meta.len();
-        if mark
-            .as_ref()
-            .is_none_or(|known| known.path != path || known.len != len)
-            && let Ok(report) = workspace.ingest_now()
+        let modified = meta.modified().ok();
+        if mark.as_ref().is_none_or(|known| {
+            known.path != path || known.len != len || known.modified != modified
+        }) && let Ok(report) = workspace.ingest_now()
         {
-            *mark = Some(LogMark { path, len });
+            *mark = Some(LogMark {
+                path,
+                len,
+                modified,
+            });
             if report.reset || report.lines_read > 0 {
                 changed = true;
             }
@@ -62,9 +67,18 @@ fn sync(app: &AppHandle, mark: &mut Option<LogMark>, force: bool) {
         }
         if let Ok(snapshot) = published
             && let Some(level) = snapshot.run.level
+            && snapshot.run.character_confidence
+                == wayofexile_core::model::CharacterConfidence::Confirmed
             && snapshot.linked_poeninja_url.is_some()
         {
-            build_import::maybe_refresh_linked_on_level_up(app, level);
+            let in_safe = snapshot.run.in_town
+                || snapshot
+                    .run
+                    .area_id
+                    .as_deref()
+                    .is_some_and(|id| id.contains("Hideout"));
+            let in_map = snapshot.run.map_runs.iter().any(|run| run.active) && !in_safe;
+            build_import::maybe_refresh_linked_on_level_up(app, level, in_safe, in_map);
         }
     }
 }

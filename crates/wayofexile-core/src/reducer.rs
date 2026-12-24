@@ -5,20 +5,24 @@ use crate::game_data::{GameData, Stop, safe_band, xp_penalty_pct};
 use crate::import::{self, ImportSource};
 use crate::model::{
     ActSplit, AreaDeathSummary, AscensionTrial, CampaignBonus, CampaignBonusStatus,
-    CharacterProfile, ChatChannel, ChatCommandKind, ChatMessage, LevelSource, LevelTime,
-    LinkedCharacter, LogEvent, LogEventKind, MapRun, PartyMember, ProgressState, RecentLogLine,
-    RunState, RunStats, UnmatchedLine, VettingReport, VettingSignal,
+    CharacterConfidence, CharacterProfile, ChatChannel, ChatCommandKind, ChatMessage, DeathCause,
+    DeathEntry, HistoryAmounts, LevelSource, LevelTime, LinkedCharacter, LogEvent, LogEventKind,
+    MapRun, PartyMember, ProgressState, RecentLogLine, RunState, RunStats, UnmatchedLine,
+    VettingReport, VettingSignal,
+};
+use crate::session_owner::{
+    self, CHARACTER_SELECT_AREA, FIRST_CAMPAIGN_AREA, PAST_ACT_ONE_LEVEL, ResolveInput,
+    STALE_TAIL_MS, SessionOwner, area_matches, is_campaign_area_id, is_session_boundary,
 };
 
-const STALE_TAIL_MS: i64 = 30 * 60 * 1000;
 const MAX_RECENT_LINES: usize = 60;
 const MAX_CHAT_MESSAGES: usize = 200;
 const MAX_CHAT_LINKS: usize = 3;
 const MAX_MAP_RUNS: usize = 50;
+const MAX_DEATH_LOG: usize = 200;
 const RATE_WINDOW_LEVELS: usize = 3;
 const MAX_REPORT_UNMATCHED: usize = 200;
 const MAX_LEVEL: u8 = 100;
-const CHARACTER_SELECT_AREA: &str = "CharacterSelect";
 const BARE_CHAT_LINK_PREFIXES: [&str; 8] = [
     "pobb.in/",
     "www.pobb.in/",
@@ -86,7 +90,7 @@ pub fn signal_of(kind: &LogEventKind) -> (&'static str, Option<String>) {
             "filter_loaded",
             Some(if *ok { "ok" } else { "failed" }.to_owned()),
         ),
-        LogEventKind::WindowFocus { focused } => (
+        LogEventKind::WindowFocus { focused, .. } => (
             "window_focus",
             Some(if *focused { "focused" } else { "unfocused" }.to_owned()),
         ),
@@ -183,7 +187,7 @@ pub fn describe(kind: &LogEventKind) -> (&'static str, String) {
             "filter",
             format!("Filter {id} {}", if *ok { "reloaded" } else { "failed" }),
         ),
-        LogEventKind::WindowFocus { focused } => (
+        LogEventKind::WindowFocus { focused, .. } => (
             "focus",
             if *focused {
                 "Gained focus"
@@ -223,7 +227,9 @@ pub fn describe(kind: &LogEventKind) -> (&'static str, String) {
 }
 
 struct DeathRecord {
-    name: String,
+    ts_ms: i64,
+    occurrence: u32,
+    ts: String,
     level: Option<u8>,
     penalty_pct: u8,
     session_id: u32,
@@ -231,8 +237,11 @@ struct DeathRecord {
     level_active_ms: i64,
     total_active_ms_at_death: i64,
     map_seq: Option<u32>,
+    area_id: Option<String>,
     area_name: Option<String>,
+    area_level: Option<u8>,
     area_part: Option<String>,
+    secs_in_area: u64,
 }
 
 #[derive(Default)]
@@ -252,7 +261,6 @@ struct SessionStats {
 }
 
 struct CompletedMapSummary {
-    seq: u32,
     secs: u64,
     tier: u8,
     portals: u32,
@@ -306,18 +314,6 @@ fn compute_map_rollups(maps: &[CompletedMapSummary]) -> MapRollups {
 }
 
 #[derive(Default)]
-struct PendingSessionCharStats {
-    active_ms: i64,
-    act_active_ms: HashMap<String, i64>,
-    session_id: Option<u32>,
-    kills: Option<u64>,
-    played_text: Option<String>,
-    completed_maps: Vec<(u32, MapRun)>,
-    visited_map_tiers: HashSet<u8>,
-    auto_atlas_counts: BTreeMap<String, u32>,
-}
-
-#[derive(Default)]
 struct CharStats {
     league: Option<String>,
     kills: Option<u64>,
@@ -328,7 +324,6 @@ struct CharStats {
     act_active_ms: HashMap<String, i64>,
     completed_map_summaries: Vec<CompletedMapSummary>,
     visited_map_tiers: HashSet<u8>,
-    auto_atlas_counts: BTreeMap<String, u32>,
 }
 
 struct LevelRecord {
@@ -405,28 +400,18 @@ fn stop_grants(stop: &Stop, bonus: &str) -> bool {
         })
 }
 
-fn is_campaign_area_id(area_id: &str) -> bool {
-    area_id
-        .strip_prefix(['G', 'P'])
-        .and_then(|rest| rest.split_once('_'))
-        .is_some_and(|(act, _)| !act.is_empty() && act.bytes().all(|b| b.is_ascii_digit()))
-}
-
 fn map_tier(area_level: u8) -> u8 {
     area_level.saturating_sub(64).clamp(1, 16)
 }
 
 struct Machine<'a> {
     game: &'a GameData,
-    pinned: Option<String>,
-    identified: bool,
-    detected_in_session: bool,
-    latest_session_ts_ms: i64,
-    foreign_seen: bool,
-    active_is_foreign: bool,
+    target: Option<String>,
+    other_players: &'a HashSet<String>,
+    target_past_act_one: bool,
+    entered_g1_1_past_act_one: bool,
     any_event: bool,
     patch: Option<String>,
-    character: Option<String>,
     class: Option<String>,
     trial_since_class: bool,
     level: Option<u8>,
@@ -434,8 +419,8 @@ struct Machine<'a> {
     level_start_certain: bool,
     own_levelups: u32,
     last_own_levelup_ts: Option<i64>,
-    pending_reset: bool,
     focused: bool,
+    closed: bool,
     prev_ts: Option<i64>,
     last_ts: i64,
     marker_active_ms: i64,
@@ -446,9 +431,6 @@ struct Machine<'a> {
     area_level: Option<u8>,
     scene_name: Option<String>,
     visited: Vec<String>,
-    session_visits: Vec<String>,
-    session_own: bool,
-    session_foreign: bool,
     party: Vec<PartyMember>,
     chat_messages: VecDeque<ChatMessage>,
     load_secs: f64,
@@ -460,15 +442,16 @@ struct Machine<'a> {
     level_epoch: u32,
     next_map_seq: u32,
     death_records: Vec<DeathRecord>,
+    death_counts_by_ts: HashMap<i64, u32>,
     records: Vec<LevelRecord>,
     rewards: Vec<String>,
     auto_bonuses: HashSet<String>,
     active_map: Option<ActiveMap>,
     completed_maps: VecDeque<(u32, MapRun)>,
     session_stats: SessionStats,
-    pending_char_stats: PendingSessionCharStats,
     char_stats: CharStats,
     passives: Vec<String>,
+    attributed_passive_ops: Vec<(i64, String, bool)>,
     build_loaded: Option<String>,
     filter_id: Option<String>,
     filter_ok: Option<bool>,
@@ -476,17 +459,18 @@ struct Machine<'a> {
 }
 
 impl<'a> Machine<'a> {
-    fn new(game: &'a GameData, pinned: Option<&str>) -> Self {
-        let pinned = pinned.map(str::to_owned);
+    fn new(
+        game: &'a GameData,
+        target: Option<String>,
+        other_players: &'a HashSet<String>,
+        target_past_act_one: bool,
+    ) -> Self {
         Self {
             game,
-            character: pinned.clone(),
-            pinned,
-            identified: false,
-            detected_in_session: false,
-            latest_session_ts_ms: 0,
-            foreign_seen: false,
-            active_is_foreign: false,
+            target,
+            other_players,
+            target_past_act_one,
+            entered_g1_1_past_act_one: false,
             any_event: false,
             patch: None,
             class: None,
@@ -496,8 +480,8 @@ impl<'a> Machine<'a> {
             level_start_certain: false,
             own_levelups: 0,
             last_own_levelup_ts: None,
-            pending_reset: false,
             focused: true,
+            closed: false,
             prev_ts: None,
             last_ts: 0,
             marker_active_ms: 0,
@@ -508,9 +492,6 @@ impl<'a> Machine<'a> {
             area_level: None,
             scene_name: None,
             visited: Vec::new(),
-            session_visits: Vec::new(),
-            session_own: false,
-            session_foreign: false,
             party: Vec::new(),
             chat_messages: VecDeque::new(),
             load_secs: 0.0,
@@ -522,15 +503,16 @@ impl<'a> Machine<'a> {
             level_epoch: 0,
             next_map_seq: 0,
             death_records: Vec::new(),
+            death_counts_by_ts: HashMap::new(),
             records: Vec::new(),
             rewards: Vec::new(),
             auto_bonuses: HashSet::new(),
             active_map: None,
             completed_maps: VecDeque::new(),
             session_stats: SessionStats::default(),
-            pending_char_stats: PendingSessionCharStats::default(),
             char_stats: CharStats::default(),
             passives: Vec::new(),
+            attributed_passive_ops: Vec::new(),
             build_loaded: None,
             filter_id: None,
             filter_ok: None,
@@ -544,14 +526,8 @@ impl<'a> Machine<'a> {
             || id.contains("Hideout")
     }
 
-    fn pending_stats_active(&self) -> bool {
-        self.pinned.is_some() && !self.session_own
-    }
-
     fn count_session(&mut self) {
-        if self.pending_stats_active() {
-            self.pending_char_stats.session_id = Some(self.session_id);
-        } else if self.char_stats.last_session_counted != Some(self.session_id) {
+        if self.char_stats.last_session_counted != Some(self.session_id) {
             self.char_stats.last_session_counted = Some(self.session_id);
             self.char_stats.session_count = self.char_stats.session_count.saturating_add(1);
         }
@@ -560,17 +536,13 @@ impl<'a> Machine<'a> {
     fn advance(&mut self, ts_ms: i64) {
         if let Some(prev) = self.prev_ts {
             let elapsed = (ts_ms - prev).max(0);
+            let elapsed = if elapsed > STALE_TAIL_MS { 0 } else { elapsed };
             if self.focused {
-                let pending = self.pending_stats_active();
                 self.marker_active_ms += elapsed;
                 self.level_active_ms += elapsed;
                 self.session_active_ms += elapsed;
                 self.area_active_ms += elapsed;
-                if pending {
-                    self.pending_char_stats.active_ms += elapsed;
-                } else {
-                    self.char_stats.total_active_ms += elapsed;
-                }
+                self.char_stats.total_active_ms += elapsed;
                 if let Some(area_id) = self.area_id.as_deref()
                     && area_id != CHARACTER_SELECT_AREA
                 {
@@ -580,12 +552,11 @@ impl<'a> Machine<'a> {
                         self.session_stats.combat_ms += elapsed;
                     }
                     if let Some(part) = self.game.area_part(area_id) {
-                        let act_map = if pending {
-                            &mut self.pending_char_stats.act_active_ms
-                        } else {
-                            &mut self.char_stats.act_active_ms
-                        };
-                        *act_map.entry(part.name.clone()).or_insert(0) += elapsed;
+                        *self
+                            .char_stats
+                            .act_active_ms
+                            .entry(part.name.clone())
+                            .or_insert(0) += elapsed;
                     }
                 }
                 if let Some(map) = self.active_map.as_mut()
@@ -625,17 +596,13 @@ impl<'a> Machine<'a> {
         self.own_levelups = 0;
         self.last_own_levelup_ts = None;
         self.records.clear();
-        if self.pinned.is_none() {
-            self.death_records.clear();
-            self.level_epoch = self.level_epoch.saturating_add(1);
-            self.deaths = self.marker_deaths.unwrap_or(0);
-            self.deaths_confirmed = self.marker_deaths.is_some();
-            self.level_deaths = 0;
-        } else {
-            for record in &mut self.death_records {
-                record.map_seq = None;
-            }
-        }
+        self.death_records.clear();
+        self.death_counts_by_ts.clear();
+        self.level_epoch = self.level_epoch.saturating_add(1);
+        self.deaths = 0;
+        self.deaths_confirmed = false;
+        self.marker_deaths = None;
+        self.level_deaths = 0;
         self.rewards.clear();
         self.auto_bonuses.clear();
         self.trial_since_class = false;
@@ -645,7 +612,10 @@ impl<'a> Machine<'a> {
         self.session_stats = SessionStats::default();
         self.char_stats = CharStats::default();
         self.passives.clear();
+        self.attributed_passive_ops.clear();
         self.visited.clear();
+        self.target_past_act_one = false;
+        self.entered_g1_1_past_act_one = false;
         self.level_active_ms = self.marker_active_ms;
         if let Some(area) = self.area_id.clone()
             && !self.is_safe_or_blank_area(&area)
@@ -654,9 +624,81 @@ impl<'a> Machine<'a> {
         }
     }
 
+    fn apply_stretch(
+        &mut self,
+        events: &[LogEvent],
+        session: &SessionOwner,
+        resume: bool,
+        amounts: Option<&mut HistoryAmounts>,
+    ) {
+        let active = self.char_stats.total_active_ms;
+        let maps = self.next_map_seq;
+        let deaths = self.death_records.len();
+        let areas = self.visited.len();
+        let ops = self.attributed_passive_ops.len();
+        self.prev_ts = session.picked_at;
+        if session.picked_at.is_some() && !resume {
+            let mut scene = None;
+            for event in events[..session.start_idx].iter().rev() {
+                match &event.kind {
+                    LogEventKind::AreaEntered {
+                        level,
+                        area_id,
+                        seed,
+                    } => {
+                        self.enter_area(&event.ts, *level, area_id, *seed);
+                        self.scene_name = scene;
+                        break;
+                    }
+                    LogEventKind::SessionStart => break,
+                    LogEventKind::SceneChanged { name } if scene.is_none() => {
+                        scene = Some(name.clone())
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for event in &events[session.start_idx..session.end_idx] {
+            self.apply(event);
+        }
+        if let Some(until) = session.until_ms.or_else(|| {
+            events.get(session.end_idx)
+                .filter(|e| matches!(&e.kind, LogEventKind::AreaEntered { area_id, .. } if area_id == CHARACTER_SELECT_AREA))
+                .map(|e| e.ts_ms)
+        }) {
+            self.advance(until);
+        }
+        if let Some(amounts) = amounts {
+            let seconds = (self.char_stats.total_active_ms - active).max(0) as u64 / 1000;
+            let passives = self
+                .attributed_passive_ops
+                .get(ops..)
+                .unwrap_or_default()
+                .iter()
+                .filter(|(_, id, _)| {
+                    self.game
+                        .passives
+                        .get(id)
+                        .is_none_or(|node| node.atlas_tree.is_none())
+                })
+                .count();
+            let maps = self.next_map_seq - maps;
+            let deaths = self.death_records.len().saturating_sub(deaths);
+            let areas = self.visited.len().saturating_sub(areas);
+            if seconds > 0 || maps > 0 || deaths > 0 || areas > 0 || passives > 0 {
+                amounts.sessions += 1;
+                amounts.seconds += seconds;
+                amounts.maps += maps;
+                amounts.deaths += deaths;
+                amounts.areas += areas;
+                amounts.passives += passives;
+            }
+        }
+    }
+
     fn apply(&mut self, event: &LogEvent) {
         self.any_event = true;
-        if matches!(event.kind, LogEventKind::SessionStart) {
+        if is_session_boundary(event) {
             self.prev_ts = Some(event.ts_ms);
             self.last_ts = self.last_ts.max(event.ts_ms);
         } else {
@@ -670,13 +712,16 @@ impl<'a> Machine<'a> {
                 | LogEventKind::LoadingScreen { .. }
         );
         match &event.kind {
-            LogEventKind::SessionStart => self.start_session(event.ts_ms),
-            LogEventKind::PatchVersion { version } => self.patch = Some(version.clone()),
+            LogEventKind::SessionStart
+            | LogEventKind::PatchVersion { .. }
+            | LogEventKind::BuildLoaded { .. }
+            | LogEventKind::FilterLoaded { .. }
+            | LogEventKind::WindowFocus { .. } => self.apply_process_event(event),
             LogEventKind::AreaEntered {
                 level,
                 area_id,
                 seed,
-            } => self.enter_area(event.ts_ms, &event.ts, *level, area_id, *seed),
+            } => self.enter_area(&event.ts, *level, area_id, *seed),
             LogEventKind::SceneChanged { name } => self.scene_name = Some(name.clone()),
             LogEventKind::LoadingScreen { name, secs } => {
                 self.load_secs += secs;
@@ -691,12 +736,6 @@ impl<'a> Machine<'a> {
                     );
                 }
             }
-            LogEventKind::BuildLoaded { file_name } => self.build_loaded = Some(file_name.clone()),
-            LogEventKind::FilterLoaded { id, ok } => {
-                self.filter_id = Some(id.clone());
-                self.filter_ok = Some(*ok);
-            }
-            LogEventKind::WindowFocus { focused } => self.focused = *focused,
             LogEventKind::LevelUp { name, class, level } => {
                 show_recent = self.level_up(event.ts_ms, name, class, *level);
                 if !show_recent {
@@ -714,7 +753,10 @@ impl<'a> Machine<'a> {
             } => {
                 show_recent = self.whois(event.ts_ms, name, class, *level, league, area.as_deref());
                 if !show_recent
-                    && let Some(member) = self.party.iter_mut().find(|member| &member.name == name)
+                    && let Some(member) = self
+                        .party
+                        .iter_mut()
+                        .find(|member| member.name.eq_ignore_ascii_case(name))
                 {
                     member.class = Some(class.clone());
                     member.level = Some(*level);
@@ -722,7 +764,7 @@ impl<'a> Machine<'a> {
                 }
             }
             LogEventKind::Death { name } => {
-                show_recent = self.death(name);
+                show_recent = self.death(event.ts_ms, &event.ts, name);
                 if !show_recent {
                     let member = self.party_member(name, &event.ts);
                     member.deaths = member.deaths.saturating_add(1);
@@ -740,8 +782,8 @@ impl<'a> Machine<'a> {
             } => {
                 show_recent = false;
                 if *channel == ChatChannel::Party && !*outgoing {
-                    let own = self.pinned.as_deref().or(self.character.as_deref());
-                    if own != Some(sender.as_str()) {
+                    let own = self.target.as_deref();
+                    if !own.is_some_and(|o| o.eq_ignore_ascii_case(sender)) {
                         let member = self.party_member(sender, &event.ts);
                         if guild_tag.is_some() {
                             member.guild_tag.clone_from(guild_tag);
@@ -763,12 +805,10 @@ impl<'a> Machine<'a> {
                 });
             }
             LogEventKind::PassiveAllocated { id, .. } => {
-                if !self.passives.contains(id) {
-                    self.passives.push(id.clone());
-                }
+                self.apply_passive(event.ts_ms, id, true);
             }
             LogEventKind::PassiveUnallocated { id, .. } => {
-                self.passives.retain(|known| known != id)
+                self.apply_passive(event.ts_ms, id, false);
             }
             LogEventKind::RewardReceived { name, bonus } => {
                 show_recent = self.reward_received(name.as_deref(), bonus);
@@ -776,52 +816,57 @@ impl<'a> Machine<'a> {
             LogEventKind::PointsReceived { count, points } => {
                 self.record_points_bonus(*count, points);
             }
-            LogEventKind::ChatCommandReply { command, value } => {
-                if !self.active_is_foreign {
-                    match command {
-                        ChatCommandKind::Deaths => {
-                            if let Ok(count) = value.parse::<u32>() {
-                                self.deaths = count;
-                                self.deaths_confirmed = true;
-                                self.marker_deaths = Some(count);
-                                self.count_session();
-                            }
-                        }
-                        ChatCommandKind::Kills => {
-                            if let Ok(kills) = value.parse::<u64>() {
-                                if self.pending_stats_active() {
-                                    self.pending_char_stats.kills = Some(kills);
-                                } else {
-                                    self.char_stats.kills = Some(kills);
-                                }
-                                self.session_stats.first_kills.get_or_insert(kills);
-                                self.session_stats.latest_kills = Some(kills);
-                                self.session_stats.kills_samples =
-                                    self.session_stats.kills_samples.saturating_add(1);
-                                self.count_session();
-                            }
-                        }
-                        ChatCommandKind::Played => {
-                            if self.pending_stats_active() {
-                                self.pending_char_stats.played_text = Some(value.clone());
-                            } else {
-                                self.char_stats.played_text = Some(value.clone());
-                            }
-                            self.count_session();
-                        }
-                        ChatCommandKind::Remaining => {
-                            if let Ok(remaining) = value.parse::<u32>() {
-                                self.session_stats.monsters_remaining = Some(remaining);
-                                self.count_session();
-                            }
-                        }
+            LogEventKind::ChatCommandReply { command, value } => match command {
+                ChatCommandKind::Deaths => {
+                    if let Ok(count) = value.parse::<u32>() {
+                        self.deaths = count;
+                        self.deaths_confirmed = true;
+                        self.marker_deaths = Some(count);
+                        self.count_session();
                     }
                 }
-            }
+                ChatCommandKind::Kills => {
+                    if let Ok(kills) = value.parse::<u64>() {
+                        self.char_stats.kills = Some(kills);
+                        self.session_stats.first_kills.get_or_insert(kills);
+                        self.session_stats.latest_kills = Some(kills);
+                        self.session_stats.kills_samples =
+                            self.session_stats.kills_samples.saturating_add(1);
+                        self.count_session();
+                    }
+                }
+                ChatCommandKind::Played => {
+                    self.char_stats.played_text = Some(value.clone());
+                    self.count_session();
+                }
+                ChatCommandKind::Remaining => {
+                    if let Ok(remaining) = value.parse::<u32>() {
+                        self.session_stats.monsters_remaining = Some(remaining);
+                        self.count_session();
+                    }
+                }
+            },
             LogEventKind::NpcDialogue { .. } => {}
         }
         if show_recent {
             self.push_recent(&event.ts, recent_kind, recent_text);
+        }
+    }
+
+    fn apply_process_event(&mut self, event: &LogEvent) {
+        match &event.kind {
+            LogEventKind::SessionStart => self.start_session(),
+            LogEventKind::PatchVersion { version } => self.patch = Some(version.clone()),
+            LogEventKind::BuildLoaded { file_name } => self.build_loaded = Some(file_name.clone()),
+            LogEventKind::FilterLoaded { id, ok } => {
+                self.filter_id = Some(id.clone());
+                self.filter_ok = Some(*ok);
+            }
+            LogEventKind::WindowFocus { focused, closed } => {
+                self.focused = *focused;
+                self.closed = *closed || (self.closed && !*focused);
+            }
+            _ => {}
         }
     }
 
@@ -843,7 +888,6 @@ impl<'a> Machine<'a> {
         self.char_stats
             .completed_map_summaries
             .push(CompletedMapSummary {
-                seq,
                 secs: run.secs,
                 tier: run.tier,
                 portals: run.portals,
@@ -874,12 +918,8 @@ impl<'a> Machine<'a> {
             portals: map.portals,
             active: false,
         };
-        if self.pending_stats_active() {
-            self.pending_char_stats.completed_maps.push((map.seq, run));
-        } else {
-            self.session_stats.maps_completed = self.session_stats.maps_completed.saturating_add(1);
-            self.push_completed_map(map.seq, run);
-        }
+        self.session_stats.maps_completed = self.session_stats.maps_completed.saturating_add(1);
+        self.push_completed_map(map.seq, run);
     }
 
     fn current_area_rank(&self) -> u8 {
@@ -938,9 +978,16 @@ impl<'a> Machine<'a> {
         None
     }
 
+    fn is_other_player(&self, name: &str) -> bool {
+        is_other_player_name(self.other_players, name)
+    }
+
     fn reward_received(&mut self, name: Option<&str>, bonus: &str) -> bool {
-        let expected = self.pinned.as_deref().or(self.character.as_deref());
-        let ours = name.is_none_or(|who| expected.is_none_or(|own| own == who));
+        if name.is_some_and(|who| self.is_other_player(who)) {
+            return false;
+        }
+        let expected = self.target.as_deref();
+        let ours = name.is_none_or(|who| expected.is_none_or(|own| own.eq_ignore_ascii_case(who)));
         if !ours {
             return false;
         }
@@ -961,15 +1008,7 @@ impl<'a> Machine<'a> {
     fn record_points_bonus(&mut self, count: u32, points: &str) {
         let lower = points.to_ascii_lowercase();
         if lower.contains("atlas") {
-            if !self.active_is_foreign && count > 0 {
-                let tree_id = atlas_tree_id_for_points(&lower);
-                let counts = if self.pending_stats_active() {
-                    &mut self.pending_char_stats.auto_atlas_counts
-                } else {
-                    &mut self.char_stats.auto_atlas_counts
-                };
-                let entry = counts.entry(tree_id.to_owned()).or_insert(0);
-                *entry = entry.saturating_add(count);
+            if count > 0 {
                 self.count_session();
             }
             return;
@@ -993,7 +1032,11 @@ impl<'a> Machine<'a> {
     }
 
     fn party_member(&mut self, name: &str, ts: &str) -> &mut PartyMember {
-        let index = match self.party.iter().position(|member| member.name == name) {
+        let index = match self
+            .party
+            .iter()
+            .position(|member| member.name.eq_ignore_ascii_case(name))
+        {
             Some(index) => index,
             None => {
                 self.party.push(PartyMember {
@@ -1013,40 +1056,58 @@ impl<'a> Machine<'a> {
         member
     }
 
-    fn start_session(&mut self, ts_ms: i64) {
-        if self.session_foreign && !self.session_own {
-            self.active_map = None;
-        } else {
-            self.finish_active_map();
+    fn start_session(&mut self) {
+        if let Some(map) = self.active_map.as_mut() {
+            map.inside = false;
+            map.in_sub_area = false;
         }
-        self.settle_session_visits();
         self.party.clear();
         self.chat_messages.clear();
         self.session_id = self.session_id.saturating_add(1);
         self.session_active_ms = 0;
         self.marker_active_ms = 0;
         self.marker_deaths = None;
-        self.active_is_foreign = false;
-        self.detected_in_session = false;
-        self.latest_session_ts_ms = self.latest_session_ts_ms.max(ts_ms);
+        self.entered_g1_1_past_act_one = false;
         self.area_active_ms = 0;
         self.load_secs = 0.0;
         self.session_stats = SessionStats::default();
         self.focused = true;
-        self.pending_reset = true;
+        self.closed = false;
         self.area_id = None;
         self.area_level = None;
         self.scene_name = None;
     }
 
-    fn enter_area(&mut self, ts_ms: i64, ts: &str, level: u8, area_id: &str, seed: u64) {
-        if self.is_endgame_map(area_id, level) {
-            let tier = map_tier(level);
-            if self.pending_stats_active() {
-                self.pending_char_stats.visited_map_tiers.insert(tier);
-            } else {
-                self.char_stats.visited_map_tiers.insert(tier);
+    fn apply_passive(&mut self, ts_ms: i64, id: &str, allocated: bool) {
+        if allocated {
+            if !self.passives.iter().any(|known| known == id) {
+                self.passives.push(id.to_owned());
             }
+        } else {
+            self.passives.retain(|known| known != id);
+        }
+        self.attributed_passive_ops
+            .push((ts_ms, id.to_owned(), allocated));
+    }
+
+    fn is_past_act_one(&self) -> bool {
+        if self.target_past_act_one
+            || self.level.is_some_and(|lvl| lvl >= PAST_ACT_ONE_LEVEL)
+            || self.active_map.is_some()
+            || !self.char_stats.completed_map_summaries.is_empty()
+        {
+            return true;
+        }
+        self.visited.iter().any(|area_id| {
+            self.game
+                .area_part(area_id)
+                .is_some_and(|part| self.game.group_rank(&part.name) > 1)
+        })
+    }
+
+    fn enter_area(&mut self, ts: &str, level: u8, area_id: &str, seed: u64) {
+        if self.is_endgame_map(area_id, level) {
+            self.char_stats.visited_map_tiers.insert(map_tier(level));
             if let Some(map) = self.active_map.as_mut()
                 && map.area_id == area_id
                 && map.seed == seed
@@ -1085,7 +1146,8 @@ impl<'a> Machine<'a> {
                 map.inside = true;
                 map.in_sub_area = true;
             }
-        } else if self.is_safe_or_blank_area(area_id)
+        } else if area_id == CHARACTER_SELECT_AREA
+            || self.is_safe_or_blank_area(area_id)
             || area_id.to_ascii_lowercase().ends_with("_town")
             || area_id.contains("Hideout")
         {
@@ -1107,188 +1169,47 @@ impl<'a> Machine<'a> {
         for member in &mut self.party {
             member.in_area = false;
         }
+        if area_id == FIRST_CAMPAIGN_AREA && self.is_past_act_one() {
+            self.entered_g1_1_past_act_one = true;
+        }
         if area_id == CHARACTER_SELECT_AREA {
-            self.settle_session_visits();
             self.party.clear();
-            self.pending_reset = true;
-            self.detected_in_session = false;
-            self.latest_session_ts_ms = self.latest_session_ts_ms.max(ts_ms);
+            self.entered_g1_1_past_act_one = false;
             self.marker_active_ms = 0;
             self.marker_deaths = None;
-            self.active_is_foreign = false;
         }
         if !self.is_safe_or_blank_area(area_id) && area_id != CHARACTER_SELECT_AREA {
-            self.record_visit(area_id.to_owned());
+            push_unique(&mut self.visited, area_id.to_owned());
         }
         if area_id != CHARACTER_SELECT_AREA && !matches!(area_id, "NULL" | "G_login") {
             self.count_session();
         }
     }
 
-    fn record_visit(&mut self, area_id: String) {
-        if self.pinned.is_some() && !self.session_own {
-            push_unique(&mut self.session_visits, area_id);
-        } else {
-            push_unique(&mut self.visited, area_id);
-        }
-    }
-
-    fn keep_session_visits(&mut self) {
-        for area_id in std::mem::take(&mut self.session_visits) {
-            push_unique(&mut self.visited, area_id);
-        }
-    }
-
-    fn flush_pending_char_stats(&mut self, commit_atlas: bool) {
-        let pending = std::mem::take(&mut self.pending_char_stats);
-        self.char_stats.total_active_ms += pending.active_ms;
-        for (part, ms) in pending.act_active_ms {
-            *self.char_stats.act_active_ms.entry(part).or_insert(0) += ms;
-        }
-        if let Some(sid) = pending.session_id
-            && self.char_stats.last_session_counted != Some(sid)
-        {
-            self.char_stats.last_session_counted = Some(sid);
-            self.char_stats.session_count = self.char_stats.session_count.saturating_add(1);
-        }
-        if let Some(k) = pending.kills {
-            self.char_stats.kills = Some(k);
-        }
-        if let Some(p) = pending.played_text {
-            self.char_stats.played_text = Some(p);
-        }
-        for (seq, run) in pending.completed_maps {
-            self.session_stats.maps_completed = self.session_stats.maps_completed.saturating_add(1);
-            self.push_completed_map(seq, run);
-        }
-        self.char_stats
-            .visited_map_tiers
-            .extend(pending.visited_map_tiers);
-        if commit_atlas {
-            for (tree_id, count) in pending.auto_atlas_counts {
-                let entry = self
-                    .char_stats
-                    .auto_atlas_counts
-                    .entry(tree_id)
-                    .or_insert(0);
-                *entry = entry.saturating_add(count);
-            }
-        }
-    }
-
-    fn confirm_pinned_session(&mut self) {
-        self.session_own = true;
-        self.keep_session_visits();
-        self.flush_pending_char_stats(true);
-    }
-
-    fn settle_session_visits(&mut self) {
-        if self.session_foreign && !self.session_own {
-            self.session_visits.clear();
-            self.pending_char_stats = PendingSessionCharStats::default();
-            self.active_map = None;
-        } else {
-            self.keep_session_visits();
-            self.flush_pending_char_stats(self.session_own);
-        }
-        self.session_own = false;
-        self.session_foreign = false;
-    }
-
     fn visits(&self) -> impl DoubleEndedIterator<Item = &String> {
-        self.visited.iter().chain(self.session_visits.iter())
-    }
-
-    fn retain_own_deaths(&mut self, own_name: &str) {
-        let mut dropped_total = 0_u32;
-        let mut dropped_level = 0_u32;
-        let mut dropped_maps: HashMap<u32, u32> = HashMap::new();
-        self.death_records.retain(|record| {
-            if record.name == own_name {
-                return true;
-            }
-            dropped_total = dropped_total.saturating_add(1);
-            if record.level_epoch == self.level_epoch {
-                dropped_level = dropped_level.saturating_add(1);
-            }
-            if let Some(seq) = record.map_seq {
-                *dropped_maps.entry(seq).or_insert(0) += 1;
-            }
-            false
-        });
-        if dropped_total > 0 {
-            if !self.deaths_confirmed {
-                self.deaths = self.deaths.saturating_sub(dropped_total);
-            }
-            self.level_deaths = self.level_deaths.saturating_sub(dropped_level);
-            for (seq, count) in dropped_maps {
-                if let Some(map) = self.active_map.as_mut().filter(|m| m.seq == seq) {
-                    map.deaths = map.deaths.saturating_sub(count);
-                }
-                if let Some((_, run)) = self.completed_maps.iter_mut().find(|(s, _)| *s == seq) {
-                    run.deaths = run.deaths.saturating_sub(count);
-                }
-                if let Some(summary) = self
-                    .char_stats
-                    .completed_map_summaries
-                    .iter_mut()
-                    .find(|m| m.seq == seq)
-                {
-                    summary.deaths = summary.deaths.saturating_sub(count);
-                }
-                if let Some((_, run)) = self
-                    .pending_char_stats
-                    .completed_maps
-                    .iter_mut()
-                    .find(|(s, _)| *s == seq)
-                {
-                    run.deaths = run.deaths.saturating_sub(count);
-                }
-            }
-        }
+        self.visited.iter()
     }
 
     fn level_up(&mut self, ts_ms: i64, name: &str, class: &str, level: u8) -> bool {
-        if let Some(pinned) = &self.pinned {
-            if name != pinned {
-                if !self.identified {
-                    self.foreign_seen = true;
-                }
-                self.active_is_foreign = true;
-                self.session_foreign = true;
-                return false;
-            }
-            self.character = Some(pinned.clone());
-            if !self.identified && self.foreign_seen {
-                self.reset_character_stats();
-            }
-            self.confirm_pinned_session();
-        } else {
-            let known_name = self.character.as_deref() == Some(name);
-            let ours = self.character.is_none() || known_name || self.pending_reset;
-            if !ours {
-                return false;
-            }
-            if !known_name {
-                let switching = self.character.is_some();
-                self.character = Some(name.to_owned());
-                if switching {
-                    self.reset_character_stats();
-                } else {
-                    self.retain_own_deaths(name);
-                }
-            }
+        if self.is_other_player(name) {
+            return false;
         }
-        self.identified = true;
-        self.detected_in_session = true;
-        self.active_is_foreign = false;
-        self.pending_reset = false;
+        let Some(target) = self.target.as_deref() else {
+            return false;
+        };
+        if !target.eq_ignore_ascii_case(name) {
+            return false;
+        }
+        let clamped = level.clamp(1, MAX_LEVEL);
+        if self.entered_g1_1_past_act_one || self.level.is_some_and(|known| clamped < known) {
+            self.reset_character_stats();
+        }
         self.class = Some(class.to_owned());
         self.trial_since_class = false;
-        let finished = level.saturating_sub(1);
+        let finished = clamped.saturating_sub(1);
         let elapsed = if self.level_start_certain && self.level == Some(finished) {
             Some(self.level_active_ms)
-        } else if level == 2 && self.own_levelups == 0 {
+        } else if clamped == 2 && self.own_levelups == 0 {
             Some(self.marker_active_ms)
         } else {
             None
@@ -1305,21 +1226,20 @@ impl<'a> Machine<'a> {
                 level_epoch: self.level_epoch,
             });
         }
-        if level > 1 {
+        if clamped > 1 {
             for record in &mut self.death_records {
-                if record.name == name
-                    && record.level.is_none()
+                if record.level.is_none()
                     && record.level_epoch == self.level_epoch
                     && record.session_id == self.session_id
                 {
-                    record.level = Some(level - 1);
+                    record.level = Some(clamped - 1);
                 }
             }
         }
-        if level <= 2 && self.own_levelups == 0 {
+        if clamped <= 2 && self.own_levelups == 0 {
             self.deaths_confirmed = true;
         }
-        self.level = Some(level.clamp(1, MAX_LEVEL));
+        self.level = Some(clamped);
         self.level_from_log = true;
         self.level_start_certain = true;
         self.level_active_ms = 0;
@@ -1333,24 +1253,12 @@ impl<'a> Machine<'a> {
     }
 
     fn matches_current_area(&self, area: Option<&str>) -> bool {
-        let Some(area) = area else {
-            return false;
-        };
-        let current_area_name = self
-            .area_id
-            .as_deref()
-            .and_then(|id| self.game.area(id))
-            .map(|entry| entry.name.as_str());
-        [current_area_name, self.scene_name.as_deref()]
-            .into_iter()
-            .flatten()
-            .any(|known| known.eq_ignore_ascii_case(area))
-    }
-
-    fn current_area_is_safe(&self) -> bool {
-        self.area_id
-            .as_deref()
-            .is_some_and(|id| self.is_safe_or_blank_area(id))
+        area_matches(
+            self.game,
+            self.area_id.as_deref(),
+            self.scene_name.as_deref(),
+            area,
+        )
     }
 
     fn whois(
@@ -1362,47 +1270,21 @@ impl<'a> Machine<'a> {
         league: &str,
         area: Option<&str>,
     ) -> bool {
-        if let Some(pinned) = &self.pinned {
-            if name != pinned {
-                if !self.session_own && self.matches_current_area(area) {
-                    if !self.identified {
-                        self.foreign_seen = true;
-                    }
-                    self.active_is_foreign = true;
-                    self.session_foreign = true;
-                }
-                return false;
-            }
-            self.character = Some(pinned.clone());
-            if !self.identified && self.foreign_seen {
-                self.reset_character_stats();
-            }
-            self.confirm_pinned_session();
-        } else {
-            let known_name = self.character.as_deref() == Some(name);
-            let same_area = self.matches_current_area(area);
-            let can_switch = self.pending_reset && same_area && !self.current_area_is_safe();
-            let ours = known_name || (self.character.is_none() && same_area) || can_switch;
-            if !ours {
-                return false;
-            }
-            if !known_name {
-                let switching = self.character.is_some();
-                self.character = Some(name.to_owned());
-                if switching {
-                    self.reset_character_stats();
-                } else {
-                    self.retain_own_deaths(name);
-                }
-            }
+        if self.is_other_player(name) {
+            return false;
+        }
+        let Some(target) = self.target.as_deref() else {
+            return false;
+        };
+        if !target.eq_ignore_ascii_case(name) || !self.matches_current_area(area) {
+            return false;
         }
         let clamped = level.clamp(1, MAX_LEVEL);
         let prev_level = self.level;
         let same_level = prev_level == Some(clamped);
         if same_level || prev_level.is_none() {
             for record in &mut self.death_records {
-                if record.name == name
-                    && record.level.is_none()
+                if record.level.is_none()
                     && record.level_epoch == self.level_epoch
                     && record.session_id == self.session_id
                 {
@@ -1410,10 +1292,6 @@ impl<'a> Machine<'a> {
                 }
             }
         }
-        self.identified = true;
-        self.detected_in_session = true;
-        self.active_is_foreign = false;
-        self.pending_reset = false;
         self.class = Some(class.to_owned());
         self.char_stats.league = Some(league.to_owned());
         self.count_session();
@@ -1435,53 +1313,68 @@ impl<'a> Machine<'a> {
         true
     }
 
-    fn death(&mut self, name: &str) -> bool {
-        let expected = self.pinned.as_deref().or(self.character.as_deref());
-        let ours = expected.is_none_or(|own| own == name);
-        if ours {
-            self.deaths += 1;
-            self.level_deaths += 1;
-            if let Some(count) = self.marker_deaths.as_mut() {
-                *count += 1;
-            }
-            let map_seq = if let Some(map) = self.active_map.as_mut()
-                && map.inside
-            {
-                map.deaths = map.deaths.saturating_add(1);
-                Some(map.seq)
-            } else {
-                None
-            };
-            let penalty_pct = self
-                .game
-                .death_xp_penalty_pct(self.area_id.as_deref(), self.area_level);
-            let area_name = self
-                .area_id
-                .as_deref()
-                .and_then(|id| self.game.area(id).map(|area| area.name.clone()))
-                .or_else(|| self.scene_name.clone())
-                .or_else(|| self.area_id.clone());
-            let area_part = self
-                .area_id
-                .as_deref()
-                .and_then(|id| self.game.area_part(id).map(|part| part.name.clone()));
-            let total_active_ms_at_death =
-                self.char_stats.total_active_ms + self.pending_char_stats.active_ms;
-            self.count_session();
-            self.death_records.push(DeathRecord {
-                name: name.to_owned(),
-                level: self.level,
-                penalty_pct,
-                session_id: self.session_id,
-                level_epoch: self.level_epoch,
-                level_active_ms: self.level_active_ms,
-                total_active_ms_at_death,
-                map_seq,
-                area_name,
-                area_part,
-            });
+    fn death(&mut self, ts_ms: i64, ts: &str, name: &str) -> bool {
+        if self.is_other_player(name) {
+            return false;
         }
-        ours
+        let Some(target) = self.target.as_deref() else {
+            return false;
+        };
+        if !target.eq_ignore_ascii_case(name) {
+            return false;
+        }
+        self.deaths += 1;
+        self.level_deaths += 1;
+        if let Some(count) = self.marker_deaths.as_mut() {
+            *count += 1;
+        }
+        let map_seq = if let Some(map) = self.active_map.as_mut()
+            && map.inside
+        {
+            map.deaths = map.deaths.saturating_add(1);
+            Some(map.seq)
+        } else {
+            None
+        };
+        let penalty_pct = self
+            .game
+            .death_xp_penalty_pct(self.area_id.as_deref(), self.area_level);
+        let area_name = self
+            .area_id
+            .as_deref()
+            .and_then(|id| self.game.area(id).map(|area| area.name.clone()))
+            .or_else(|| self.scene_name.clone())
+            .or_else(|| self.area_id.clone());
+        let area_part = self
+            .area_id
+            .as_deref()
+            .and_then(|id| self.game.area_part(id).map(|part| part.name.clone()));
+        let total_active_ms_at_death = self.char_stats.total_active_ms;
+        let occurrence = {
+            let slot = self.death_counts_by_ts.entry(ts_ms).or_insert(0);
+            let occ = *slot;
+            *slot = slot.saturating_add(1);
+            occ
+        };
+        self.count_session();
+        self.death_records.push(DeathRecord {
+            ts_ms,
+            occurrence,
+            ts: ts.to_owned(),
+            level: self.level,
+            penalty_pct,
+            session_id: self.session_id,
+            level_epoch: self.level_epoch,
+            level_active_ms: self.level_active_ms,
+            total_active_ms_at_death,
+            map_seq,
+            area_id: self.area_id.clone(),
+            area_name,
+            area_level: self.area_level,
+            area_part,
+            secs_in_area: (self.area_active_ms / 1000).max(0) as u64,
+        });
+        true
     }
 
     fn live_tail_ms(&self, now_ms: i64) -> i64 {
@@ -1537,27 +1430,509 @@ fn rate_from_records(game: &GameData, records: &[LevelRecord]) -> u64 {
 }
 
 fn manual_override_active(machine: &Machine<'_>, progress: &ProgressState) -> Option<u8> {
-    let level = progress.manual_level_override?;
-    let active = match progress.manual_level_set_ms {
+    let (level, stamp) = if let Some(name) = machine.target.as_ref()
+        && progress
+            .pinned_character
+            .as_deref()
+            .is_none_or(|pin| !pin.eq_ignore_ascii_case(name))
+    {
+        let profile = progress.characters.get(name)?;
+        (profile.manual_level_override?, profile.manual_level_set_ms)
+    } else {
+        (
+            progress.manual_level_override?,
+            progress.manual_level_set_ms,
+        )
+    };
+    let active = match stamp {
         Some(set_ms) => machine.last_own_levelup_ts.is_none_or(|ts| ts <= set_ms),
         None => !machine.level_from_log,
     };
     active.then_some(level.clamp(1, MAX_LEVEL))
 }
 
-pub fn reduce(
+pub fn death_key(ts_ms: i64, occurrence: u32) -> String {
+    if occurrence == 0 {
+        ts_ms.to_string()
+    } else {
+        format!("{ts_ms}#{occurrence}")
+    }
+}
+
+pub struct ReduceOutput {
+    pub run: RunState,
+    pub attributed_passive_ops: Vec<(i64, String, bool)>,
+    pub own_death_keys: HashSet<String>,
+}
+
+pub fn other_player_names(events: &[LogEvent]) -> HashSet<String> {
+    let mut names = HashSet::new();
+    for event in events {
+        if let LogEventKind::PlayerPresence { name, .. } = &event.kind {
+            names.insert(name.to_ascii_lowercase());
+        }
+    }
+    names
+}
+
+pub fn is_other_player_name(other_players: &HashSet<String>, name: &str) -> bool {
+    other_players.contains(&name.to_ascii_lowercase())
+}
+
+pub fn is_hidden_character(progress: &ProgressState, name: &str) -> bool {
+    progress
+        .hidden_characters
+        .iter()
+        .any(|hidden| hidden.eq_ignore_ascii_case(name))
+}
+
+fn profile_past_act_one_ci(game: &GameData, progress: &ProgressState, name: &str) -> bool {
+    if let Some((_, profile)) = progress
+        .characters
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+    {
+        if profile
+            .manual_level_override
+            .or(profile
+                .level
+                .filter(|_| profile.detected_in_journal_ms.is_none()))
+            .is_some_and(|lvl| lvl >= PAST_ACT_ONE_LEVEL)
+        {
+            return true;
+        }
+        if profile.detected_in_journal_ms.is_none()
+            && let Some(area_name) = profile.area_name.as_deref()
+            && game.stops.iter().any(|stop| {
+                stop.name.eq_ignore_ascii_case(area_name) && game.group_rank(&stop.group) > 1
+            })
+        {
+            return true;
+        }
+    }
+    progress
+        .linked_characters
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .is_some_and(|(_, linked)| linked.level >= PAST_ACT_ONE_LEVEL)
+}
+
+pub fn last_visible_profile<'a>(
+    progress: &'a ProgressState,
+    other_players: &HashSet<String>,
+) -> Option<&'a str> {
+    progress
+        .characters
+        .values()
+        .filter(|profile| {
+            !is_hidden_character(progress, &profile.name)
+                && !is_other_player_name(other_players, &profile.name)
+        })
+        .max_by(|left, right| {
+            left.last_seen_ms
+                .cmp(&right.last_seen_ms)
+                .then_with(|| left.name.cmp(&right.name))
+        })
+        .map(|profile| profile.name.as_str())
+}
+
+pub fn resolve_sessions_for_progress(
+    events: &[LogEvent],
+    other_players: &HashSet<String>,
+    game: &GameData,
+    progress: &ProgressState,
+) -> Vec<SessionOwner> {
+    let mut initial_known = Vec::new();
+    let mut levels = HashMap::new();
+    let hidden = progress
+        .hidden_characters
+        .iter()
+        .map(|n| n.to_ascii_lowercase())
+        .collect();
+    for (name, profile) in &progress.characters {
+        if is_other_player_name(other_players, name) {
+            continue;
+        }
+        let key = name.to_ascii_lowercase();
+        if profile
+            .detected_in_journal_ms
+            .is_some_and(|at| events.first().is_some_and(|first| first.ts_ms <= at))
+        {
+            continue;
+        }
+        if profile.has_saved_choices()
+            || progress.claimed_bonuses.contains_key(name)
+            || progress.manual_passive_nodes.contains_key(name)
+        {
+            initial_known.push(name.clone());
+        }
+        if let Some(level) = profile.level {
+            levels.insert(key, level);
+        }
+    }
+    for name in progress
+        .linked_characters
+        .keys()
+        .chain(progress.picked_characters.iter().filter(|n| {
+            !progress
+                .character_picks
+                .iter()
+                .any(|p| p.name.eq_ignore_ascii_case(n))
+        }))
+    {
+        if !is_other_player_name(other_players, name) {
+            initial_known.push(name.clone());
+        }
+    }
+    let linked_leagues: HashMap<String, String> = progress
+        .linked_characters
+        .iter()
+        .filter_map(|(name, c)| {
+            let key = name.to_ascii_lowercase();
+            if c.level > 0 {
+                levels.entry(key.clone()).or_insert(c.level);
+            }
+            (!c.league.trim().is_empty()).then(|| (key, c.league.clone()))
+        })
+        .collect();
+    session_owner::resolve_sessions(ResolveInput {
+        events,
+        game,
+        presence_names: other_players,
+        picks: &progress.character_picks,
+        initial_known: &initial_known,
+        linked_leagues: &linked_leagues,
+        levels: &levels,
+        hidden: &hidden,
+    })
+}
+
+pub fn reduce_full(
     events: &[LogEvent],
     game: &GameData,
     progress: &ProgressState,
     now_ms: i64,
-) -> RunState {
-    let mut machine = Machine::new(game, progress.pinned_character.as_deref());
-    for event in events {
-        machine.apply(event);
-    }
-    machine.settle_session_visits();
+) -> ReduceOutput {
+    let other_players = other_player_names(events);
+    reduce_full_with_others(events, &other_players, game, progress, now_ms)
+}
 
-    let manual = manual_override_active(&machine, progress);
+struct AtlasProgress {
+    counts: BTreeMap<String, u32>,
+    key: String,
+    unclear: BTreeMap<String, u32>,
+}
+
+fn atlas_for_character(
+    events: &[LogEvent],
+    sessions: &[SessionOwner],
+    game: &GameData,
+    target: Option<&str>,
+    league: Option<&str>,
+) -> AtlasProgress {
+    let mut held = HashMap::new();
+    let mut counts = BTreeMap::<String, u32>::new();
+    let mut points = BTreeMap::<String, u32>::new();
+    let mut key = league.unwrap_or("unknown").to_lowercase();
+    let mut separate = HashSet::new();
+    let own = |s: &SessionOwner| {
+        s.owner
+            .as_deref()
+            .zip(target)
+            .is_some_and(|(n, t)| n.eq_ignore_ascii_case(t))
+    };
+    let mut other_nodes = HashMap::new();
+    let mut since = 0;
+    if league.is_none()
+        && let Some(first) = sessions.iter().find(|s| own(s))
+        && events[first.start_idx..first.end_idx].iter().any(|e| matches!(&e.kind, LogEventKind::AreaEntered { area_id, .. } if area_id == FIRST_CAMPAIGN_AREA))
+    {
+        since = first.start_idx;
+        key = format!("unknown:{}", first.start_ts_ms);
+    }
+    for session in sessions {
+        if session.start_idx < since || session.owner.is_none() {
+            continue;
+        }
+        let lines = &events[session.start_idx..session.end_idx];
+        if league.is_none() && !own(session) {
+            for event in lines {
+                match &event.kind {
+                    LogEventKind::PassiveAllocated { id, .. } => {
+                        if let Some(node) = game.passives.get(id)
+                            && node.notable
+                            && let Some(tree) = &node.atlas_tree
+                        {
+                            other_nodes.insert(id, tree);
+                        }
+                    }
+                    LogEventKind::PassiveUnallocated { id, .. } => {
+                        other_nodes.remove(id);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        match (league, session.league.as_deref()) {
+            (Some(a), Some(b)) if a.eq_ignore_ascii_case(b) => {}
+            (None, None) => {}
+            _ => continue,
+        }
+        let owner = session.owner.as_deref().unwrap_or_default();
+        if separate.contains(owner) {
+            continue;
+        }
+        let mut refunded = HashSet::new();
+        let duplicate = lines.iter().any(|event| match &event.kind {
+            LogEventKind::PassiveUnallocated { id, .. } => {
+                refunded.insert(id.as_str());
+                false
+            }
+            LogEventKind::PassiveAllocated { id, .. } => {
+                !refunded.contains(id.as_str())
+                    && held
+                        .get(id.as_str())
+                        .is_some_and(|previous| *previous != owner)
+            }
+            _ => false,
+        });
+        if duplicate {
+            if !own(session) {
+                separate.insert(owner);
+                continue;
+            }
+            held.clear();
+            counts.clear();
+            points.clear();
+            key = format!("{key}:{}", session.start_ts_ms);
+            if league.is_none() {
+                separate.extend(
+                    sessions
+                        .iter()
+                        .take_while(|s| s.start_idx < session.start_idx)
+                        .filter(|s| !own(s))
+                        .filter_map(|s| s.owner.as_deref()),
+                );
+            }
+        }
+        for event in lines {
+            match &event.kind {
+                LogEventKind::PassiveAllocated { id, .. }
+                | LogEventKind::PassiveUnallocated { id, .. } => {
+                    let Some(node) = game.passives.get(id) else {
+                        continue;
+                    };
+                    let Some(tree) = &node.atlas_tree else {
+                        continue;
+                    };
+                    let count = counts.entry(tree.clone()).or_default();
+                    if matches!(event.kind, LogEventKind::PassiveAllocated { .. }) {
+                        if held.insert(id.as_str(), owner).is_none() && node.notable {
+                            *count += 1;
+                        }
+                    } else if held.remove(id.as_str()).is_some() && node.notable {
+                        *count = count.saturating_sub(1);
+                    }
+                }
+                LogEventKind::PointsReceived {
+                    count,
+                    points: text,
+                } => {
+                    let lower = text.to_ascii_lowercase();
+                    if lower.contains("atlas") {
+                        *points
+                            .entry(atlas_tree_id_for_points(&lower).to_owned())
+                            .or_default() += *count;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for (tree, value) in points {
+        counts.entry(tree).or_insert(value);
+    }
+    let counts = game
+        .atlas
+        .iter()
+        .filter_map(|t| {
+            let n = counts
+                .get(&t.id)
+                .copied()
+                .unwrap_or_default()
+                .min(t.notables);
+            (n > 0).then(|| (t.id.clone(), n))
+        })
+        .collect();
+    let mut unclear = BTreeMap::new();
+    for tree in other_nodes.into_values() {
+        *unclear.entry(tree.clone()).or_default() += 1;
+    }
+    AtlasProgress {
+        counts,
+        key,
+        unclear,
+    }
+}
+
+pub fn reduce_full_with_others(
+    events: &[LogEvent],
+    other_players: &HashSet<String>,
+    game: &GameData,
+    progress: &ProgressState,
+    now_ms: i64,
+) -> ReduceOutput {
+    let sessions = resolve_sessions_for_progress(events, other_players, game, progress);
+    reduce_full_with_sessions(events, other_players, &sessions, game, progress, now_ms)
+}
+
+pub fn reduce_full_with_sessions(
+    events: &[LogEvent],
+    other_players: &HashSet<String>,
+    sessions: &[SessionOwner],
+    game: &GameData,
+    progress: &ProgressState,
+    now_ms: i64,
+) -> ReduceOutput {
+    let latest_session = sessions.last();
+    let latest_session_ts_ms = latest_session.map_or(0, |s| {
+        if s.has_explicit_start {
+            s.start_ts_ms
+        } else {
+            0
+        }
+    });
+
+    let (target_char, confidence, is_view_override) = if progress.waiting_for_character {
+        (None, CharacterConfidence::None, false)
+    } else if let Some(latest) = latest_session {
+        if let Some(ref override_name) = latest.view_override {
+            if is_other_player_name(other_players, override_name)
+                || is_hidden_character(progress, override_name)
+            {
+                (None, CharacterConfidence::None, false)
+            } else {
+                (
+                    Some(override_name.clone()),
+                    CharacterConfidence::Assumed,
+                    true,
+                )
+            }
+        } else if let Some(ref owner) = latest.owner {
+            if is_other_player_name(other_players, owner) || is_hidden_character(progress, owner) {
+                (None, CharacterConfidence::None, false)
+            } else {
+                (Some(owner.clone()), latest.confidence, false)
+            }
+        } else {
+            (None, CharacterConfidence::None, false)
+        }
+    } else if let Some(last) = progress
+        .character_picks
+        .iter()
+        .rev()
+        .map(|p| p.name.as_str())
+        .find(|n| !is_hidden_character(progress, n) && !is_other_player_name(other_players, n))
+        .or_else(|| last_visible_profile(progress, other_players))
+    {
+        (Some(last.to_owned()), CharacterConfidence::Assumed, false)
+    } else {
+        (None, CharacterConfidence::None, false)
+    };
+    let target_past_act_one = target_char
+        .as_deref()
+        .is_some_and(|name| profile_past_act_one_ci(game, progress, name));
+    let mut machine = Machine::new(
+        game,
+        target_char.clone(),
+        other_players,
+        target_past_act_one,
+    );
+
+    let mut unclear_history = HistoryAmounts::default();
+    let mut possible_history = HistoryAmounts::default();
+    if let Some(ref target) = target_char {
+        let mut prev_matched = false;
+        for session in sessions {
+            let matched = session
+                .owner
+                .as_deref()
+                .is_some_and(|owner| owner.eq_ignore_ascii_case(target));
+            let lines = &events[session.start_idx..session.end_idx];
+            if matched {
+                machine.apply_stretch(
+                    events,
+                    session,
+                    prev_matched,
+                    (session.unclear_start || !session.alternatives.is_empty())
+                        .then_some(&mut unclear_history),
+                );
+            } else {
+                if session
+                    .alternatives
+                    .iter()
+                    .any(|n| n.eq_ignore_ascii_case(target))
+                {
+                    let mut alternative =
+                        Machine::new(game, session.owner.clone(), other_players, false);
+                    alternative.focused = machine.focused;
+                    alternative.apply_stretch(events, session, false, Some(&mut possible_history));
+                }
+                if prev_matched {
+                    machine.finish_active_map();
+                }
+                let last_area = is_view_override.then(|| {
+                    (
+                        machine.area_id.clone(),
+                        machine.area_level,
+                        machine.scene_name.clone(),
+                    )
+                });
+                for event in lines {
+                    machine.apply_process_event(event);
+                }
+                if let Some((area, level, scene)) = last_area {
+                    machine.area_id = area;
+                    machine.area_level = level;
+                    machine.scene_name = scene;
+                }
+            }
+            prev_matched = matched;
+        }
+    } else if let Some(latest) = latest_session {
+        for event in &events[..latest.start_idx] {
+            machine.apply_process_event(event);
+        }
+        for event in &events[latest.start_idx..latest.end_idx] {
+            if matches!(
+                event.kind,
+                LogEventKind::SessionStart
+                    | LogEventKind::PatchVersion { .. }
+                    | LogEventKind::AreaEntered { .. }
+                    | LogEventKind::SceneChanged { .. }
+                    | LogEventKind::LoadingScreen { .. }
+                    | LogEventKind::WindowFocus { .. }
+                    | LogEventKind::BuildLoaded { .. }
+                    | LogEventKind::FilterLoaded { .. }
+                    | LogEventKind::ChatCommandReply {
+                        command: ChatCommandKind::Remaining,
+                        ..
+                    }
+            ) {
+                machine.apply(event);
+            }
+        }
+        machine.class = None;
+        machine.level = None;
+    }
+
+    let attributed_passive_ops = std::mem::take(&mut machine.attributed_passive_ops);
+
+    let manual = if target_char.is_some() || progress.pinned_character.is_none() {
+        manual_override_active(&machine, progress)
+    } else {
+        None
+    };
     let level = manual.or(machine.level);
     let level_source = if manual.is_some() {
         LevelSource::Manual
@@ -1567,7 +1942,14 @@ pub fn reduce(
         LevelSource::Unknown
     };
 
-    let tail_ms = machine.live_tail_ms(now_ms);
+    let tail_ms = if is_view_override {
+        0
+    } else {
+        machine.live_tail_ms(now_ms)
+    };
+    if latest_session.is_some_and(|s| !s.alternatives.is_empty()) {
+        unclear_history.seconds += (tail_ms / 1000) as u64;
+    }
     let elapsed_in_level_ms = if manual.is_some() {
         None
     } else if machine.level_start_certain {
@@ -1576,10 +1958,6 @@ pub fn reduce(
         None
     };
 
-    let own_character = progress
-        .pinned_character
-        .as_deref()
-        .or(machine.character.as_deref());
     let mut xp_lost_total: u64 = 0;
     let mut xp_lost_pct_total: u32 = 0;
     let mut xp_lost_session: u64 = 0;
@@ -1588,12 +1966,11 @@ pub fn reduce(
     let mut map_losses: HashMap<u32, (u64, u32)> = HashMap::new();
     let mut area_deaths: HashMap<String, (u32, u64)> = HashMap::new();
     let mut part_deaths: HashMap<String, u32> = HashMap::new();
+    let mut death_log_all: Vec<DeathEntry> = Vec::new();
+    let mut own_death_keys: HashSet<String> = HashSet::new();
+    let mut prev_own_death_ms: Option<i64> = None;
     for record in &machine.death_records {
-        if let Some(own) = own_character
-            && record.name != own
-        {
-            continue;
-        }
+        own_death_keys.insert(death_key(record.ts_ms, record.occurrence));
         let (lost, pct) = resolved_death_loss(
             game,
             record,
@@ -1601,6 +1978,28 @@ pub fn reduce(
             machine.session_id,
             manual,
         );
+        let secs_since_prev_death = prev_own_death_ms
+            .map(|prev| (record.total_active_ms_at_death - prev).max(0) as u64 / 1000);
+        prev_own_death_ms = Some(record.total_active_ms_at_death);
+        death_log_all.push(DeathEntry {
+            ts_ms: record.ts_ms,
+            occurrence: record.occurrence,
+            ts: record.ts.clone(),
+            level: record.level.or_else(|| {
+                (record.level_epoch == machine.level_epoch
+                    && record.session_id == machine.session_id)
+                    .then_some(manual)
+                    .flatten()
+            }),
+            area_id: record.area_id.clone(),
+            area_name: record.area_name.clone(),
+            area_level: record.area_level,
+            secs_in_area: record.secs_in_area,
+            secs_since_prev_death,
+            xp_lost: lost,
+            xp_lost_pct: pct,
+            cause: None,
+        });
         xp_lost_total = xp_lost_total.saturating_add(lost);
         xp_lost_pct_total = xp_lost_pct_total.saturating_add(pct);
         if record.session_id == machine.session_id {
@@ -1624,6 +2023,9 @@ pub fn reduce(
             *part_deaths.entry(part_name.clone()).or_insert(0) += 1;
         }
     }
+    death_log_all.reverse();
+    death_log_all.truncate(MAX_DEATH_LOG);
+
     let (xp_lost_level, xp_lost_pct_level) = epoch_losses
         .get(&machine.level_epoch)
         .copied()
@@ -1645,11 +2047,6 @@ pub fn reduce(
             let rate_per_ms = rate as f64 / 3_600_000.0;
             for record in &machine.death_records {
                 if record.level_epoch != machine.level_epoch {
-                    continue;
-                }
-                if let Some(own) = own_character
-                    && record.name != own
-                {
                     continue;
                 }
                 let at_ms = record.level_active_ms.clamp(last_ms, elapsed);
@@ -1745,28 +2142,39 @@ pub fn reduce(
         .clone()
         .or_else(|| (!game.patch.is_empty()).then(|| game.patch.clone()));
 
-    let auto_atlas_counts: BTreeMap<String, u32> = game
-        .atlas
+    let target_league = sessions
         .iter()
-        .filter_map(|tree| {
-            let raw = machine
-                .char_stats
-                .auto_atlas_counts
-                .get(&tree.id)
-                .copied()
-                .unwrap_or(0);
-            let clamped = raw.min(tree.notables);
-            (clamped > 0).then(|| (tree.id.clone(), clamped))
-        })
-        .collect();
-    let campaign_bonuses = build_campaign_bonuses(game, &machine, progress, area_part.as_deref());
+        .rev()
+        .filter(|s| s.owner.as_ref() == target_char.as_ref())
+        .find_map(|s| s.league.as_deref())
+        .or_else(|| {
+            target_char
+                .as_ref()
+                .and_then(|n| progress.linked_characters.get(n))
+                .map(|c| c.league.as_str())
+                .filter(|l| !l.is_empty())
+        });
+    let AtlasProgress {
+        counts: auto_atlas_counts,
+        key: atlas_key,
+        unclear: unclear_atlas_counts,
+    } = atlas_for_character(
+        events,
+        sessions,
+        game,
+        target_char.as_deref(),
+        target_league,
+    );
+    let campaign_bonuses = build_campaign_bonuses(
+        game,
+        &machine,
+        progress,
+        target_char.as_deref(),
+        area_part.as_deref(),
+    );
     let ascension_trials = build_ascension_trials(game, &machine);
 
-    let own_tail_ms = if machine.active_is_foreign {
-        0
-    } else {
-        tail_ms
-    };
+    let own_tail_ms = if target_char.is_some() { tail_ms } else { 0 };
     let mut map_runs = Vec::with_capacity(machine.completed_maps.len() + 1);
     if let Some(active) = &machine.active_map {
         let extra = if active.inside { own_tail_ms } else { 0 };
@@ -1805,7 +2213,6 @@ pub fn reduce(
         &machine,
         &StatsInput {
             level,
-            own_character,
             area_part: area_part.as_deref(),
             tail_ms,
             own_tail_ms,
@@ -1819,12 +2226,28 @@ pub fn reduce(
         },
     );
 
-    RunState {
-        has_real_events: machine.any_event,
-        detected_in_session: machine.detected_in_session,
-        latest_session_ts_ms: machine.latest_session_ts_ms,
+    let run = RunState {
+        has_real_events: !events.is_empty(),
+        detected_in_session: confidence == CharacterConfidence::Confirmed,
+        character_confidence: confidence,
+        owner_reason: if is_view_override {
+            session_owner::OwnerReason::Viewing
+        } else {
+            latest_session.map(|s| s.reason).unwrap_or_default()
+        },
+        game_closed: machine.closed,
+        atlas_uncertain: target_league.is_none(),
+        unclear_history,
+        possible_history,
+        unclear_atlas_counts,
+        atlas_key,
+        latest_session_ts_ms,
         patch,
-        character_name: machine.character.clone(),
+        character_name: if confidence == CharacterConfidence::None {
+            None
+        } else {
+            target_char
+        },
         character_class: machine.class.clone(),
         level,
         level_source,
@@ -1854,6 +2277,9 @@ pub fn reduce(
         xp_lost_level,
         xp_lost_pct_level,
         death_xp_penalty_pct,
+        death_log: death_log_all,
+        death_causes: BTreeMap::new(),
+        snapshot_offer: None,
         level_times,
         build_loaded_name: machine.build_loaded.clone(),
         filter_loaded_id: machine.filter_id.clone(),
@@ -1870,12 +2296,35 @@ pub fn reduce(
         stats,
         allocated_passive_ids: machine.passives.clone(),
         recent_log: machine.recent.iter().cloned().collect(),
+    };
+    ReduceOutput {
+        run,
+        attributed_passive_ops,
+        own_death_keys,
     }
+}
+
+pub fn reduce(
+    events: &[LogEvent],
+    game: &GameData,
+    progress: &ProgressState,
+    now_ms: i64,
+) -> RunState {
+    reduce_full(events, game, progress, now_ms).run
+}
+
+pub fn reduce_with_others(
+    events: &[LogEvent],
+    other_players: &HashSet<String>,
+    game: &GameData,
+    progress: &ProgressState,
+    now_ms: i64,
+) -> RunState {
+    reduce_full_with_others(events, other_players, game, progress, now_ms).run
 }
 
 struct StatsInput<'a> {
     level: Option<u8>,
-    own_character: Option<&'a str>,
     area_part: Option<&'a str>,
     tail_ms: i64,
     own_tail_ms: i64,
@@ -1932,9 +2381,7 @@ fn build_run_stats(game: &GameData, machine: &Machine<'_>, input: &StatsInput<'_
     let total_active_ms = machine.char_stats.total_active_ms + input.own_tail_ms;
     let secs_since_last_death = machine
         .death_records
-        .iter()
-        .rev()
-        .find(|record| input.own_character.is_none_or(|own| record.name == own))
+        .last()
         .map(|last| ((total_active_ms - last.total_active_ms_at_death).max(0) / 1000) as u64);
     let deadliest_area = input
         .area_deaths
@@ -1995,7 +2442,7 @@ fn build_run_stats(game: &GameData, machine: &Machine<'_>, input: &StatsInput<'_
     }
     let session_count = if machine.char_stats.session_count == 0
         && machine.any_event
-        && machine.pinned.is_none()
+        && machine.target.is_none()
         && machine.area_id.is_some()
     {
         1
@@ -2067,59 +2514,54 @@ fn build_ascension_trials(game: &GameData, machine: &Machine) -> Vec<AscensionTr
         .collect()
 }
 
-pub fn resolve_loaded_character(
-    pinned: Option<&str>,
-    selected_character_session_ms: Option<i64>,
-    detected_in_session: bool,
-    character: Option<&str>,
-    latest_session_ts_ms: i64,
-) -> (String, bool) {
-    let user_picked = pinned.is_some()
-        && selected_character_session_ms.is_some_and(|ts| ts >= latest_session_ts_ms);
-    let in_game_detected = detected_in_session && character.is_some();
-    if in_game_detected || user_picked {
-        let key = pinned
-            .or(character)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .unwrap_or("_default")
-            .to_owned();
-        (key, true)
-    } else {
-        ("_default".to_owned(), false)
-    }
-}
-
-pub fn discovered_characters(events: &[LogEvent], game: &GameData) -> Vec<CharacterProfile> {
-    let mut machine = Machine::new(game, None);
-    let mut found: std::collections::BTreeMap<String, CharacterProfile> =
-        std::collections::BTreeMap::new();
-    for event in events {
-        machine.apply(event);
-        if machine.detected_in_session
-            && let Some(name) = machine.character.as_deref()
-        {
-            let area_name = machine
-                .area_id
-                .as_deref()
-                .and_then(|id| game.area(id).map(|area| area.name.clone()))
-                .or_else(|| machine.scene_name.clone());
-            let entry = found
-                .entry(name.to_owned())
-                .or_insert_with(|| CharacterProfile {
-                    name: name.to_owned(),
-                    ..CharacterProfile::default()
-                });
-            if machine.class.is_some() {
-                entry.class_name.clone_from(&machine.class);
+pub fn discovered_characters(
+    events: &[LogEvent],
+    sessions: &[SessionOwner],
+    game: &GameData,
+) -> Vec<CharacterProfile> {
+    let mut found: BTreeMap<String, CharacterProfile> = BTreeMap::new();
+    for session in sessions {
+        if session.confidence != CharacterConfidence::Confirmed {
+            continue;
+        }
+        let Some(owner) = &session.owner else {
+            continue;
+        };
+        let entry = found
+            .entry(owner.clone())
+            .or_insert_with(|| CharacterProfile {
+                name: owner.clone(),
+                detected_in_journal_ms: Some(session.start_ts_ms),
+                ..CharacterProfile::default()
+            });
+        entry.last_seen_ms = events[session.end_idx - 1].ts_ms;
+        let mut area_id: Option<&str> = None;
+        let mut scene_name: Option<&str> = None;
+        for event in &events[session.start_idx..session.end_idx] {
+            match &event.kind {
+                LogEventKind::AreaEntered { area_id: id, .. } => {
+                    area_id = Some(id.as_str());
+                    scene_name = None;
+                }
+                LogEventKind::SceneChanged { name } => scene_name = Some(name.as_str()),
+                LogEventKind::LevelUp { name, class, level }
+                | LogEventKind::CharacterWhois {
+                    name, class, level, ..
+                } if name.eq_ignore_ascii_case(owner)
+                    && !matches!(&event.kind, LogEventKind::CharacterWhois { area, .. }
+                        if !area_matches(game, area_id, scene_name, area.as_deref())) =>
+                {
+                    let area_name = area_id
+                        .and_then(|id| game.area(id).map(|area| area.name.clone()))
+                        .or_else(|| scene_name.map(str::to_owned));
+                    entry.class_name = Some(class.clone());
+                    entry.level = Some(*level);
+                    if area_name.is_some() {
+                        entry.area_name = area_name;
+                    }
+                }
+                _ => {}
             }
-            if machine.level.is_some() {
-                entry.level = machine.level;
-            }
-            if area_name.is_some() {
-                entry.area_name = area_name;
-            }
-            entry.last_seen_ms = entry.last_seen_ms.max(event.ts_ms);
         }
     }
     found.into_values().collect()
@@ -2295,19 +2737,14 @@ fn build_campaign_bonuses(
     game: &GameData,
     machine: &Machine<'_>,
     progress: &ProgressState,
+    target_char: Option<&str>,
     area_part: Option<&str>,
 ) -> Vec<CampaignBonus> {
-    let (char_key, _) = resolve_loaded_character(
-        progress.pinned_character.as_deref(),
-        progress.selected_character_session_ms,
-        machine.detected_in_session,
-        machine.character.as_deref(),
-        machine.latest_session_ts_ms,
-    );
-    let overrides = progress.claimed_bonuses.get(&char_key);
+    let char_key = target_char.unwrap_or("_default");
+    let overrides = progress.claimed_bonuses.get(char_key);
     let (linked_earned, linked_chosen) = progress
         .linked_characters
-        .get(&char_key)
+        .get(char_key)
         .map(detect_linked_campaign_bonuses)
         .unwrap_or_default();
     let visited_set: HashSet<&str> = machine.visited.iter().map(String::as_str).collect();
@@ -2398,7 +2835,30 @@ fn build_campaign_bonuses(
         .collect()
 }
 
+pub fn apply_death_causes(run: &mut RunState, causes: &BTreeMap<String, DeathCause>) {
+    let mut counts: BTreeMap<String, u32> = BTreeMap::new();
+    for entry in &mut run.death_log {
+        let key = death_key(entry.ts_ms, entry.occurrence);
+        if let Some(&cause) = causes.get(&key) {
+            entry.cause = Some(cause);
+            *counts.entry(cause.as_str().to_owned()).or_insert(0) += 1;
+        } else {
+            entry.cause = None;
+        }
+    }
+    run.death_causes = counts;
+}
+
 pub fn build_vetting(events: &[LogEvent], unmatched: &[UnmatchedLine]) -> VettingReport {
+    let empty = HashSet::new();
+    build_vetting_with_names(events, unmatched, &empty)
+}
+
+pub fn build_vetting_with_names(
+    events: &[LogEvent],
+    unmatched: &[UnmatchedLine],
+    known_other_names: &HashSet<String>,
+) -> VettingReport {
     let mut counts: HashMap<&'static str, (u32, Option<String>)> = HashMap::new();
     let mut patch = None;
     for event in events {
@@ -2427,14 +2887,23 @@ pub fn build_vetting(events: &[LogEvent], unmatched: &[UnmatchedLine]) -> Vettin
     let mut seen = HashSet::new();
     let unmatched_system_lines = unmatched
         .iter()
+        .filter_map(|line| {
+            crate::parser::redact_unmatched_system_line_with_names(&line.text, known_other_names)
+                .map(|text| UnmatchedLine {
+                    ts_ms: line.ts_ms,
+                    ts: line.ts.clone(),
+                    text,
+                })
+        })
         .filter(|line| seen.insert(line.text.clone()))
         .take(MAX_REPORT_UNMATCHED)
-        .cloned()
         .collect();
     VettingReport {
+        redacted: true,
         patch,
         signals,
         unmatched_system_lines,
+        cleanup_error: None,
     }
 }
 

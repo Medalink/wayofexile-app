@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
@@ -22,6 +22,9 @@ const READ_BUFFER_BYTES: usize = 256 * 1024;
 pub struct TailState {
     pub log_path: Option<String>,
     pub byte_offset: u64,
+    pub prefix_hash: Option<String>,
+    pub checkpoint_hash: Option<String>,
+    pub pending_journal_len: Option<u64>,
     pub file_len: u64,
     pub last_line_ts: i64,
     pub last_line_text: String,
@@ -121,7 +124,7 @@ fn read_batch(log_path: &Path, start_offset: u64, floor_ts: Option<i64>) -> Resu
         batch.last_stamped_ts = batch.last_stamped_ts.max(stamped_ts);
         match parsed {
             ParsedLine::Event(event) => {
-                if floor_ts.is_none_or(|floor| event.ts_ms > floor) {
+                if floor_ts.is_none_or(|floor| event.ts_ms >= floor) {
                     batch.events.push(event);
                 }
             }
@@ -152,6 +155,7 @@ fn vetting_additions(
     paths: &Paths,
     events: &[LogEvent],
     unmatched: &[UnmatchedLine],
+    known_other_names: &HashSet<String>,
 ) -> Result<Vec<VettingEntry>> {
     if events.is_empty() && unmatched.is_empty() {
         return Ok(Vec::new());
@@ -188,46 +192,237 @@ fn vetting_additions(
         if stored_unmatched >= MAX_STORED_UNMATCHED {
             break;
         }
-        if seen_text.insert(line.text.clone()) {
+        let Some(redacted) =
+            parser::redact_unmatched_system_line_with_names(&line.text, known_other_names)
+        else {
+            continue;
+        };
+        if seen_text.insert(redacted.clone()) {
             stored_unmatched += 1;
             additions.push(VettingEntry::Unmatched {
                 ts_ms: line.ts_ms,
                 ts: line.ts.clone(),
-                text: line.text.clone(),
+                text: redacted,
             });
         }
     }
     Ok(additions)
 }
 
+pub fn purge_vetting_with_names(paths: &Paths, known_other_names: &HashSet<String>) -> Result<()> {
+    let path = paths.vetting();
+    let mut changed = false;
+    if path.is_file() {
+        let contents =
+            fs::read(&path).map_err(|err| Error::io(format!("reading {}", path.display()), err))?;
+        let entries = contents
+            .split(|&b| b == b'\n')
+            .filter(|line| !line.is_empty());
+        let mut seen_signals: HashSet<(String, Option<String>)> = HashSet::new();
+        let mut seen_text: HashSet<String> = HashSet::new();
+        let mut cleaned = Vec::new();
+        for line in entries {
+            let Ok(entry) = serde_json::from_slice(line) else {
+                changed = true;
+                continue;
+            };
+            match entry {
+                VettingEntry::Signal { key, ts_ms, sample } => {
+                    if seen_signals.insert((key.clone(), sample.clone())) {
+                        cleaned.push(VettingEntry::Signal { key, ts_ms, sample });
+                    } else {
+                        changed = true;
+                    }
+                }
+                VettingEntry::Unmatched { ts_ms, ts, text } => {
+                    let Some(redacted) =
+                        parser::redact_unmatched_system_line_with_names(&text, known_other_names)
+                    else {
+                        changed = true;
+                        continue;
+                    };
+                    if redacted != text {
+                        changed = true;
+                    }
+                    if seen_text.insert(redacted.clone()) {
+                        cleaned.push(VettingEntry::Unmatched {
+                            ts_ms,
+                            ts,
+                            text: redacted,
+                        });
+                    } else {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            let mut buf = String::new();
+            for entry in &cleaned {
+                let line = serde_json::to_string(entry)
+                    .map_err(|err| Error::json("encoding vetting.jsonl", err))?;
+                buf.push_str(&line);
+                buf.push('\n');
+            }
+            store::write_atomic(&path, buf.as_bytes())?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn names_from_events(events: &[LogEvent]) -> HashSet<String> {
+    let mut names = HashSet::new();
+    for event in events {
+        match &event.kind {
+            LogEventKind::PlayerPresence { name, .. }
+            | LogEventKind::LevelUp { name, .. }
+            | LogEventKind::CharacterWhois { name, .. }
+            | LogEventKind::Death { name } => {
+                names.insert(name.to_ascii_lowercase());
+            }
+            LogEventKind::ChatMessage {
+                sender, outgoing, ..
+            } if !*outgoing => {
+                names.insert(sender.to_ascii_lowercase());
+            }
+            _ => {}
+        }
+    }
+    names
+}
+
 pub fn ingest(paths: &Paths, log_path: &Path) -> Result<IngestReport> {
-    Ok(ingest_with_events(paths, log_path)?.0)
+    Ok(ingest_with_events(paths, log_path, None)?.0)
+}
+
+fn fingerprints(path: &Path, end: u64) -> Result<(String, String)> {
+    let read = || -> std::io::Result<_> {
+        let mut file = File::open(path)?;
+        let mut bytes = vec![0; end.min(256) as usize];
+        file.read_exact(&mut bytes)?;
+        let first = crate::builds::short_hash(&String::from_utf8_lossy(&bytes));
+        file.seek(SeekFrom::Start(end.saturating_sub(256)))?;
+        file.read_exact(&mut bytes)?;
+        Ok((
+            first,
+            crate::builds::short_hash(&String::from_utf8_lossy(&bytes)),
+        ))
+    };
+    read().map_err(|err| Error::io("checking game log position", err))
+}
+
+fn resume_after_cut(paths: &Paths, batch: &mut Batch, floor: i64) -> Result<()> {
+    if batch
+        .events
+        .first()
+        .is_some_and(|event| event.ts_ms == floor)
+    {
+        let mut previous = store::read_jsonl::<LogEvent>(&paths.journal())?
+            .into_iter()
+            .filter(|event| event.ts_ms == floor)
+            .collect::<Vec<_>>();
+        batch.events.retain(|event| {
+            if let Some(pos) = previous.iter().position(|old| old == event) {
+                previous.swap_remove(pos);
+                return false;
+            }
+            true
+        });
+    }
+    if let Some(first) = batch.events.first()
+        && !crate::session_owner::is_session_boundary(first)
+    {
+        batch.events.insert(
+            0,
+            LogEvent {
+                ts_ms: first.ts_ms,
+                ts: first.ts.clone(),
+                kind: LogEventKind::SessionStart,
+            },
+        );
+    }
+    Ok(())
 }
 
 pub(crate) fn ingest_with_events(
     paths: &Paths,
     log_path: &Path,
-) -> Result<(IngestReport, Vec<LogEvent>)> {
+    cached_names: Option<&HashSet<String>>,
+) -> Result<(IngestReport, Vec<LogEvent>, u64)> {
     let mut state: TailState = store::read_json_or_default(&paths.tail_state())?;
     let Ok(meta) = fs::metadata(log_path) else {
-        return Ok((IngestReport::default(), Vec::new()));
+        return Ok((IngestReport::default(), Vec::new(), 0));
     };
     let path_text = log_path.to_string_lossy().into_owned();
+    if let Some(len) = state.pending_journal_len.take()
+        && fs::metadata(paths.journal()).is_ok_and(|m| m.len() > len)
+    {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(paths.journal())
+            .and_then(|file| file.set_len(len))
+            .map_err(|err| Error::io("recovering unfinished journal append", err))?;
+    }
     let reset = state
         .log_path
         .as_deref()
         .is_none_or(|previous| !same_log_path(previous, &path_text))
-        || meta.len() < state.byte_offset;
+        || meta.len() < state.byte_offset
+        || if let (Some(first), Some(last)) = (&state.prefix_hash, &state.checkpoint_hash) {
+            let (prefix, checkpoint) = fingerprints(log_path, state.byte_offset)?;
+            prefix != *first || checkpoint != *last
+        } else {
+            false
+        };
     let start_offset = if reset { 0 } else { state.byte_offset };
     let floor_ts = if start_offset == 0 {
         store::last_journal_ts(&paths.journal())
     } else {
         None
     };
-    let batch = read_batch(log_path, start_offset, floor_ts)?;
+    let mut batch = read_batch(log_path, start_offset, floor_ts)?;
+    if let Some(floor) = floor_ts {
+        resume_after_cut(paths, &mut batch, floor)?;
+    }
+    if batch.lines_read == 0 {
+        return Ok((
+            IngestReport {
+                log_found: true,
+                ..IngestReport::default()
+            },
+            Vec::new(),
+            0,
+        ));
+    }
+    let (first, checkpoint) = fingerprints(log_path, batch.new_offset)?;
+    let pre_journal_len = fs::metadata(paths.journal()).map_or(0, |m| m.len());
 
-    store::append_jsonl(&paths.journal(), &batch.events)?;
-    let additions = vetting_additions(paths, &batch.events, &batch.unmatched)?;
+    if !batch.events.is_empty() {
+        state.pending_journal_len = Some(pre_journal_len);
+        store::write_json(&paths.tail_state(), &state)?;
+        store::append_jsonl(&paths.journal(), &batch.events)?;
+        state.pending_journal_len = None;
+    }
+    state.prefix_hash = Some(first);
+    state.checkpoint_hash = Some(checkpoint);
+    let additions = if !batch.events.is_empty() || !batch.unmatched.is_empty() {
+        let mut owned_names = if !batch.unmatched.is_empty() {
+            match cached_names {
+                Some(names) => names.clone(),
+                None => store::read_jsonl::<LogEvent>(&paths.journal())
+                    .map(|events| names_from_events(&events))
+                    .unwrap_or_default(),
+            }
+        } else {
+            HashSet::new()
+        };
+        if !batch.unmatched.is_empty() {
+            owned_names.extend(names_from_events(&batch.events));
+        }
+        vetting_additions(paths, &batch.events, &batch.unmatched, &owned_names)?
+    } else {
+        Vec::new()
+    };
     store::append_jsonl(&paths.vetting(), &additions)?;
 
     state.log_path = Some(path_text);
@@ -263,7 +458,7 @@ pub(crate) fn ingest_with_events(
             .filter(|entry| matches!(entry, VettingEntry::Unmatched { .. }))
             .count(),
     };
-    Ok((report, batch.events))
+    Ok((report, batch.events, pre_journal_len))
 }
 
 fn decode_text(bytes: &[u8]) -> String {

@@ -209,6 +209,10 @@ fn normalize_label(text: &str) -> String {
         .to_ascii_lowercase()
 }
 
+pub fn is_gradable_gear(item_class: &str) -> bool {
+    !slot_prefixes(item_class).is_empty()
+}
+
 fn slot_prefixes(item_class: &str) -> &'static [&'static str] {
     match normalize_label(item_class).as_str() {
         "bodyarmours" | "bodyarmour" => &["bodyarmour"],
@@ -498,11 +502,13 @@ pub fn grade_equipped(
     grade_equipped_with_target(item, build, equipped_slot).map(|(grade, _)| grade)
 }
 
-pub fn grade(item: &ParsedItem, build: Option<&ActiveBuild>) -> ItemGrade {
-    finish_grade(
-        item,
-        build.and_then(|active| best_class_match(item, active)),
-    )
+pub fn grade(item: &ParsedItem, build: Option<&ActiveBuild>) -> Option<ItemGrade> {
+    if !is_gradable_gear(&item.item_class) {
+        return None;
+    }
+    let active = build?;
+    let best = best_class_match(item, active)?;
+    Some(finish_grade(item, Some(best)))
 }
 
 pub fn slot_fallback_item_class(slot: &str) -> &'static str {
@@ -640,5 +646,5 @@ pub fn item_step_match(
 }
 
 pub fn grade_text(raw: &str, build: Option<&ActiveBuild>) -> Option<ItemGrade> {
-    parse_item(raw).map(|item| grade(&item, build))
+    parse_item(raw).and_then(|item| grade(&item, build))
 }

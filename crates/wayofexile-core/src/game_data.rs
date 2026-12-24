@@ -89,6 +89,16 @@ pub struct Passive {
     pub keystone: bool,
     pub ascendancy: Option<String>,
     pub art_key: Option<String>,
+    #[serde(default)]
+    pub atlas_tree: Option<String>,
+    #[serde(default)]
+    pub non_character: bool,
+}
+
+impl Passive {
+    pub fn is_character_tree(&self) -> bool {
+        self.atlas_tree.is_none() && !self.non_character
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]

@@ -21,6 +21,7 @@ const WINDOW_FILE: &str = "window.json";
 const LAST_ITEM_FILE: &str = "last-item.json";
 const VETTING_REPORT_FILE: &str = "vetting-report.json";
 const UPLOAD_STATE_FILE: &str = "upload-state.json";
+const DEATH_CAUSES_FILE: &str = "death-causes.json";
 const ART_DIR: &str = "art";
 const BUILDS_DIR: &str = "builds";
 const SNAPSHOTS_DIR: &str = "snapshots";
@@ -86,6 +87,10 @@ impl Paths {
 
     pub fn upload_state(&self) -> PathBuf {
         self.data_dir.join(UPLOAD_STATE_FILE)
+    }
+
+    pub fn death_causes(&self) -> PathBuf {
+        self.data_dir.join(DEATH_CAUSES_FILE)
     }
 
     pub fn art_dir(&self) -> PathBuf {

@@ -393,6 +393,7 @@ fn public_detail_to_friend_data(
                 },
                 level: detail.level.unwrap_or(0),
                 fetched_ts_ms: now_ms(),
+                source: None,
                 passive_graph_ids: gear.passive_graph_ids,
                 passive_weapon_sets: gear.passive_weapon_sets,
                 passive_variant_overrides: std::collections::BTreeMap::new(),
@@ -614,7 +615,7 @@ pub async fn import_friend_source(
             time_machine,
             url,
         } => {
-            let xml = build_import::load_poeninja_character_xml(
+            let (xml, league) = build_import::load_poeninja_character_xml(
                 &workspace,
                 &league,
                 &account,

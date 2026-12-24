@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use crate::model::{ChatChannel, ChatCommandKind, LogEvent, LogEventKind};
 
 const SNIPPET_MAX_CHARS: usize = 120;
@@ -254,10 +256,18 @@ fn parse_tagged(body: &str) -> Option<LogEventKind> {
         });
     }
     match body {
-        "[WINDOW] Gained focus" => Some(LogEventKind::WindowFocus { focused: true }),
-        "[WINDOW] Lost focus" | "Closing game gracefully" => {
-            Some(LogEventKind::WindowFocus { focused: false })
-        }
+        "[WINDOW] Gained focus" => Some(LogEventKind::WindowFocus {
+            focused: true,
+            closed: false,
+        }),
+        "[WINDOW] Lost focus" => Some(LogEventKind::WindowFocus {
+            focused: false,
+            closed: false,
+        }),
+        "Closing game gracefully" => Some(LogEventKind::WindowFocus {
+            focused: false,
+            closed: true,
+        }),
         _ => None,
     }
 }
@@ -467,6 +477,8 @@ fn parse_chat_command(text: &str) -> Option<LogEventKind> {
         return reply(ChatCommandKind::Played, value);
     }
     if let Some(value) = text
+        .strip_prefix("More than ")
+        .unwrap_or(text)
         .strip_suffix(" monsters remain.")
         .filter(|value| numeric(value))
     {
@@ -487,6 +499,219 @@ fn is_noise_system_line(text: &str) -> bool {
         || text.contains('@')
 }
 
+fn is_ladder_line(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    if let Some((rank, rest)) = trimmed.split_once(". ")
+        && !rank.is_empty()
+        && rank.bytes().all(|b| b.is_ascii_digit())
+        && !rest.trim_start().is_empty()
+    {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.contains("is ranked")
+        || lower.contains("on the ladder")
+        || lower.contains("ladder rank")
+        || lower.contains("current rank")
+        || lower.contains("rank #")
+}
+
+fn contains_whole_word(lower: &str, word: &str) -> bool {
+    let is_word = |ch: Option<char>| ch.is_some_and(|c| c.is_ascii_alphanumeric());
+    lower.match_indices(word).any(|(start, _)| {
+        let end = start + word.len();
+        !is_word(lower[..start].chars().next_back()) && !is_word(lower[end..].chars().next())
+    })
+}
+
+fn is_chat_shaped_line(text: &str) -> bool {
+    let Some(first) = text.chars().next() else {
+        return false;
+    };
+    if CHAT_PREFIXES.contains(&first) {
+        return true;
+    }
+    if text.starts_with('<')
+        && let Some((_, after)) = text.split_once("> ")
+        && let Some((head, _)) = after.split_once(": ")
+    {
+        return is_character_name(head.trim());
+    }
+    false
+}
+
+fn is_verification_or_secret_line(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    const DROP_PHRASES: [&str; 15] = [
+        "verification code",
+        "security code",
+        "login code",
+        "unlock code",
+        "authentication code",
+        "auth code",
+        "one-time",
+        "2fa",
+        "password",
+        "verify your",
+        "confirm your account",
+        "sent to your email",
+        "api key",
+        "session id",
+        "bearer ",
+    ];
+    if DROP_PHRASES.iter().any(|phrase| lower.contains(phrase)) {
+        return true;
+    }
+    const DROP_WORDS: [&str; 7] = [
+        "code",
+        "token",
+        "jwt",
+        "secret",
+        "apikey",
+        "auth",
+        "sessionid",
+    ];
+    DROP_WORDS
+        .iter()
+        .any(|word| contains_whole_word(&lower, word))
+}
+
+fn mask_known_names(text: &str, known_other_names: &HashSet<String>) -> String {
+    if known_other_names.is_empty() {
+        return text.to_owned();
+    }
+    let is_name_char = |ch: char| ch.is_alphanumeric() || matches!(ch, '_' | '-');
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while !rest.is_empty() {
+        if let Some(ch) = rest.chars().next()
+            && !is_name_char(ch)
+        {
+            out.push(ch);
+            rest = &rest[ch.len_utf8()..];
+            continue;
+        }
+        let end = rest
+            .find(|ch: char| !is_name_char(ch))
+            .unwrap_or(rest.len());
+        let token = &rest[..end];
+        if token.chars().count() >= 2 && known_other_names.contains(&token.to_ascii_lowercase()) {
+            out.push_str("<name>");
+        } else {
+            out.push_str(token);
+        }
+        rest = &rest[end..];
+    }
+    out
+}
+
+fn mask_player_verb_subject(text: &str) -> String {
+    const SAFE_SUBJECTS: [&str; 18] = [
+        "you", "your", "this", "that", "the", "an", "a", "no", "cannot", "unable", "failed",
+        "error", "item", "area", "map", "passive", "quest", "skill",
+    ];
+    const PLAYER_VERBS: [&str; 22] = [
+        " has joined",
+        " has left",
+        " has been slain",
+        " was slain",
+        " has been",
+        " has died",
+        " has invited",
+        " has accepted",
+        " has declined",
+        " has requested",
+        " has cancelled",
+        " has traded",
+        " is now level",
+        " is a level",
+        " is currently online",
+        " is currently offline",
+        " is not currently online",
+        " is online",
+        " is offline",
+        " joined your",
+        " left your",
+        " whispered",
+    ];
+    let lower = text.to_ascii_lowercase();
+    for verb in PLAYER_VERBS {
+        if let Some(pos) = lower.find(verb) {
+            let before = text[..pos].trim_end();
+            let (prefix, candidate) = if let Some(rest) = before.strip_prefix('<')
+                && let Some((_, after)) = rest.split_once("> ")
+            {
+                ("<tag> ", after.trim())
+            } else {
+                ("", before.trim())
+            };
+            if candidate.contains(char::is_whitespace) || candidate.is_empty() {
+                continue;
+            }
+            let subject_lower = candidate.to_ascii_lowercase();
+            if candidate != "<name>"
+                && !SAFE_SUBJECTS.contains(&subject_lower.as_str())
+                && is_character_name(candidate)
+            {
+                return format!("{prefix}<name>{}", &text[pos..]);
+            }
+        }
+    }
+    text.to_owned()
+}
+
+fn replace_digit_runs(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch.is_ascii_digit() {
+            out.push('#');
+            while let Some(&next) = chars.peek() {
+                if next.is_ascii_digit() {
+                    chars.next();
+                } else if next == ',' {
+                    let mut clone = chars.clone();
+                    clone.next();
+                    if clone.peek().is_some_and(char::is_ascii_digit) {
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+pub fn redact_unmatched_system_line_with_names(
+    text: &str,
+    known_other_names: &HashSet<String>,
+) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty()
+        || is_noise_system_line(trimmed)
+        || is_chat_shaped_line(trimmed)
+        || is_verification_or_secret_line(trimmed)
+        || is_ladder_line(trimmed)
+    {
+        return None;
+    }
+    let masked_known = mask_known_names(trimmed, known_other_names);
+    let masked = mask_player_verb_subject(&masked_known);
+    let redacted = replace_digit_runs(&masked);
+    let truncated: String = redacted.chars().take(UNMATCHED_MAX_CHARS).collect();
+    (!truncated.is_empty()).then_some(truncated)
+}
+
+pub fn redact_unmatched_system_line(text: &str) -> Option<String> {
+    redact_unmatched_system_line_with_names(text, &HashSet::new())
+}
+
 fn classify_system(stamp: &Stamp, text: &str) -> ParsedLine {
     if text.is_empty() {
         return ParsedLine::Ignored;
@@ -501,13 +726,13 @@ fn classify_system(stamp: &Stamp, text: &str) -> ParsedLine {
     if let Some(kind) = kind {
         return stamp.event(kind);
     }
-    if is_noise_system_line(text) {
+    let Some(redacted) = redact_unmatched_system_line(text) else {
         return ParsedLine::Ignored;
-    }
+    };
     ParsedLine::UnmatchedSystem {
         ts_ms: stamp.ts_ms,
         ts: stamp.ts.clone(),
-        text: text.chars().take(UNMATCHED_MAX_CHARS).collect(),
+        text: redacted,
     }
 }
 

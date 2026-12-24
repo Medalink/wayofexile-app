@@ -93,12 +93,12 @@ pub fn apply_overlay_now(app: &AppHandle, config: OverlayConfig) -> Result<Overl
 }
 
 pub fn snapshot(app: &AppHandle) -> Result<AppSnapshot, String> {
-    let mut snapshot = app.state::<Workspace>().load_snapshot().map_err(text)?;
+    let workspace = app.state::<Workspace>();
+    let mut snapshot = workspace.load_snapshot().map_err(text)?;
+    snapshot.vetting.cleanup_error = workspace.vetting_cleanup_error();
     if snapshot.overlay.needs_xprisk_migration()
         && let Some((width, height, scale)) = overlay::screen_bounds_and_scale(app)
-        && let Ok(migrated) = app
-            .state::<Workspace>()
-            .migrate_xprisk_for_screen(width, height, scale)
+        && let Ok(migrated) = workspace.migrate_xprisk_for_screen(width, height, scale)
     {
         snapshot.overlay = migrated;
     }

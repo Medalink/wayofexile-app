@@ -100,6 +100,40 @@ fn game_dir_in_library(library: &Path) -> Option<PathBuf> {
     default.is_dir().then_some(default)
 }
 
+fn standalone_registry_game_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let output = std::process::Command::new("reg")
+            .args([
+                "query",
+                r"HKCU\Software\GrindingGearGames\Path of Exile 2",
+                "/v",
+                "InstallLocation",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        for line in stdout.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("InstallLocation")
+                && let Some((_, value)) = rest.split_once("REG_SZ")
+            {
+                let path = PathBuf::from(value.trim());
+                if path.is_dir() {
+                    return Some(path);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn find_game_dir(home: Option<&Path>) -> Option<PathBuf> {
     let mut libraries = Vec::new();
     for root in steam_roots(home) {
@@ -112,6 +146,9 @@ fn find_game_dir(home: Option<&Path>) -> Option<PathBuf> {
         .iter()
         .find_map(|library| game_dir_in_library(library))
     {
+        return Some(found);
+    }
+    if let Some(found) = standalone_registry_game_dir() {
         return Some(found);
     }
     let mut standalone = Vec::new();

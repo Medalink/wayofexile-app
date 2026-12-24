@@ -1,6 +1,6 @@
 import { init, openDialog, closeDialog, place, toast } from "./signal/signal.js";
 import {
-  WIDGETS, PRESETS, GEM_ROW_LIMIT, XPRISK_DEFAULT_Y, XPRISK_WIDTH_MIN, XPRISK_WIDTH_MAX, isXpriskAuto, fitXprisk, clampXpriskWidth, gemCount, h, icon, choiceItem, errorText, tauriInvoke, tauriListen, num, finite, compact, duration,
+  isOlderState, WIDGETS, PRESETS, GEM_ROW_LIMIT, XPRISK_DEFAULT_Y, XPRISK_WIDTH_MIN, XPRISK_WIDTH_MAX, isXpriskAuto, fitXprisk, clampXpriskWidth, gemCount, h, icon, choiceItem, errorText, tauriInvoke, tauriListen, num, finite, compact, fmtDateTime, duration,
   indexGame, partForRun, stepLists, primaryVendorRegex, filterAdvice, pobImpactSummary, pobImpactDeltas, applyPreset, applyOverlayStyle, withWidget, ignoresClicks, bundledArtUrl, createWidgetNode, fillWidget, placeWidgetNode, attachDrag,
 } from "./shared.js";
 import { initTitlebar } from "./titlebar.js";
@@ -63,6 +63,13 @@ const artCache = new Map();
 const tileInfo = new WeakMap();
 const graders = [];
 let lastGradeSig = "";
+let lastGradeStatus = null;
+let deathsExpanded = false;
+let pendingDeathFocus = null;
+let compareSlowTimer = 0;
+let websiteChars = null;
+let websiteCharsBusy = false;
+let websiteCharsConfirmSlug = null;
 let ruler = null;
 let vendorEditBuildId = null;
 let filterEditBuildId = null;
@@ -219,6 +226,84 @@ function applySnapshot(next) {
 function fmtClock(ms) {
   if (!finite(ms) || ms <= 0) return "-";
   return new Date(ms).toLocaleTimeString("en-GB", { timeZone: "UTC" });
+}
+
+function fmtDeathStamp(entry) {
+  if (finite(entry?.tsMs) && entry.tsMs > 0) {
+    return fmtDateTime(entry.tsMs, { seconds: true, logClock: true });
+  }
+  return entry?.ts ? entry.ts.slice(0, 8) : "-";
+}
+
+function fmtOfferTime(ms) {
+  return fmtDateTime(ms);
+}
+
+function offerStorageKey(charKey) {
+  return `woex.dismissedOffer.${charKey}`;
+}
+
+function offerKey(offer) {
+  return offer ? `${offer.path}|${offer.savedTsMs}` : "";
+}
+
+function isOfferDismissed(charKey, offer) {
+  if (!charKey || !offer) return false;
+  try {
+    return localStorage.getItem(offerStorageKey(charKey)) === offerKey(offer);
+  } catch {
+    return false;
+  }
+}
+
+function dismissOffer(charKey, offer) {
+  if (!charKey || !offer) return;
+  try {
+    localStorage.setItem(offerStorageKey(charKey), offerKey(offer));
+  } catch {
+    return;
+  }
+}
+
+function clearDismissedOffer(charKey) {
+  if (!charKey) return;
+  try {
+    localStorage.removeItem(offerStorageKey(charKey));
+  } catch {
+    return;
+  }
+}
+
+function isGradableClassJs(itemClass) {
+  const norm = String(itemClass || "").replace(/[^a-z0-9]/gi, "").toLowerCase();
+  const known = new Set([
+    "bodyarmours", "bodyarmour", "helmets", "helmet", "gloves", "boots", "belts", "belt",
+    "amulets", "amulet", "rings", "ring", "lifeflasks", "manaflasks", "flasks", "charms",
+    "jewels", "jewel", "foci", "focus", "quivers", "bucklers", "targes",
+    "sceptres", "wands", "staves", "bows", "daggers", "spears", "flails", "crossbows",
+    "talismans", "quarterstaves", "warstaves", "claws", "traps",
+  ]);
+  if (known.has(norm)) return true;
+  return norm.endsWith("shields") || ["swords", "axes", "maces"].some((k) => norm.endsWith(k));
+}
+
+function classifyItemText(raw) {
+  const lines = String(raw || "").split(/\r?\n/).slice(0, 6);
+  const clsLine = lines.find((line) => line.trimStart().startsWith("Item Class:"));
+  if (!clsLine) return "not-item";
+  const cls = clsLine.slice(clsLine.indexOf(":") + 1).trim();
+  if (!cls || !isGradableClassJs(cls)) return "non-gear";
+  return snap?.activeBuild ? "guide-no-slot" : "needs-source";
+}
+
+function gradeEmptyMessage(reason, message) {
+  if (reason === "waiting") return message || "Comparing with PoB2...";
+  if (reason === "failed") return message || "PoB2 could not compare this item. Try again or recalculate in Equipment.";
+  if (reason === "non-gear") return "No verdict for this item type.";
+  if (reason === "guide-no-slot") return "Your guide has no target for this slot. Load a character snapshot to compare it with PoB2.";
+  if (reason === "needs-source") return "Select a guide or load a character snapshot to grade gear.";
+  if (reason === "not-item") return "Not a PoE2 item.";
+  return "Paste an item above or press Ctrl+C in-game to compare.";
 }
 
 function hideHoverTip() {
@@ -735,6 +820,15 @@ function formatXpLostSummary(run) {
   return { label, badge, title: parts.join(" · "), danger: true };
 }
 
+function showUnclearHistory(id, run) {
+  const note = $(id);
+  const amount = run.unclearHistory;
+  note.hidden = !amount?.sessions;
+  if (note.hidden) return;
+  const share = amount.seconds ? duration(amount.seconds) : `${amount.sessions} session${amount.sessions === 1 ? "" : "s"}`;
+  setText(note, `${share} may belong to another of your characters.`);
+}
+
 function renderStage() {
   const run = snap.run;
   const level = finite(run.level) ? run.level : null;
@@ -771,6 +865,7 @@ function renderStage() {
     badge.hidden = true;
   }
   setText($("jx-sess"), run.hasRealEvents ? duration(run.sessionSecs) : "-");
+  showUnclearHistory("jx-history-note", run);
   setText($("jx-deaths"), finite(run.deaths) ? String(run.deaths) : "-");
   const xpLostBadge = $("jx-xp-lost");
   const xpLostInfo = formatXpLostSummary(run);
@@ -830,7 +925,7 @@ function renderStage() {
     const counts = snap.progress?.atlasCounts ?? {};
     const totalPts = game.atlas.reduce((sum, tree) => sum + (counts[tree.id] ?? 0), 0);
     const totalCap = game.atlas.reduce((sum, tree) => sum + (tree.notables ?? 0), 0);
-    setText($("jx-atlas-badge"), `${totalPts}/${totalCap}`);
+    setText($("jx-atlas-badge"), `${totalPts}/${totalCap}${run.atlasUncertain ? " · Not certain" : ""}`);
     renderIf("atlas", game.atlas.map((tree) => `${tree.id}:${counts[tree.id] ?? 0}`).join(), () => {
       $("jx-atlas-rows").replaceChildren(...game.atlas.map((tree) => {
         const count = counts[tree.id] ?? 0;
@@ -1188,10 +1283,30 @@ function renderChrome() {
   setText($("scan-patch-badge"), patch);
   setText($("m-log"), fmtClock(health.lastReadTsMs));
   const activeChar = snap.activeCharacter ?? null;
-  setText($("char-btn-name"), activeChar ?? "Waiting...");
-  setData($("char-dot"), "tone", activeChar ? "success" : "pending");
+  const charConfidence = run.characterConfidence;
+  const charBtn = $("char-btn");
+  const charState = $("char-state");
+  setText($("char-btn-name"), activeChar || "Waiting...");
+  setData($("char-dot"), "tone", charConfidence === "confirmed" ? "success" : charConfidence === "assumed" ? "accent" : "pending");
+  if (charState) charState.hidden = !(activeChar && charConfidence === "assumed");
+  if (charBtn) {
+    const label = activeChar
+      ? (charConfidence === "assumed"
+        ? `${activeChar}, assumed. Choose or switch character`
+        : `${activeChar}, confirmed. Choose or switch character`)
+      : "Waiting for character. Choose or switch character";
+    charBtn.setAttribute("aria-label", label);
+    charBtn.title = characterStatus();
+  }
   const build = snap.activeBuild;
-  setText($("build-btn-name"), build?.name ?? "No build selected");
+  const buildLabel = build?.name ?? "No build selected";
+  setText($("build-btn-name"), buildLabel);
+  const buildBtn = $("build-btn");
+  if (buildBtn) {
+    buildBtn.setAttribute("aria-label", `${buildLabel}. Choose or import build`);
+    buildBtn.title = buildLabel;
+  }
+  updateTabOverflow();
   renderPortrait(false);
   setText($("sb-build"), run.buildLoadedName ?? (build ? "selected" : "none"));
   const filterId = run.filterLoadedId ?? health.configFilterId;
@@ -1664,16 +1779,20 @@ function renderOverlay() {
   if (document.activeElement !== $("ov-accent-color") && cfg.accentColor) $("ov-accent-color").value = cfg.accentColor;
 }
 
-function gradeView(grade) {
-  if (!grade) return h("p", { class: "pw-empty" }, "Not a PoE2 item.");
+function gradeView(grade, emptyReason = null, emptyMessage = null) {
+  if (!grade) return h("p", { class: "pw-empty" }, gradeEmptyMessage(emptyReason, emptyMessage));
   const missing = (grade.matchedMods ?? []).filter((mod) => !mod.matched).length;
   const impact = grade.pobImpact;
   const summary = pobImpactSummary(impact);
   const deltas = pobImpactDeltas(impact);
-  const tone = grade.verdict === "Upgrade" ? "success" : grade.verdict === "Low match" ? "danger" : "pending";
-  const badgeText = impact
-    ? [grade.verdict, summary || (grade.scorePct ? `${grade.scorePct}%` : null)].filter(Boolean).join(" · ")
-    : `${grade.verdict} ${grade.scorePct}%`;
+  const hasMatches = (grade.matchedMods ?? []).length > 0;
+  const noteOnly = Boolean(grade.pobNote) && !impact && !hasMatches && !grade.scorePct;
+  const tone = noteOnly ? "pending" : grade.verdict === "Upgrade" ? "success" : grade.verdict === "Low match" ? "danger" : "pending";
+  const badgeText = noteOnly
+    ? "Unavailable"
+    : impact
+      ? [grade.verdict, summary || (grade.scorePct ? `${grade.scorePct}%` : null)].filter(Boolean).join(" · ")
+      : `${grade.verdict} ${grade.scorePct}%`;
   const extraTips = (impact?.tips ?? []).filter((tip) => !deltas.length || /(Res|cap|Drops|Caps)/i.test(tip));
   const impactNode = impact
     ? h("div", { class: "pw-grade-impact" },
@@ -1681,7 +1800,6 @@ function gradeView(grade) {
         deltas.length ? h("div", { class: "pw-grade-deltas" }, deltas.map((text) => h("span", { class: "pw-grade-delta" }, text))) : null,
         extraTips.length ? h("ul", { class: "pw-grade-tips" }, extraTips.map((tip) => h("li", null, tip))) : null)
     : null;
-  const hasMatches = (grade.matchedMods ?? []).length > 0;
   return h(
     "div",
     { class: "pw-grade-card" },
@@ -1697,13 +1815,21 @@ function gradeView(grade) {
 function mountGrader(slot) {
   const input = h("textarea", { class: "pw-paste", rows: 5, placeholder: "Paste item text copied with Ctrl+C", "aria-label": "Item text" });
   const result = h("div", { class: "pw-grade", "aria-live": "polite" });
-  const show = (grade) => {
-    if (grade) result.replaceChildren(gradeView(grade));
+  const show = (grade, emptyReason = null, emptyMessage = null) => {
+    if (grade || emptyReason) result.replaceChildren(gradeView(grade, emptyReason, emptyMessage));
     else result.replaceChildren();
   };
   const run = async (cmd, args) => {
+    lastGradeStatus = null;
     const grade = await call(cmd, args);
-    if (grade !== undefined) result.replaceChildren(gradeView(grade));
+    if (grade === undefined) return;
+    if (grade) {
+      lastGradeStatus = null;
+      syncGrade(grade);
+    } else if (lastGradeStatus?.reason !== "superseded") {
+      const reason = lastGradeStatus?.reason ?? (args?.raw ? classifyItemText(args.raw) : "not-item");
+      syncGrade(null, reason, lastGradeStatus?.message ?? null);
+    }
   };
   slot.append(
     h("div", { class: "pw-stack" },
@@ -1717,13 +1843,34 @@ function mountGrader(slot) {
   if (snap?.lastGradedItem) show(snap.lastGradedItem);
 }
 
-function syncGrade(grade) {
-  const sig = JSON.stringify(grade ?? null);
+function syncGrade(grade, emptyReason = null, emptyMessage = null) {
+  if (emptyReason === "superseded") return;
+  if (grade) lastGradeStatus = null;
+  const reason = grade ? null : (emptyReason ?? lastGradeStatus?.reason ?? null);
+  const message = grade ? null : (emptyMessage ?? lastGradeStatus?.message ?? null);
+  if (reason === "superseded") return;
+  const sig = JSON.stringify([grade ?? null, reason, message]);
   if (sig === lastGradeSig) return;
   lastGradeSig = sig;
   const cmp = $("gr-compare-result");
-  if (cmp) cmp.replaceChildren(grade ? gradeView(grade) : h("p", { class: "pw-empty" }, "Paste an item above or press Ctrl+C in-game to compare."));
-  for (const show of graders) show(grade);
+  if (cmp) cmp.replaceChildren(gradeView(grade, reason, message));
+  for (const show of graders) show(grade, reason, message);
+}
+
+function updateTabOverflow() {
+  const tabs = document.querySelector(".jx-tabs");
+  if (!tabs) return;
+  const maxScroll = Math.max(0, tabs.scrollWidth - tabs.clientWidth);
+  tabs.dataset.overflowStart = String(tabs.scrollLeft > 2);
+  tabs.dataset.overflowEnd = String(maxScroll - tabs.scrollLeft > 2);
+}
+
+function ensureActiveTabVisible() {
+  const active = document.querySelector('.jx-tabs a[aria-current="page"]');
+  if (active && typeof active.scrollIntoView === "function") {
+    active.scrollIntoView({ inline: "nearest", block: "nearest" });
+  }
+  updateTabOverflow();
 }
 
 function statRow(label, value, note) {
@@ -1790,6 +1937,7 @@ function renderStats() {
       : xpLostPctSession > 0
         ? `-${xpLostPctSession}%`
         : "0 XP";
+  showUnclearHistory("rs-history-note", run);
   const overviewSig = JSON.stringify([
     run.xpPerHour, run.ttlSecs, projectedText, combatPct, run.safeRangeMin, run.safeRangeMax,
     xpLostInfo.label, run.xpLostSession, run.xpLostPctSession, farmingLost, penaltyPct, atRisk,
@@ -1985,6 +2133,136 @@ function renderStats() {
     ));
   });
 
+  const deathLog = run.deathLog ?? [];
+  const deathCauses = run.deathCauses ?? {};
+  const causeChoices = [
+    ["physical", "Physical"],
+    ["fire", "Fire"],
+    ["cold", "Cold"],
+    ["lightning", "Lightning"],
+    ["chaos", "Chaos"],
+    ["unsure", "Unsure"],
+  ];
+  const causeSummary = causeChoices
+    .filter(([key]) => (deathCauses[key] ?? 0) > 0)
+    .map(([key, label]) => `${label} ${deathCauses[key]}`)
+    .join(" · ");
+  const DEATH_PAGE_SIZE = 50;
+  const shownDeaths = deathsExpanded ? deathLog : deathLog.slice(0, DEATH_PAGE_SIZE);
+  const metaCount = deathLog.length
+    ? (shownDeaths.length < deathLog.length ? `${shownDeaths.length} of ${deathLog.length} shown` : `${deathLog.length} shown`)
+    : "0 recorded";
+  setText($("rs-deaths-meta"), deathLog.length ? `${metaCount}${causeSummary ? ` · ${causeSummary}` : ""}` : "0 recorded");
+  const deathsSig = JSON.stringify([shownDeaths, deathLog.length, deathsExpanded, deathCauses]);
+  renderIf("stats-deaths", deathsSig, () => {
+    const table = statTable(
+      [
+        { label: "Time" },
+        { label: "Level", num: true },
+        { label: "Area" },
+        { label: "In zone", num: true },
+        { label: "Since prev", num: true },
+        { label: "Est. XP lost", num: true },
+        { label: "Cause" },
+      ],
+      shownDeaths.map((entry) => {
+        const selectedIdx = causeChoices.findIndex(([key]) => entry.cause === key);
+        const focusIdx = selectedIdx >= 0 ? selectedIdx : 0;
+        const group = h("div", {
+          class: "sd-btn-group",
+          role: "group",
+          "aria-label": "Death cause",
+          onkeydown: (event) => {
+            const buttons = [...group.querySelectorAll("button")];
+            const idx = buttons.indexOf(event.target);
+            if (idx < 0 || !buttons.length) return;
+            let nextIdx = -1;
+            if (event.key === "ArrowRight" || event.key === "ArrowDown") nextIdx = (idx + 1) % buttons.length;
+            else if (event.key === "ArrowLeft" || event.key === "ArrowUp") nextIdx = (idx - 1 + buttons.length) % buttons.length;
+            else if (event.key === "Home") nextIdx = 0;
+            else if (event.key === "End") nextIdx = buttons.length - 1;
+            if (nextIdx < 0) return;
+            event.preventDefault();
+            buttons[idx].tabIndex = -1;
+            buttons[nextIdx].tabIndex = 0;
+            buttons[nextIdx].focus();
+          },
+        },
+        causeChoices.map(([key, label], idx) => h("button", {
+          class: "sd-btn sd-btn-sm",
+          type: "button",
+          tabindex: idx === focusIdx ? 0 : -1,
+          "aria-pressed": String(entry.cause === key),
+          dataset: { deathTs: String(entry.tsMs), deathOcc: String(entry.occurrence ?? 0), cause: key },
+          onclick: async () => {
+            pendingDeathFocus = { tsMs: String(entry.tsMs), occurrence: String(entry.occurrence ?? 0), cause: key };
+            const next = await call("tag_death", { tsMs: entry.tsMs, occurrence: entry.occurrence ?? 0, cause: entry.cause === key ? null : key });
+            if (next) applySnapshot(next);
+            else pendingDeathFocus = null;
+          },
+        }, label)));
+        return {
+          cols: [
+            fmtDeathStamp(entry),
+            entry.level != null ? String(entry.level) : "-",
+            entry.areaName ?? entry.areaId ?? "-",
+            duration(entry.secsInArea ?? 0),
+            finite(entry.secsSincePrevDeath) ? duration(entry.secsSincePrevDeath) : "-",
+            entry.xpLost > 0
+              ? h("span", { class: "st-danger" }, `-${compact(entry.xpLost)}`)
+              : (entry.xpLostPct > 0 ? h("span", { class: "st-danger" }, `-${entry.xpLostPct}%`) : "-"),
+            group,
+          ],
+        };
+      }),
+      "No deaths recorded yet",
+    );
+    const wrap = $("rs-deaths-table");
+    let restoreFocus = null;
+    const active = document.activeElement;
+    if (pendingDeathFocus) {
+      restoreFocus = pendingDeathFocus;
+      pendingDeathFocus = null;
+    } else if (active && wrap.contains(active)) {
+      if (active.classList.contains("st-deaths-more")) {
+        restoreFocus = { more: true };
+      } else if (active.dataset?.deathTs != null && active.dataset?.cause) {
+        restoreFocus = {
+          tsMs: active.dataset.deathTs,
+          occurrence: active.dataset.deathOcc ?? "0",
+          cause: active.dataset.cause,
+        };
+      }
+    }
+    if (deathLog.length > DEATH_PAGE_SIZE) {
+      const moreBtn = h("button", {
+        class: "sd-btn sd-btn-sm st-deaths-more",
+        type: "button",
+        onclick: () => {
+          deathsExpanded = !deathsExpanded;
+          renderStats();
+        },
+      }, deathsExpanded ? `Show first ${DEATH_PAGE_SIZE}` : `Show all ${deathLog.length} deaths`);
+      wrap.replaceChildren(table, moreBtn);
+    } else {
+      wrap.replaceChildren(table);
+    }
+    if (restoreFocus) {
+      const target = restoreFocus.more
+        ? wrap.querySelector(".st-deaths-more")
+        : wrap.querySelector(`button[data-death-ts="${CSS.escape(restoreFocus.tsMs)}"][data-death-occ="${CSS.escape(restoreFocus.occurrence)}"][data-cause="${CSS.escape(restoreFocus.cause)}"]`);
+      if (target) {
+        const group = target.closest(".sd-btn-group");
+        if (group) {
+          for (const btn of group.querySelectorAll("button")) {
+            btn.tabIndex = btn === target ? 0 : -1;
+          }
+        }
+        target.focus();
+      }
+    }
+  });
+
   const party = run.party ?? [];
   setText($("rs-party-meta"), `${party.length} ${party.length === 1 ? "member" : "members"}`);
   const partySig = JSON.stringify(party.map((member) => {
@@ -2041,6 +2319,12 @@ function renderStats() {
 
 function renderVetting() {
   const vetting = snap.vetting;
+  const cleanupErrEl = $("vt-cleanup-err");
+  if (cleanupErrEl) {
+    const errText = vetting.cleanupError ?? "";
+    setText(cleanupErrEl, errText);
+    cleanupErrEl.hidden = !errText;
+  }
   const seen = vetting.signals.filter((signal) => signal.count > 0).length;
   setText($("vt-signals-meta"), `${seen} of ${vetting.signals.length} seen`);
   renderIf("signals", JSON.stringify(vetting.signals), () => {
@@ -2090,9 +2374,14 @@ function renderSettings() {
   status("st-pob-health", health.pobCount > 0, `${health.pobCount} PoB2 builds found`, "No PoB2 builds found");
   status("st-pob-runtime-health", Boolean(pobStatus?.available), pobStatus?.runtimeVersion ? `PoB2 ${pobStatus.runtimeVersion} ready` : "PoB2 engine ready", "PoB2 engine not found");
   status("st-data-health", true, health.artPackCount ? `${health.artPackCount} local overrides` : "Using bundled icons", "");
-  const pinned = snap.progress?.pinnedCharacter ?? null;
-  status("st-char-status", Boolean(pinned), `Locked to ${pinned}`, "Waiting for level-up or /whois");
-  $("st-unpin").disabled = !pinned;
+  const stConfidence = snap.run.characterConfidence;
+  status(
+    "st-char-status",
+    stConfidence === "confirmed",
+    characterStatus(),
+    characterStatus(),
+  );
+  $("st-unpin").disabled = !snap.characterLoaded;
   $("st-watch").checked = Boolean(settings.watch);
   $("st-auto-build").checked = settings.autoSelectBuild !== false;
   $("st-clip").checked = Boolean(settings.clipboardGrade);
@@ -2109,6 +2398,17 @@ function renderSettings() {
 function renderUpload() {
   const view = uploadView;
   const enabled = Boolean(snap?.settings?.upload?.enabled);
+  const paused = enabled && snap.run.characterConfidence === "assumed";
+  const pauseLine = $("sy-paused");
+  pauseLine.hidden = !paused;
+  setText(pauseLine, paused ? (snap.run.gameClosed
+    ? "Character assumed. Confirm in the app when the game is running to resume sync."
+    : "Character assumed. Confirm in the character menu to resume sync.") : "");
+  const party = enabled && view?.partyWarning;
+  const indicator = $("sb-sync");
+  indicator.hidden = !party;
+  setText($("sb-sync-notice"), party ? `Sync · ${party.replace(" Review in Settings.", "")}` : "");
+  indicator.title = party || "";
   const badge = $("sy-badge");
   const meta = $("sy-meta");
   const errEl = $("sy-error");
@@ -2119,6 +2419,9 @@ function renderUpload() {
   if (!enabled) {
     setText(badge, "Off");
     setData(badge, "tone", "neutral");
+  } else if (paused) {
+    setText(badge, "Paused");
+    setData(badge, "tone", "pending");
   } else if (view?.busy) {
     setText(badge, "Syncing");
     setData(badge, "tone", "accent");
@@ -2137,14 +2440,14 @@ function renderUpload() {
   }
 
   const total = view?.totalUploads ?? 0;
-  setText(meta, view?.lastSyncMs ? `Last synced ${new Date(view.lastSyncMs).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })}` : "No uploads yet");
+  setText(meta, view?.lastSyncMs ? `Last synced ${fmtDateTime(view.lastSyncMs, { seconds: true })}` : "No uploads yet");
   setText($("sy-log-count"), `${total} ${total === 1 ? "upload" : "uploads"}`);
 
   const errMsg = view?.serverError || view?.lastError || "";
   setText(errEl, errMsg);
   errEl.hidden = !errMsg;
 
-  const noteMsg = view?.note || "";
+  const noteMsg = [party, view?.note].filter(Boolean).join(" ");
   setText(noteEl, noteMsg);
   noteEl.hidden = !noteMsg;
 
@@ -2163,12 +2466,138 @@ function renderUpload() {
   renderIf("upload-log", JSON.stringify(entries), () => {
     $("sy-log").replaceChildren(...(entries.length
       ? entries.map((entry) => {
-          const ts = new Date(entry.atMs).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
+          const ts = fmtDateTime(entry.atMs, { seconds: true });
           const detail = entry.ok ? `${entry.message} (${num(entry.bytes)} B)` : `Error: ${entry.message}`;
           return h("li", { dataset: entry.ok ? {} : { demo: "" } }, h("time", null, ts), h("code", null, detail));
         })
       : [h("li", { class: "pw-empty" }, "No sync activity yet")]));
   });
+  renderWebsiteCharacters();
+}
+
+async function loadWebsiteCharacters() {
+  if (websiteCharsBusy) return;
+  websiteCharsBusy = true;
+  renderWebsiteCharacters();
+  try {
+    websiteChars = await tauriInvoke("upload_list_characters", {});
+  } catch (err) {
+    websiteChars = { status: "offline", message: errorText(err), characters: [] };
+  } finally {
+    websiteCharsBusy = false;
+    renderWebsiteCharacters();
+  }
+}
+
+function renderWebsiteCharacters() {
+  const host = $("sy-chars-body");
+  const refreshBtn = $("sy-chars-refresh");
+  if (!host) return;
+  const enabled = Boolean(snap?.settings?.upload?.enabled);
+  if (refreshBtn) refreshBtn.disabled = websiteCharsBusy || !enabled;
+  if (!enabled) {
+    websiteCharsConfirmSlug = null;
+    host.replaceChildren(h("p", { class: "pw-empty" }, "Website sync is turned off."));
+    return;
+  }
+  if (websiteCharsBusy && !websiteChars) {
+    host.replaceChildren(h("p", { class: "pw-empty" }, "Loading characters from the website..."));
+    return;
+  }
+  if (!websiteChars) {
+    host.replaceChildren(h("p", { class: "pw-empty" }, "Open Settings while sync is enabled to review characters on the website."));
+    return;
+  }
+  if (websiteChars.status !== "ok") {
+    host.replaceChildren(h("p", { class: "pw-empty" }, websiteChars.message || "Could not load characters from the website."));
+    return;
+  }
+  const chars = websiteChars.characters ?? [];
+  const kids = [];
+  if (websiteChars.message) {
+    kids.push(h("p", { class: "pw-sync-msg", dataset: { tone: "pending" } }, websiteChars.message));
+  }
+  if (!chars.length) {
+    kids.push(h("p", { class: "pw-empty" }, "No characters on the website for this install."));
+    host.replaceChildren(...kids);
+    return;
+  }
+  kids.push(h("ul", { class: "sy-chars-list" }, ...chars.map((ch) => {
+    const syncedMs = ch.lastSyncedAt ? Date.parse(ch.lastSyncedAt) : 0;
+    const details = [
+      ch.class && finite(ch.level) ? `Level ${ch.level} ${ch.class}` : (ch.class || (finite(ch.level) ? `Level ${ch.level}` : null)),
+      syncedMs > 0 ? `Synced ${fmtDateTime(syncedMs)}` : null,
+    ].filter(Boolean).join(" · ");
+    const confirming = websiteCharsConfirmSlug === ch.slug;
+    const keepBtn = ch.seenInParty && !ch.kept
+      ? h("button", {
+          class: "sd-btn sd-btn-sm",
+          type: "button",
+          disabled: websiteCharsBusy,
+          onclick: async () => {
+            websiteCharsBusy = true;
+            renderWebsiteCharacters();
+            try {
+              websiteChars = await tauriInvoke("upload_keep_character", { name: ch.name });
+            } catch (err) {
+              toast(errorText(err), { tone: "danger" });
+            } finally {
+              websiteCharsBusy = false;
+              renderWebsiteCharacters();
+            }
+          },
+        }, "Keep")
+      : null;
+    const deleteBtn = h("button", {
+      class: "sd-btn sd-btn-sm",
+      type: "button",
+      disabled: websiteCharsBusy,
+      onclick: () => {
+        websiteCharsConfirmSlug = confirming ? null : ch.slug;
+        renderWebsiteCharacters();
+      },
+    }, "Delete");
+    return h("li", { class: "sy-char-row", dataset: { slug: ch.slug } },
+      h("div", { class: "sy-char-main" },
+        h("div", { class: "sy-char-info" },
+          h("b", null, ch.name),
+          ch.seenInParty ? h("span", { class: "sd-badge", dataset: { tone: "pending" } }, "Seen in your party") : null,
+          ch.kept && ch.seenInParty ? h("span", { class: "sd-badge", dataset: { tone: "neutral" } }, "Kept") : null,
+          details ? h("span", { class: "sy-char-meta" }, details) : null),
+        h("div", { class: "sd-actions" }, keepBtn, deleteBtn)),
+      confirming
+        ? h("div", { class: "sy-char-confirm" },
+            h("p", null, `Delete ${ch.name} from the website? If you play and sync ${ch.name} again, it will be uploaded again.`),
+            h("div", { class: "sd-actions" },
+              h("button", {
+                class: "sd-btn sd-btn-primary sd-btn-sm",
+                type: "button",
+                disabled: websiteCharsBusy,
+                onclick: async () => {
+                  websiteCharsBusy = true;
+                  renderWebsiteCharacters();
+                  try {
+                    websiteChars = await tauriInvoke("upload_delete_character", { slug: ch.slug, name: ch.name });
+                    websiteCharsConfirmSlug = null;
+                  } catch (err) {
+                    toast(errorText(err), { tone: "danger" });
+                  } finally {
+                    websiteCharsBusy = false;
+                    renderWebsiteCharacters();
+                  }
+                },
+              }, `Confirm delete`),
+              h("button", {
+                class: "sd-btn sd-btn-sm",
+                type: "button",
+                onclick: () => {
+                  websiteCharsConfirmSlug = null;
+                  renderWebsiteCharacters();
+                },
+              }, "Cancel")))
+        : null);
+  })));
+  host.replaceChildren(...kids);
 }
 
 function renderUpdater() {
@@ -3132,8 +3561,56 @@ function renderSkillsDpsInto({ totalsEl, skillsEl, missingEl, metaEl }, linked, 
   }
 }
 
+function renderSnapshotOffer() {
+  const host = $("gr-offer");
+  if (!host) return;
+  const offer = snap?.run?.snapshotOffer ?? null;
+  const charKey = snap?.activeCharacter ?? "";
+  const visible = Boolean(offer && !isOfferDismissed(charKey, offer));
+  host.hidden = !visible;
+  if (!visible) return;
+  const fileName = offer.path ? offer.path.split(/[\\/]/).pop() : "PoB2 file";
+  const sig = JSON.stringify([charKey, offer.path, offer.savedTsMs, offer.level]);
+  renderIf("gear-offer", sig, () => {
+    const acceptBtn = h("button", {
+      class: "sd-btn sd-btn-primary sd-btn-sm",
+      type: "button",
+      id: "gr-offer-accept",
+      onclick: async () => {
+        acceptBtn.disabled = true;
+        try {
+          const next = await tauriInvoke("accept_snapshot_offer", {});
+          clearDismissedOffer(charKey);
+          applySnapshot(next);
+          toast(`Loaded ${fileName}`, { tone: "success" });
+        } catch (err) {
+          toast(errorText(err), { tone: "danger" });
+        } finally {
+          acceptBtn.disabled = false;
+        }
+      },
+    }, "Accept");
+    const dismissBtn = h("button", {
+      class: "sd-btn sd-btn-ghost sd-btn-sm",
+      type: "button",
+      id: "gr-offer-dismiss",
+      onclick: () => {
+        dismissOffer(charKey, offer);
+        renderSnapshotOffer();
+      },
+    }, "Dismiss");
+    host.replaceChildren(
+      h("div", { class: "gr-offer-meta" },
+        h("b", null, `Newer PoB2 file · Level ${offer.level}`),
+        h("span", null, `${fileName} · Saved ${fmtOfferTime(offer.savedTsMs)}`)),
+      h("div", { class: "sd-actions" }, acceptBtn, dismissBtn),
+    );
+  });
+}
+
 function renderGear() {
   renderPob();
+  renderSnapshotOffer();
   const url = snap.linkedPoeninjaUrl ?? "";
   const linked = snap.linkedCharacter ?? null;
   const calc = pobStatus?.calc ?? null;
@@ -3185,22 +3662,24 @@ function renderGear() {
   setText(badge, hasName ? `Loaded · ${linked.characterName}` : "Loaded · PoB2");
   setData(badge, "tone", "success");
 
-  const crawledAt = linked.fetchedTsMs > 0
-    ? new Date(linked.fetchedTsMs).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
-    : "just now";
+  const savedAt = fmtDateTime(linked.fetchedTsMs);
+  const isLocalXml = linked.source === "local_xml";
   summary.hidden = false;
-  renderIf("gear-summary", JSON.stringify([linked.url, linked.characterName, linked.level, linked.className, linked.ascendancy, linked.account, linked.league, linked.fetchedTsMs, linked.passiveGraphIds.length, linked.equippedItems.length, linked.equippedSkills.length]), () => {
+  renderIf("gear-summary", JSON.stringify([linked.url, linked.source, linked.characterName, linked.level, linked.className, linked.ascendancy, linked.account, linked.league, linked.fetchedTsMs, snap.allocatedPassiveGraphIds.length, linked.equippedItems.length, linked.equippedSkills.length]), () => {
     const heading = hasName
       ? `${linked.characterName} — Level ${linked.level} ${linked.ascendancy || linked.className}`.trim()
       : `Level ${linked.level} ${linked.ascendancy || linked.className || "Character"}`.trim();
+    const sourceText = isLocalXml
+      ? `PoB2 file, saved ${savedAt}`
+      : `${linked.url ? "synced" : "loaded"} ${savedAt}`;
     const summaryParts = [
       linked.account,
       linked.league,
-      !linked.url ? "PoB2 paste" : null,
-      `${linked.passiveGraphIds.length} passives`,
-      `${linked.equippedItems.length} gear slots`,
-      `${linked.equippedSkills.length} skills`,
-      `${linked.url ? "crawled" : "loaded"} ${crawledAt}`,
+      !linked.url && !isLocalXml ? "PoB2 paste" : null,
+      `${snap.allocatedPassiveGraphIds.length} passive${snap.allocatedPassiveGraphIds.length === 1 ? "" : "s"}`,
+      `${linked.equippedItems.length} gear slot${linked.equippedItems.length === 1 ? "" : "s"}`,
+      `${linked.equippedSkills.length} skill${linked.equippedSkills.length === 1 ? "" : "s"}`,
+      sourceText,
     ].filter(Boolean);
     summary.replaceChildren(
       h("div", { class: "gr-char-meta" },
@@ -3395,11 +3874,30 @@ function renderFilter() {
   });
 }
 
+function characterStatus() {
+  const { ownerReason, characterConfidence, gameClosed } = snap.run;
+  const reason = {
+    knownEvent: "Identified in the log",
+    corroborated: "Seen in two areas",
+    safeWhois: "Seen in town or a hideout",
+    previous: "Last matching character",
+    pick: "Chosen by you",
+    viewing: "Viewing saved progress",
+    newCharacter: "Waiting for another area",
+    conflict: "Several names in the log",
+  }[ownerReason];
+  const name = snap.activeCharacter ? `${snap.activeCharacter} (${characterConfidence})` : "Waiting for character";
+  return [name, reason, gameClosed && "Game closed"].filter(Boolean).join(" · ");
+}
+
 function renderCharacters() {
-  const chars = snap.characters ?? [];
+  const hidden = new Set(snap.progress.hiddenCharacters.map(name => name.toLowerCase()));
+  const chars = [...snap.characters, ...snap.characterCandidates.map(name => ({
+    name, active: name === snap.activeCharacter, candidate: true, restore: hidden.has(name.toLowerCase()),
+  }))];
   const loaded = Boolean(snap.characterLoaded);
-  const waitingInOverview = !loaded && (chars.length > 0 || !snap.run?.hasRealEvents);
-  const holdStale = !loaded && chars.length > 0;
+  const waitingInOverview = !loaded;
+  const holdStale = !loaded && snap.characters.length > 0;
   const gate = $("jx-char-gate");
   const hero = $("jx-hero");
   const lists = document.querySelector(".jx-lists");
@@ -3414,18 +3912,19 @@ function renderCharacters() {
     setText(
       $("jx-char-gate-note"),
       chars.length
-        ? "Waiting to load a character. Pick a known character below, or level up / run /whois <name> in-game."
-        : "Waiting for character detection. Level up or run /whois <name> in-game, or enter a character name below.",
+        ? "Choose your character below or enter a name."
+        : "Enter your character’s name below.",
     );
   }
   const waitBtn = $("char-wait-btn");
   if (waitBtn) {
-    const inGameActive = chars.some((entry) => entry.active && entry.detectedInGame);
+    const inGameActive = snap.run.detectedInSession && !snap.run.gameClosed;
     waitBtn.disabled = !loaded || inGameActive;
     setText(waitBtn, inGameActive ? "Detected in-game" : "Wait for in-game detection");
   }
   const buildNames = new Map((snap.builds ?? []).map((b) => [b.id, b.name]));
-  const charSig = JSON.stringify([chars, loaded, snap.activeCharacter]);
+  const charConfidence = snap.run.characterConfidence;
+  const charSig = JSON.stringify([chars, loaded, snap.activeCharacter, charConfidence, snap.run.gameClosed]);
   renderIf("characters-ui", charSig, () => {
     const gateList = $("jx-char-gate-list");
     if (gateList) {
@@ -3451,8 +3950,8 @@ function renderCharacters() {
               }
             },
           },
-          h("div", { class: "jx-char-pick-main" }, h("b", null, entry.name), meta ? h("span", null, meta) : null),
-          h("span", { class: "sd-badge", dataset: { tone: source ? "accent" : "neutral" } }, source ?? "Load")),
+          h("div", { class: "jx-char-pick-main" }, h("b", null, entry.restore ? `Restore ${entry.name}` : entry.name), meta ? h("span", null, meta) : null),
+          entry.restore ? null : h("span", { class: "sd-badge", dataset: { tone: source ? "accent" : "neutral" } }, source ?? "Load")),
         );
       }));
     }
@@ -3470,7 +3969,7 @@ function renderCharacters() {
         ].filter(Boolean).join(" · ");
         const badges = [];
         const source = entry.snapshotSource ?? (entry.hasPoeninjaLink ? "poe.ninja" : null);
-        if (entry.detectedInGame) badges.push(h("span", { class: "sd-badge", dataset: { tone: "success" } }, "In-game"));
+        if (entry.detectedInGame && !snap.run.gameClosed) badges.push(h("span", { class: "sd-badge", dataset: { tone: "success" } }, "In-game"));
         if (source) badges.push(h("span", { class: "sd-badge", dataset: { tone: "accent" } }, source));
         return h(
           "li",
@@ -3481,7 +3980,7 @@ function renderCharacters() {
             h("button", {
               class: "sd-btn sd-btn-sm",
               type: "button",
-              disabled: entry.active,
+              disabled: entry.active && charConfidence === "confirmed",
               onclick: async () => {
                 const next = await call("select_character", { name: entry.name });
                 if (next) {
@@ -3490,8 +3989,8 @@ function renderCharacters() {
                   closeDialog("characters");
                 }
               },
-            }, entry.active ? "Active" : "Load"),
-            h("button", {
+            }, entry.restore ? `Restore ${entry.name}` : !entry.active ? "Load" : charConfidence === "confirmed" ? "Active" : snap.run.gameClosed ? "View" : "Confirm"),
+            entry.candidate ? null : h("button", {
               class: "sd-btn sd-btn-ghost sd-btn-sm",
               type: "button",
               onclick: async () => {
@@ -3510,6 +4009,7 @@ function renderCharacters() {
 }
 
 function onState(next) {
+  if (isOlderState(snap, next)) return;
   snap = next;
   applyOverlayCfg(next.overlay);
   updater = next.updater ?? updater;
@@ -3609,6 +4109,8 @@ function route() {
   if (view === "tree") treeCtrl.activate();
   if (view === "gear") refreshPobStatus();
   if (view === "group") groupCtrl.activate();
+  if (view === "settings" && snap?.settings?.upload?.enabled) loadWebsiteCharacters();
+  ensureActiveTabVisible();
 }
 
 function bindJourney() {
@@ -3773,7 +4275,19 @@ function bindChrome() {
     if (xpriskNode && xpriskState && view) {
       placeWidgetNode(xpriskNode, xpriskState, view);
     }
+    updateTabOverflow();
   }));
+  const tabStrip = document.querySelector(".jx-tabs");
+  if (tabStrip) {
+    tabStrip.addEventListener("scroll", updateTabOverflow, { passive: true });
+    tabStrip.addEventListener("wheel", (event) => {
+      if (tabStrip.scrollWidth <= tabStrip.clientWidth) return;
+      if (Math.abs(event.deltaY) > Math.abs(event.deltaX)) {
+        tabStrip.scrollLeft += event.deltaY;
+        event.preventDefault();
+      }
+    }, { passive: false });
+  }
 }
 
 function bindBuilds() {
@@ -4049,7 +4563,7 @@ function bindSettings() {
   $("st-clip").addEventListener("change", (event) => patchSettings({ clipboardGrade: event.target.checked }));
   $("st-unpin").addEventListener("click", async () => {
     applySnapshot(await call("set_pinned_character", { name: null }));
-    toast("Character lock cleared. Next level-up or /whois locks the character.");
+    toast("Waiting for character selection or in-game detection.");
   });
 
   let armed = 0;
@@ -4125,6 +4639,7 @@ function bindSettings() {
     const ok = await call("copy_text", { text: code });
     if (ok !== undefined) toast("Link code copied", { tone: "success" });
   });
+  $("sy-chars-refresh")?.addEventListener("click", () => loadWebsiteCharacters());
 
   const setStatus = (next) => {
     if (next) {
@@ -4280,36 +4795,59 @@ function bindGear() {
       if (snap) renderSettings();
     }
   });
+  const beginCompareWait = () => {
+    clearTimeout(compareSlowTimer);
+    if (pobStatus?.available && pobStatus?.hasSnapshotXml) {
+      syncGrade(null, "waiting", "Comparing with PoB2...");
+      compareSlowTimer = setTimeout(() => {
+        syncGrade(null, "waiting", "PoB2 comparison is taking longer than usual...");
+      }, 2000);
+    }
+  };
+  const endCompareWait = () => {
+    clearTimeout(compareSlowTimer);
+    compareSlowTimer = 0;
+  };
   $("gr-compare-form").addEventListener("submit", async (event) => {
     event.preventDefault();
     const raw = $("gr-compare-input").value.trim();
     if (!raw) return;
     $("gr-compare-btn").disabled = true;
+    lastGradeStatus = null;
+    beginCompareWait();
     try {
       const grade = await tauriInvoke("grade_item_text", { raw });
+      endCompareWait();
       if (grade) syncGrade(grade);
-      else {
-        lastGradeSig = "";
-        $("gr-compare-result").replaceChildren(gradeView(null));
+      else if (lastGradeStatus?.reason !== "superseded") {
+        const reason = lastGradeStatus?.reason ?? classifyItemText(raw);
+        syncGrade(null, reason, lastGradeStatus?.message ?? null);
       }
     } catch (err) {
+      endCompareWait();
       toast(errorText(err), { tone: "danger" });
     } finally {
+      endCompareWait();
       $("gr-compare-btn").disabled = false;
     }
   });
   $("gr-compare-clip").addEventListener("click", async () => {
     $("gr-compare-clip").disabled = true;
+    lastGradeStatus = null;
+    beginCompareWait();
     try {
       const grade = await tauriInvoke("grade_clipboard", {});
+      endCompareWait();
       if (grade) syncGrade(grade);
-      else {
-        lastGradeSig = "";
-        $("gr-compare-result").replaceChildren(h("p", { class: "pw-empty" }, "Clipboard does not contain a PoE2 item."));
+      else if (lastGradeStatus?.reason !== "superseded") {
+        const reason = lastGradeStatus?.reason ?? "not-item";
+        syncGrade(null, reason, lastGradeStatus?.message ?? null);
       }
     } catch (err) {
+      endCompareWait();
       toast(errorText(err), { tone: "danger" });
     } finally {
+      endCompareWait();
       $("gr-compare-clip").disabled = false;
     }
   });
@@ -4399,6 +4937,16 @@ async function boot() {
   await tauriListen("wayofexile:item-graded", (grade) => {
     syncGrade(grade);
   });
+  await tauriListen("wayofexile:grade-status", (payload) => {
+    if (payload?.reason === "superseded") {
+      lastGradeStatus = payload;
+      return;
+    }
+    lastGradeStatus = payload ?? null;
+    if (payload?.reason) {
+      syncGrade(null, payload.reason, payload.message ?? null);
+    }
+  });
   await tauriListen("wayofexile:pob-calc", (next) => {
     if (next) {
       applyPobStatus(next);
@@ -4430,7 +4978,7 @@ async function boot() {
   if (data) game = indexGame(data);
   if (syncStatus) uploadView = syncStatus;
   if (pob) applyPobStatus(pob);
-  if (state) onState(state);
+  if (state) onState(isOlderState(snap, state) ? snap : state);
   treeCtrl.preload();
 }
 

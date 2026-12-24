@@ -100,6 +100,7 @@ fn upload_view(host: &Host) -> UploadStatusView {
         last_sync_ms: None,
         total_uploads: 0,
         last_error: None,
+        party_warning: None,
         note: Some(format!("Website sync {DESKTOP_ONLY}.")),
         log: Vec::new(),
     }
@@ -240,6 +241,13 @@ commands! {
     Snapshot "toggle_campaign_bonus" (host, args) {
         done(host.ws.toggle_campaign_bonus(&arg!(args, "stopId", String), arg!(args, "claimed", bool)))
     }
+    Snapshot "tag_death" (host, args) {
+        done(host.ws.tag_death_at(
+            arg!(args, "tsMs", i64),
+            arg!(args, "occurrence", Option<u32>).unwrap_or(0),
+            arg!(args, "cause", Option<String>).as_deref(),
+        ))
+    }
     Snapshot "set_atlas" (host, args) {
         done(host.ws.set_atlas(&arg!(args, "treeId", String), arg!(args, "delta", i32)))
     }
@@ -262,6 +270,7 @@ commands! {
     }
     Snapshot "clear_manual_passives" (host, _args) { done(host.ws.clear_manual_passives()) }
     Snapshot "unlink_poeninja_character" (host, _args) { done(host.ws.unlink_poeninja_character()) }
+    Snapshot "accept_snapshot_offer" (host, _args) { done(host.ws.accept_snapshot_offer()) }
     Snapshot "upsert_friend" (host, args) {
         done(host.ws.upsert_friend(
             &arg!(args, "name", String),
@@ -310,6 +319,9 @@ commands! {
     Desktop "upload_sync_now" (_host, _args) { desktop_only("Website sync") }
     Desktop "upload_link_code" (_host, _args) { desktop_only("Website sync") }
     Desktop "upload_unlink" (_host, _args) { desktop_only("Website sync") }
+    Desktop "upload_list_characters" (_host, _args) { desktop_only("Website sync") }
+    Desktop "upload_delete_character" (_host, _args) { desktop_only("Website sync") }
+    Desktop "upload_keep_character" (_host, _args) { desktop_only("Website sync") }
     Desktop "link_poeninja_character" (_host, _args) { desktop_only("Linking a poe.ninja character") }
     Desktop "refresh_poeninja_character" (_host, _args) { desktop_only("Refreshing a poe.ninja character") }
     Desktop "pob_status" (_host, _args) { desktop_only("PoB2 calculation engine") }
