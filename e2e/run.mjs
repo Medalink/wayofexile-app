@@ -712,6 +712,8 @@ async function cliScenarioLane(ctx) {
       log.at(overBase + 10_804_000, "Renly: Plenty of time.");
       return log.text();
     });
+    const overLastLine = new Date(overBase + 10_804_000);
+    fs.utimesSync(overFx.clientTxt, overLastLine, overLastLine);
     expectEqual("overfill scan exit code", (await runCli(cli, ["scan", "--game", overFx.game, "--docs", overFx.docs, "--pob", overFx.pob, "--out", overFx.out])).code, 0);
     const readOver = async () => {
       const run = await runCli(cli, ["status", "--out", overFx.out]);
@@ -723,6 +725,7 @@ async function cliScenarioLane(ctx) {
     const overDeath = logWriter();
     overDeath.at(overBase + 10_804_000, ": OverExile has been slain.");
     fs.appendFileSync(overFx.clientTxt, overDeath.text());
+    fs.utimesSync(overFx.clientTxt, overLastLine, overLastLine);
     const overAfter = await readOver();
     expectEqual("overfilled projection drops to 90% after one death", overAfter.run.projectedXpInLevel, overBefore.run.xpNeededInLevel - 7_413_219);
 
