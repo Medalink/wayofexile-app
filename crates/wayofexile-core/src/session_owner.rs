@@ -33,6 +33,7 @@ pub struct SessionOwner {
     pub confidence: CharacterConfidence,
     pub alternatives: Vec<String>,
     pub unclear_start: bool,
+    pub provisional: bool,
     pub picked_at: Option<i64>,
     pub until_ms: Option<i64>,
     pub reason: OwnerReason,
@@ -111,13 +112,13 @@ struct Evidence {
 }
 
 impl Evidence {
-    fn fits(&self, level: Option<u8>, game: &GameData) -> bool {
+    fn fits(&self, level: Option<u8>) -> bool {
         if self.bank {
             return false;
         }
         let Some(level) = level else { return true };
         if self.map {
-            return level >= game.atlas_from;
+            return level >= 60;
         }
         self.campaign
             .is_none_or(|area| level <= area.saturating_add(20))
@@ -132,7 +133,8 @@ struct Replay<'a> {
     first_level_areas: HashMap<String, String>,
     plans: Vec<SessionOwner>,
     new_start: Option<usize>,
-    first_sessions: Vec<(usize, Evidence)>,
+    first_sessions: Vec<usize>,
+    provisional: Option<String>,
     log_only: HashSet<String>,
 }
 
@@ -145,20 +147,42 @@ impl Replay<'_> {
         self.recent.push(name.to_owned());
     }
 
-    fn prove(&mut self, name: &str, reason: OwnerReason, start: usize) {
+    fn prove(&mut self, name: &str, reason: OwnerReason) {
         let key = name.to_ascii_lowercase();
-        if self.known.is_empty() {
-            let level = self.levels.get(&key).copied();
-            for (idx, earlier) in self.first_sessions.drain(..) {
+        if self.new_start.is_some()
+            && reason != OwnerReason::Pick
+            && self.provisional.take().is_some()
+        {
+            self.first_sessions.clear();
+        }
+        let first = self.known.is_empty();
+        if first || reason == OwnerReason::Pick && self.provisional.is_some() {
+            for &idx in &self.first_sessions {
                 let plan = &mut self.plans[idx];
-                if plan.end_idx <= start
-                    && plan.owner.is_none()
-                    && earlier.fits(level, self.input.game)
-                {
-                    plan.owner = Some(name.to_owned());
-                    plan.confidence = CharacterConfidence::Assumed;
-                    plan.unclear_start = true;
+                let lines = &self.input.events[plan.start_idx..plan.end_idx];
+                if lines.iter().any(|e| match &e.kind {
+                    LogEventKind::LevelUp { name: who, .. } | LogEventKind::Death { name: who } => {
+                        !who.eq_ignore_ascii_case(name)
+                            && !self
+                                .input
+                                .presence_names
+                                .contains(&who.to_ascii_lowercase())
+                    }
+                    _ => false,
+                }) {
+                    continue;
                 }
+                plan.owner = Some(name.to_owned());
+                if plan.reason != OwnerReason::Pick {
+                    plan.confidence = CharacterConfidence::Assumed;
+                }
+                plan.unclear_start = true;
+            }
+            if first && reason == OwnerReason::Corroborated && self.new_start.is_none() {
+                self.provisional = Some(key.clone());
+            } else {
+                self.provisional = None;
+                self.first_sessions.clear();
             }
         }
         match reason {
@@ -176,8 +200,7 @@ impl Replay<'_> {
 
     fn fits(&self, name: &str, facts: &Evidence) -> bool {
         let key = name.to_ascii_lowercase();
-        !self.input.hidden.contains(&key)
-            && facts.fits(self.levels.get(&key).copied(), self.input.game)
+        !self.input.hidden.contains(&key) && facts.fits(self.levels.get(&key).copied())
     }
 
     fn collect(&mut self, start: usize, end: usize, picked: Option<&str>) -> Evidence {
@@ -274,7 +297,18 @@ impl Replay<'_> {
                     .push((idx, display.clone(), OwnerReason::KnownEvent));
             } else if matches!(event.kind, LogEventKind::LevelUp { .. })
                 && let Some(id) = facts.area.as_ref().filter(|a| is_real_area(game, a))
-                && !self.known.values().any(|n| self.fits(n, &facts))
+                && (self.known.is_empty()
+                    || facts.bank
+                    || self.new_start.is_some()
+                        && !facts.map
+                        && facts
+                            .campaign
+                            .is_some_and(|level| level < PAST_ACT_ONE_LEVEL)
+                        && self
+                            .plans
+                            .last()
+                            .and_then(|p| p.owner.as_deref())
+                            .is_none_or(|n| n.eq_ignore_ascii_case(name)))
             {
                 if facts.supported {
                     continue;
@@ -324,13 +358,18 @@ impl Replay<'_> {
         if let Some(name) = &owner
             && confidence == CharacterConfidence::Confirmed
         {
-            self.prove(name, reason, start);
+            self.prove(name, reason);
         }
         self.plans.push(SessionOwner {
             start_idx: start,
             end_idx: end,
             start_ts_ms: event.ts_ms,
             has_explicit_start: is_session_boundary(event),
+            provisional: owner.as_ref().is_some_and(|n| {
+                self.provisional
+                    .as_ref()
+                    .is_some_and(|p| p.eq_ignore_ascii_case(n))
+            }),
             owner,
             alternatives: Vec::new(),
             picked_at: None,
@@ -346,6 +385,7 @@ impl Replay<'_> {
     fn resolve(&mut self, start: usize, end: usize, mut facts: Evidence, pick: Option<String>) {
         if facts.bank {
             self.new_start = Some(self.plans.len());
+            self.first_level_areas.clear();
         }
         if !facts.bank && (facts.map || facts.campaign.is_some_and(|a| a >= PAST_ACT_ONE_LEVEL)) {
             self.new_start = None;
@@ -375,7 +415,7 @@ impl Replay<'_> {
                 last = next;
             }
             self.push(from, end, Some(last.1.clone()), last.2, &facts);
-            if *reason == OwnerReason::KnownEvent && facts.bank {
+            if *reason == OwnerReason::KnownEvent {
                 self.finish_chain(name);
             }
             return;
@@ -385,7 +425,7 @@ impl Replay<'_> {
             self.new_start = None;
             return;
         }
-        let new_player = !self.known.values().any(|name| self.fits(name, &facts));
+        let new_player = self.known.is_empty() || self.new_start.is_some();
         if new_player && let [name] = facts.candidates.as_slice() {
             if let Some(id) = &facts.first_level_area {
                 self.first_level_areas
@@ -393,7 +433,6 @@ impl Replay<'_> {
                     .or_insert_with(|| id.clone());
             }
             if facts.supported {
-                self.finish_chain(name);
                 self.push(
                     start,
                     end,
@@ -401,11 +440,9 @@ impl Replay<'_> {
                     OwnerReason::Corroborated,
                     &facts,
                 );
+                self.finish_chain(name);
                 return;
             }
-        }
-        if self.known.is_empty() && !facts.unnamed {
-            self.first_sessions.clear();
         }
         if new_player && facts.candidates.len() > 1 {
             self.push(start, end, None, OwnerReason::Conflict, &facts);
@@ -429,33 +466,34 @@ impl Replay<'_> {
                 self.new_start = chain;
             }
             self.push(start, end, name, OwnerReason::NewCharacter, &facts);
-            if self.known.is_empty()
-                && facts.unnamed
-                && self.plans.last().is_some_and(|p| p.owner.is_none())
-            {
-                self.first_sessions.push((self.plans.len() - 1, facts));
+            if self.known.is_empty() && self.new_start.is_none() {
+                self.first_sessions.push(self.plans.len() - 1);
             }
             return;
         }
-        let fits = |name: &String| self.fits(name, &facts);
-        let mut possible: Vec<_> = self.known.values().filter(|n| fits(n)).cloned().collect();
-        let owner = self
+        let mut possible: Vec<_> = self
             .recent
             .iter()
             .rev()
-            .find(|n| fits(n))
+            .filter(|n| self.fits(n, &facts))
             .cloned()
-            .or_else(|| (possible.len() == 1).then(|| possible[0].clone()));
-        if possible.len() == 1 {
+            .collect();
+        let matched = possible.first().cloned();
+        let owner = matched.clone().or_else(|| self.recent.last().cloned());
+        let fallback = matched.is_none();
+        if facts.map && possible.len() == 1 {
             self.remember(&possible[0]);
+        }
+        if fallback || facts.campaign.is_some() && !facts.map {
+            possible.clone_from(&self.recent);
         }
         self.push(start, end, owner.clone(), OwnerReason::Previous, &facts);
         if let Some(owner) = owner
-            && possible.len() > 1
             && let Some(plan) = self.plans.last_mut()
         {
             possible.retain(|n| n != &owner);
             plan.alternatives = possible;
+            plan.unclear_start = true;
         }
     }
 
@@ -481,7 +519,8 @@ pub fn resolve_sessions(input: ResolveInput<'_>) -> Vec<SessionOwner> {
             .map(|n| (n.to_ascii_lowercase(), n.clone()))
             .collect(),
         levels: input.levels.clone(),
-        recent: Vec::new(),
+        recent: input.initial_known.to_vec(),
+        provisional: None,
         first_level_areas: HashMap::new(),
         plans: Vec::new(),
         new_start: None,
@@ -493,6 +532,7 @@ pub fn resolve_sessions(input: ResolveInput<'_>) -> Vec<SessionOwner> {
         .iter()
         .filter(|p| {
             !p.name.is_empty()
+                && !replay.input.hidden.contains(&p.name.to_ascii_lowercase())
                 && !replay
                     .input
                     .presence_names
@@ -506,7 +546,6 @@ pub fn resolve_sessions(input: ResolveInput<'_>) -> Vec<SessionOwner> {
         let end = (start + 1..events.len())
             .find(|&i| is_session_boundary(&events[i]))
             .unwrap_or(events.len());
-        let session_start = start;
         let mut active = None;
         let mut picked_at = None;
         while let Some(pick) = picks.next_if(|p| end == events.len() || p.ts_ms < events[end].ts_ms)
@@ -559,7 +598,8 @@ pub fn resolve_sessions(input: ResolveInput<'_>) -> Vec<SessionOwner> {
                     last.view_override = Some(name.clone());
                 }
             }
-            replay.prove(&name, OwnerReason::Pick, session_start);
+            replay.prove(&name, OwnerReason::Pick);
+            replay.new_start = None;
         }
         if start < end {
             let facts = replay.collect(start, end, active.as_deref());

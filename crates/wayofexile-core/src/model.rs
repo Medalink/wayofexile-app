@@ -1036,6 +1036,8 @@ pub struct CharacterPick {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ProgressState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choices_from_gate: Option<CharacterProfile>,
     #[serde(alias = "selectedBuildPath")]
     pub selected_build_id: Option<String>,
     pub pinned_character: Option<String>,

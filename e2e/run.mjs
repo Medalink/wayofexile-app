@@ -3136,6 +3136,9 @@ ${set3Mods}
 
       await app.evaluate(`window.__TAURI__.core.invoke("clear_active_character")`);
       await app.until(`${text("#gr-badge")} === "Not loaded"`, "clearing active character enters waiting mode with isolated _default snapshot", 8000);
+      const waiting = await app.evaluate(`window.__TAURI__.core.invoke("app_state")`);
+      expectEqual("waiting does not inherit the prior build", waiting.progress.selectedBuildId, null);
+      await app.evaluate(`window.__TAURI__.core.invoke("select_build", { buildId: ${js(linkedState.activeBuild.id)} })`);
       const gateText = await app.evaluate(`document.getElementById("jx-char-gate-list")?.textContent ?? ""`);
       expectTrue(`waiting-mode character picker shows pobb.in badge (saw ${gateText})`, gateText.includes("pobb.in") && !gateText.includes("poe.ninja"));
       expectEqual("#gr-url is a textarea preserving newlines", await app.evaluate(`document.getElementById("gr-url").tagName`), "TEXTAREA");
@@ -3672,8 +3675,9 @@ Implicits: 0
       await app.evaluate(`window.__TAURI__.core.invoke("select_character", { name: "DemoRoundTripChar" })`);
       await app.evaluate(`window.__TAURI__.core.invoke("select_build", { buildId: ${js(buildBId)} })`);
       await app.evaluate(`window.__TAURI__.core.invoke("clear_active_character")`);
-      const snapWaitB = await app.evaluate(`window.__TAURI__.core.invoke("set_manual_level", { level: 72 })`);
-      expectEqual("Returning to waiting mode keeps Build B selected", snapWaitB.progress?.selectedBuildId, buildBId);
+      const waitingAgain = await app.evaluate(`window.__TAURI__.core.invoke("set_manual_level", { level: 72 })`);
+      expectEqual("Build B stays with its character when returning to waiting mode", [waitingAgain.progress.selectedBuildId, waitingAgain.progress.characters.DemoRoundTripChar.selectedBuildId], [null, buildBId]);
+      const snapWaitB = await app.evaluate(`window.__TAURI__.core.invoke("select_build", { buildId: ${js(buildBId)} })`);
       expectTrue("Build A _default untick persists across character switch", snapWaitB.progress?.untickedSteps?._default?.[buildAId]?.includes("skill-0"));
       const waitBSkill0 = snapWaitB.activeBuild?.steps?.find((step) => step.id === "skill-0");
       expectEqual("Waiting mode Build B skill-0 stays auto-ticked despite Build A _default untick", [waitBSkill0?.autoTicked, waitBSkill0?.autoTickReason], [true, "Equipped"]);

@@ -1544,7 +1544,7 @@ pub fn resolve_sessions_for_progress(
 ) -> Vec<SessionOwner> {
     let mut initial_known = Vec::new();
     let mut levels = HashMap::new();
-    let hidden = progress
+    let hidden: HashSet<String> = progress
         .hidden_characters
         .iter()
         .map(|n| n.to_ascii_lowercase())
@@ -1584,6 +1584,14 @@ pub fn resolve_sessions_for_progress(
             initial_known.push(name.clone());
         }
     }
+    initial_known.retain(|n| n != "_default" && !hidden.contains(&n.to_ascii_lowercase()));
+    initial_known.sort_by_key(|n| {
+        (
+            progress.characters.get(n).map_or(0, |p| p.last_seen_ms),
+            n.clone(),
+        )
+    });
+    initial_known.dedup();
     let linked_leagues: HashMap<String, String> = progress
         .linked_characters
         .iter()
@@ -1947,7 +1955,7 @@ pub fn reduce_full_with_sessions(
     } else {
         machine.live_tail_ms(now_ms)
     };
-    if latest_session.is_some_and(|s| !s.alternatives.is_empty()) {
+    if latest_session.is_some_and(|s| s.unclear_start || !s.alternatives.is_empty()) {
         unclear_history.seconds += (tail_ms / 1000) as u64;
     }
     let elapsed_in_level_ms = if manual.is_some() {

@@ -210,6 +210,8 @@ export async function coreCorrectnessChecks({ root, cli, check, runCli, expectEq
     expectEqual("c1 switch initial scan", (await runCli(cli, ["scan", "--game", switchFx.game, "--docs", switchFx.docs, "--pob", switchFx.pob, "--out", switchFx.out])).code, 0);
     const switchProgPath = path.join(switchFx.out, "progress.json");
     const switchProg = readJson(switchProgPath);
+    switchProg.pickedCharacters = ["MainExile"];
+    switchProg.characterPicks = [{ tsMs: base + tzOffsetMs, name: "MainExile" }];
     switchProg.characters.AltExile = { name: "AltExile", tickedStepIds: ["skill-1"], level: 50, lastSeenMs: base - 5000 };
     fs.writeFileSync(switchProgPath, JSON.stringify(switchProg, null, 2));
 
@@ -226,7 +228,7 @@ export async function coreCorrectnessChecks({ root, cli, check, runCli, expectEq
     expectEqual("c1 switched AltExile is confirmed", altSnap.run.characterConfidence, "confirmed");
 
     const checkMain = readJson(switchProgPath);
-    checkMain.characterPicks = [{ tsMs: base + 10 * MINUTE + 4000 + (-new Date().getTimezoneOffset() * MINUTE), name: "MainExile" }];
+    checkMain.characterPicks.push({ tsMs: base + 10 * MINUTE + 4000 + tzOffsetMs, name: "MainExile" });
     fs.writeFileSync(switchProgPath, JSON.stringify(checkMain, null, 2));
     const mainSnap = JSON.parse((await runCli(cli, ["status", "--out", switchFx.out])).out);
     expectEqual("c1 MainExile did not receive AltExile passive", mainSnap.allocatedPassiveGraphIds, [3251]);
@@ -747,6 +749,7 @@ export async function coreCorrectnessChecks({ root, cli, check, runCli, expectEq
     fs.mkdirSync(fx.out, { recursive: true });
     fs.writeFileSync(path.join(fx.out, "progress.json"), JSON.stringify({
       pinnedCharacter: "MainExile",
+      pickedCharacters: ["MainExile"],
       characters: {
         MainExile: { name: "MainExile", level: 22, lastSeenMs: base + 2000 },
         AltExile: { name: "AltExile", tickedStepIds: ["skill-2"], level: 92, lastSeenMs: base + 10 * MINUTE + 2000 },
@@ -875,7 +878,7 @@ export async function coreCorrectnessChecks({ root, cli, check, runCli, expectEq
     }, null, 2));
     expectEqual("id8 scan", (await runCli(cli, ["scan", "--game", fx.game, "--docs", fx.docs, "--pob", fx.pob, "--out", fx.out])).code, 0);
     const snap = JSON.parse((await runCli(cli, ["status", "--out", fx.out])).out);
-    expectEqual("id8 offline whois does not override a level mismatch", snap.run.characterConfidence, "none");
+    expectEqual("id8 offline whois does not confirm the previous name", [snap.activeCharacter, snap.run.characterConfidence], ["MainExile", "assumed"]);
   });
 
   await check("cli [identity 9 & privacy-uploads 3]: G1_1 fallback and Wait for detection clear characterName and stay waiting", async () => {

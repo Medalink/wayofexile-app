@@ -206,6 +206,7 @@ const stories = [
   "hiddenPick", "staleParty", "parallelAtlas", "points", "solo", "duo", "gate",
   "joined", "first", "removed", "anonymousParty", "quietDuo", "refund", "sameSecond", "tornVetting", "writeRetry",
   "partyMap", "partyStored", "partyHidden", "partyPin", "partyFirst", "doublePick",
+  "bonusReturn", "trialRoute", "earlyMaps", "helpActOne", "abandonStart", "deathBeforeProof", "townShopping", "splitStart", "sideQuest",
   "confirmMap", "changeMap", "quietSelect", "recentTown", "missingStart", "restartMap", "restore",
 ];
 
@@ -224,11 +225,11 @@ function play(seed, group) {
   b.level = b.level < 60 ? randInt(rng, 30, 43) : randInt(rng, 78, 93);
   const profile = ({ name, level }) => ({ name, level, tickedStepIds: ["skill-" + name] });
   const progress = { pinnedCharacter: a.name, characters: { Valen: profile(a), Kira: profile(b) }, tickedStepIds: profile(a).tickedStepIds };
-  if (["solo", "quietMaps", "anonymousParty"].includes(group)) {
+  if (["solo", "quietMaps", "anonymousParty", "helpActOne", "earlyMaps", "bonusReturn", "sideQuest"].includes(group)) {
     delete progress.characters.Kira;
     roster.pop();
   }
-  if (["first", "missingStart", "partyFirst", "partyPin"].includes(group)) {
+  if (["first", "missingStart", "partyFirst", "partyPin", "deathBeforeProof"].includes(group)) {
     progress.characters = {};
     progress.pinnedCharacter = null;
     progress.tickedStepIds = [];
@@ -312,7 +313,75 @@ function play(seed, group) {
     log.at(-1).pick = { tsMs: time + delay * 1000 - offset, name: who.name };
     log.at(-1).view = truth(who);
   }
-  if (group.startsWith("party")) {
+  if (["bonusReturn", "sideQuest", "helpActOne", "trialRoute", "townShopping"].includes(group)) {
+    start(a, "MapRustbowl");
+    die();
+    start(a, "HideoutFelled", true);
+    if (group === "trialRoute") {
+      line("area", { areaId: "G2_13", level: 22 });
+      area("Sanctum_1_Foyer_1");
+      area("Sanctum_1");
+      line("area", { areaId: "G2_13", level: 22 });
+    } else {
+      area("G1_town");
+      if (group === "townShopping") {
+        line("build", { name: "Town gear" });
+        area("HideoutFelled");
+      } else if (group === "helpActOne") {
+        area("G1_2");
+        level(guest);
+        guest.level++;
+        area("G1_4");
+        level(guest);
+        die(guest);
+        log.at(-1).party = true;
+      } else {
+        area(pick(rng, ["G1_3", "G1_12", "G1_2"]));
+        if (group === "bonusReturn") line("reward", { name: a.name, bonus: "+30 to Spirit" });
+        else line("filter", { id: "Route" });
+      }
+    }
+    passive(1);
+    if (group !== "trialRoute") log.at(-1).expectOwner = a.name;
+    start(a, "HideoutFelled");
+    passive(2);
+    log.at(-1).expectOwner = a.name;
+  } else if (group === "earlyMaps") {
+    a.level = progress.characters.Valen.level = randInt(rng, 60, 64);
+    start(a, "MapBackwash");
+    passive(1);
+    nextMap();
+    log.at(-1).expectOwner = a.name;
+  } else if (group === "splitStart" || group === "abandonStart") {
+    b.level = progress.characters.Kira.level = randInt(rng, 4, 11);
+    if (group === "abandonStart") {
+      start(guest, FIRST_AREA);
+      level();
+      passive(0);
+    }
+    roster.push(n);
+    start(n, FIRST_AREA, true);
+    level();
+    passive(1);
+    start(n, "G1_town", true);
+    area("G1_2");
+    level();
+    log.at(-1).named = true;
+    passive(2);
+    die();
+  } else if (group === "deathBeforeProof") {
+    roster.push(a);
+    player = a;
+    area("MapRustbowl", 0);
+    passive(0);
+    start(a, "MapBackwash");
+    die();
+    start(a, "MapRustbowl");
+    level();
+    area("MapBackwash");
+    level();
+    log.at(-1).named = true;
+  } else if (group.startsWith("party")) {
     guest.level = 87;
     if (group === "partyStored" || group === "partyPin") progress.characters.Moss = { name: guest.name, level: 87 };
     if (group === "partyPin") progress.pinnedCharacter = guest.name;
@@ -477,6 +546,8 @@ function play(seed, group) {
       if (seed % 2) {
         named.clear();
         player = b;
+        player.maps.push({ area: areaId, secs: 0, deaths: 0 });
+        player.areas.add(areaId);
         map = null;
         time += 1000;
         area("MapSteamingSprings", 0);
@@ -630,6 +701,8 @@ async function feed(cli, scenario, dir, mode, stats, failures) {
   const ipc = new IpcClient(cli, dir.out);
   try {
     let pending = "", snap, asked = false, askedInArea = false;
+    let known = Object.entries(progress.characters).some(([name, p]) => p.tickedStepIds?.length && !progress.hiddenCharacters?.includes(name));
+    let newStart = false, eligible = false, unexpected = false;
     for (const [i, step] of log.entries()) {
       if (step.replace) fs.writeFileSync(dir.clientTxt, "");
       pending += step.text;
@@ -657,6 +730,19 @@ async function feed(cli, scenario, dir, mode, stats, failures) {
       }
       pending = "";
       if (mode === "line") {
+        if (step.text.includes('area "G1_1"')) newStart = true;
+        if (step.text.includes('area "Map') || step.text.includes('area "G3_')) newStart = false;
+        if (known && !newStart) {
+          eligible = true;
+          if (!snap.characterLoaded) {
+            unexpected = true;
+            failures.add(i + " gate with known character");
+          }
+        }
+        if (snap.run.characterConfidence === "confirmed" || step.pick) {
+          known = true;
+          newStart = false;
+        }
         if (scenario.group === "twoNamed" && step.end && snap.activeCharacter !== step.truth.name) failures.add("named player lost");
         observe(snap, step.truth, stats, failures, i);
         if (step.party && step.end) {
@@ -666,7 +752,7 @@ async function feed(cli, scenario, dir, mode, stats, failures) {
         if ("expectOwner" in step && (step.expectOwner ? snap.activeCharacter !== step.expectOwner : snap.run.characterConfidence === "confirmed")) {
           failures.add(i + " wrong session owner " + snap.activeCharacter);
         }
-        if (step.restore && (!snap.characterCandidates.includes(step.restore) || snap.characterLoaded)) failures.add("restore missing");
+        if (step.restore && (!snap.characterCandidates.includes(step.restore) || snap.activeCharacter === step.restore)) failures.add("restore missing");
         if (step.named) {
           stats.named++;
           if (snap.run.characterConfidence === "confirmed" && snap.activeCharacter === step.truth.name) stats.confirmedNamed++;
@@ -683,6 +769,9 @@ async function feed(cli, scenario, dir, mode, stats, failures) {
           if (snap.run.areaId && snap.run.areaId !== CHARACTER_SELECT) askedInArea = true;
         }
         if (step.end) {
+          if (eligible) stats.knownSessions++;
+          if (unexpected) stats.knownGates++;
+          eligible = unexpected = false;
           stats.sessions++;
           if (asked) stats.questions++;
           if (askedInArea) stats.questionsInArea++;
@@ -729,7 +818,7 @@ async function feed(cli, scenario, dir, mode, stats, failures) {
 
 function statsRow() {
   const category = () => ({ count: 0, wrong: 0, seconds: 0, fields: {} });
-  return { total: 0, failed: 0, named: 0, confirmedNamed: 0, uncertainAtlasErrors: 0, sessions: 0, questions: 0, questionsInArea: 0, partySessions: 0, partyQuestions: 0, confirmed: category(), assumed: category(), none: category() };
+  return { knownGates: 0, knownSessions: 0, total: 0, failed: 0, named: 0, confirmedNamed: 0, uncertainAtlasErrors: 0, sessions: 0, questions: 0, questionsInArea: 0, partySessions: 0, partyQuestions: 0, confirmed: category(), assumed: category(), none: category() };
 }
 
 async function runPool({ cli, seeds, jobs, onlyGroup, tmpRoot }) {
@@ -795,6 +884,133 @@ export async function cFindings2Checks({ root, cli, check, expectEqual, expectTr
   };
   const now = Date.now();
   const base = now - 4 * HOUR;
+
+  const main = "MainExile";
+  const alt = "OldAlt";
+  const fresh = "NewExile";
+  const buddy = "Buddy";
+  const mapA = "MapRustbowl", mapB = "MapBackwash";
+  const known = (level, other) => ({
+    pinnedCharacter: main,
+    characters: Object.fromEntries([[main, level], [alt, other]].filter(([, lvl]) => lvl).map(([name, level]) =>
+      [name, { name, level, tickedStepIds: ["skill-0"] }])),
+    tickedStepIds: ["skill-0"],
+  });
+  const xp = (name, level) => ["level_up", { name, level, className: name === main ? "Ranger" : name === buddy ? "Witch" : "Monk" }];
+  const slain = (name) => ["death", { name }];
+  const skill = (id) => ["passive_alloc", { id, name: "Attribute" }];
+  const opening = ["session_start"];
+  const areaLevels = { G1_town: 15, G1_12: 11, G2_13: 22, MapBackwash: 65, MapRustbowl: 75, HideoutFelled: 1, CharacterSelect: 1 };
+  const case43 = (label, progress, run) => check("C-FINDINGS-5 " + label, async () => {
+    const dir = mk("fit-" + label.split(" ")[0]);
+    writeFixture(path.dirname(dir.out), () => "");
+    const saved = path.join(dir.out, "progress.json");
+    fs.writeFileSync(saved, JSON.stringify(progress));
+    const ipc = new IpcClient(cli, dir.out);
+    let at = now - 24 * HOUR;
+    const feed = async (...items) => {
+      const rows = items.map(item => {
+        at += 60000;
+        return typeof item === "string" ? [at, "area", { areaId: item, level: areaLevels[item] ?? (Number(item.at(-1)) || 1) }] : [at, ...item];
+      });
+      writeLines(dir, rows);
+      return ipc.call("ingest_now");
+    };
+    const pick = name => ipc.call("select_character", { name });
+    const edits = async (...ids) => {
+      const build = (await ipc.call("app_state")).builds.find(b => b.name === "Alpha Demo");
+      await ipc.call("select_build", { buildId: build.id });
+      for (const stepId of ids) await ipc.call("tick_step", { stepId, on: true });
+      await ipc.call("set_manual_level", { level: 90 });
+      return build.id;
+    };
+    try {
+      await run({ feed, pick, edits, ipc, jump: ms => { at += ms; }, disk: () => JSON.parse(fs.readFileSync(saved, "utf8")) });
+    } finally {
+      await ipc.close();
+    }
+  });
+  await case43("0a missed bonus", known(45), async ({ feed }) => {
+    const snap = await feed(opening, CHARACTER_SELECT, "G3_town", "G1_town", "G1_12", ["reward", { name: main, bonus: "+30 to Spirit" }], skill("attributes1"), "G1_town");
+    expectEqual("bonus area owner", [snap.activeCharacter, snap.run.allocatedPassiveIds], [main, ["attributes1"]]);
+    expectTrue("bonus credited", snap.run.rewardsEarned.some(reward => reward.includes("Spirit")));
+    expectTrue("low area remains unclear", snap.run.unclearHistory.seconds > 0);
+    expectEqual("selection keeps character", (await feed(CHARACTER_SELECT)).activeCharacter, main);
+  });
+  await case43("0b early maps", known(63), async ({ feed }) => {
+    const snap = await feed(opening, "G_Endgame_Town", mapB, skill("attributes1"), mapA, "G_Endgame_Town");
+    expectEqual("two maps at 63", [snap.activeCharacter, snap.run.mapRuns.length, snap.run.allocatedPassiveIds], [main, 2, ["attributes1"]]);
+    await feed(CHARACTER_SELECT);
+  });
+  for (const other of [null, 30]) await case43(other ? "0d trial with alt" : "0c solo trial", known(90, other), async ({ feed }) => {
+    await feed(opening, mapA, slain(main));
+    const snap = await feed(CHARACTER_SELECT, "HideoutFelled", "G2_13", "Sanctum_1_Foyer_1", "Sanctum_1", "G2_13", skill("attributes1"), skill("attributes2"), "HideoutFelled", skill("attributes3"));
+    expectEqual("trial is attributed but unclear", [snap.characterLoaded, snap.run.unclearHistory.passives], [true, 3]);
+    expectEqual("low area did not replace recent", (await feed(CHARACTER_SELECT, "HideoutFelled", skill("armour6"))).activeCharacter, main);
+  });
+  await case43("0e quiet map after proof", known(63), async ({ feed }) => {
+    await feed(opening, mapA, slain(main));
+    const snap = await feed(opening, mapB, skill("attributes1"));
+    expectEqual("map without proof stays unclear", [snap.activeCharacter, snap.run.characterConfidence, snap.run.unclearHistory.passives], [main, "assumed", 1]);
+  });
+  await case43("1 split start with abandoned alt", known(90, 8), async ({ feed }) => {
+    await feed(opening, CHARACTER_SELECT, FIRST_AREA, xp(fresh, 2), skill("melee11"));
+    const second = await feed(CHARACTER_SELECT, "G1_town", "G1_2", xp(fresh, 3), skill("melee12"), "G1_3", xp(fresh, 4), skill("melee13"), "G1_4", xp(fresh, 5), slain(fresh));
+    expectEqual("new character owns second session", [second.activeCharacter, second.run.characterConfidence, second.run.deathLog.length], [fresh, "confirmed", 1]);
+    const third = await feed(opening, "G1_5", xp(fresh, 6), skill("melee14"));
+    expectEqual("continued new start", [third.activeCharacter, third.run.level, third.run.allocatedPassiveIds.length], [fresh, 6, 4]);
+  });
+  await case43("2 helping a friend", known(90), async ({ feed }) => {
+    const name = "Newbie";
+    const s = await feed(opening, CHARACTER_SELECT, "HideoutFelled", skill("attributes1"), "G1_town", "G1_2", xp(name, 2), xp(name, 3), "G1_town", "G1_4", xp(name, 4), skill("attributes2"), slain(name), "HideoutFelled");
+    expectEqual("friend cannot unlock sync", [s.activeCharacter, s.run.characterConfidence, s.run.deathLog.length, s.characterCandidates.includes(name)], [main, "assumed", 0, true]);
+  });
+  const evening = (feed, i) => feed(opening, "HideoutFelled", mapA, skill("attributes" + i), mapB);
+  for (const mode of ["proof", "click", "build"]) await case43("3-" + mode + " first log begins in maps", {}, async ({ feed, pick, edits }) => {
+    if (mode === "build") await edits("skill-0");
+    for (let i = 1; i <= 3; i++) await evening(feed, i);
+    await feed(opening, "HideoutFelled", mapA, slain(main), mapB, slain(main));
+    const s = mode === "proof" ? await feed(opening, mapA, xp(main, 91), mapB, xp(main, 92)) : await pick(main);
+    expectEqual("same-name deaths and prior play recovered", [s.run.allocatedPassiveIds.length, s.run.deathLog.length, s.run.unclearHistory.passives, s.run.unclearHistory.deaths], [3, 2, 3, 2]);
+  });
+  await case43("3-running click inside map", {}, async ({ feed, pick, jump }) => {
+    await feed(opening, "HideoutFelled", mapA);
+    jump(24 * HOUR - 18 * MINUTE);
+    await feed(opening, "MapSteamingSprings", skill("attributes2"));
+    const s = await pick(main);
+    expectEqual("earlier stretch credited", [s.run.allocatedPassiveIds, s.run.unclearHistory.passives], [["attributes2"], 1]);
+  });
+  for (const mode of ["presence", "pick", "removed"]) await case43("4-" + mode + " provisional first name", {}, async ({ feed, pick, edits, ipc, disk }) => {
+    for (let i = 1; i <= 3; i++) await evening(feed, i);
+    const id = await edits("skill-0", "item-0");
+    const holder = await feed(opening, mapB, xp(buddy, 88), mapA, xp(buddy, 89));
+    expectEqual("provisional owner sees choices", holder.progress.selectedBuildId, id);
+    if (mode === "presence") {
+      const gate = await feed(["presence", { name: buddy, joined: true }]);
+      expectEqual("gate immediately shows recovered choices", [gate.progress.selectedBuildId, gate.progress.tickedStepIds], [id, ["skill-0", "item-0"]]);
+    }
+    if (mode === "removed") await ipc.call("remove_character", { name: buddy });
+    const s = mode === "pick" ? await pick(main) : await feed(opening, mapA, xp(main, 91), mapB, xp(main, 92));
+    expectEqual("gate choices travel with first history", [s.progress.selectedBuildId, s.progress.tickedStepIds, s.progress.manualLevelOverride, s.run.unclearHistory.passives], [id, ["skill-0", "item-0"], 90, 3]);
+    expectTrue("no duplicate choices", !disk().characters[buddy]?.selectedBuildId);
+  });
+  await case43("4-chain new start ends provisional ownership", {}, async ({ feed, pick, edits, disk }) => {
+    await evening(feed, 1);
+    const id = await edits("skill-0");
+    await feed(opening, mapA, xp(main, 91), mapB, xp(main, 92));
+    await feed(CHARACTER_SELECT, FIRST_AREA, xp(fresh, 2), "G1_2", xp(fresh, 3));
+    const snap = await pick(alt);
+    expectEqual("later pick cannot take prior play or choices", [snap.run.allocatedPassiveIds, disk().characters[main]?.selectedBuildId], [[], id]);
+  });
+  await case43("5 gate after removal", {}, async ({ feed, edits, ipc, pick }) => {
+    await edits("skill-0", "item-0");
+    await feed(opening, mapA, xp(main, 91), mapB, xp(main, 92));
+    await ipc.call("remove_character", { name: main });
+    const id = await edits("skill-1");
+    const s = await feed(CHARACTER_SELECT, FIRST_AREA, xp("FreshExile", 2), "G1_2", xp("FreshExile", 3));
+    expectEqual("new gate choices go to fresh character", [s.progress.selectedBuildId, s.progress.tickedStepIds], [id, ["skill-1"]]);
+    expectEqual("restore preserves earlier set", (await pick(main)).progress.tickedStepIds, ["skill-0", "item-0"]);
+  });
 
   await check("cli: two live clicks return to the player and a log-only name cannot undo a later pick", async () => {
     const dir = mk("pick-order");
@@ -1346,6 +1562,7 @@ async function main() {
     for (const [name, row] of [...res.byGroup].sort()) console.log(name, JSON.stringify(row));
     const rows = [...res.byGroup.values()];
     const sum = key => rows.reduce((total, row) => total + row[key], 0);
+    console.log("gates with known character outside a new start", sum("knownGates"), "of", sum("knownSessions"));
     if (sum("partySessions")) console.log("interruptions per 100 party sessions", (100 * sum("partyQuestions") / sum("partySessions")).toFixed(2));
     process.exitCode = (res.failed || caseFailed) ? 1 : 0;
   } finally {

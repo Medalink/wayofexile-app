@@ -609,13 +609,36 @@ impl Workspace {
                 dirty = true;
             }
             if !progress.waiting_for_character {
+                if progress
+                    .choices_from_gate
+                    .as_ref()
+                    .is_some_and(|gate| reducer::is_other_player_name(other_players, &gate.name))
+                    && let Some(gate) = progress.choices_from_gate.take()
+                {
+                    return_gate_choices(&mut progress, gate);
+                    dirty = true;
+                }
                 if let Some(name) = confirmed {
+                    let provisional = latest.is_some_and(|s| s.provisional);
+                    if !provisional
+                        && progress.choices_from_gate.as_ref().is_some_and(|gate| {
+                            !reducer::is_hidden_character(&progress, &gate.name)
+                        })
+                    {
+                        progress.choices_from_gate = None;
+                        dirty = true;
+                    } else {
+                        dirty |= pass_gate_choices(&mut progress, name, provisional);
+                    }
                     let inherit = owns_first_choices(&progress, name);
                     let discovered =
                         reducer::discovered_characters(all_events, &sessions, self.game);
                     dirty |= merge_discovered_characters(&mut progress, other_players, &discovered);
                     if inherit {
                         sync_active_profile(&mut progress, name);
+                        if provisional {
+                            progress.choices_from_gate = progress.characters.get(name).cloned();
+                        }
                         dirty = true;
                     }
                 }
@@ -1893,6 +1916,8 @@ impl Workspace {
         progress
             .hidden_characters
             .retain(|hidden| !hidden.eq_ignore_ascii_case(name));
+        let new_profile = !progress.characters.contains_key(name);
+        pass_gate_choices(&mut progress, name, false);
         progress.picked_characters.insert(name.to_owned());
         progress.waiting_for_character = false;
         let pick_ts = self.log_now_ms().max(1);
@@ -1901,6 +1926,9 @@ impl Workspace {
             name: name.to_owned(),
         });
         activate_character_profile(&mut progress, name, Some(pick_ts));
+        if new_profile && let Some(profile) = progress.characters.get_mut(name) {
+            profile.detected_in_journal_ms = journal.events.first().map(|event| event.ts_ms);
+        }
         self.save_progress(&progress)?;
         Ok(progress)
     }
@@ -1908,11 +1936,7 @@ impl Workspace {
     pub fn clear_active_character(&self) -> Result<ProgressState> {
         let _guard = self.guard();
         let mut progress = self.load_progress()?;
-        if let Some(prev) = progress.pinned_character.clone() {
-            sync_active_profile(&mut progress, &prev);
-        }
-        progress.pinned_character = None;
-        progress.selected_character_session_ms = None;
+        align_profile(&mut progress, None);
         progress.waiting_for_character = true;
         self.save_progress(&progress)?;
         Ok(progress)
@@ -2302,6 +2326,7 @@ impl Workspace {
             );
             progress.hidden_characters.remove(&name);
             let session_mark = run.latest_session_ts_ms.max(1);
+            pass_gate_choices(&mut progress, &name, false);
             activate_character_profile(&mut progress, &name, Some(session_mark));
             name
         } else {
@@ -2339,6 +2364,9 @@ impl Workspace {
                 .insert(target_key.clone(), linked.url.clone());
         } else {
             progress.poeninja_links.remove(&target_key);
+        }
+        if char_key != "_default" {
+            pass_gate_choices(&mut progress, &target_key, false);
         }
         progress
             .linked_characters
@@ -3261,6 +3289,9 @@ fn selected_build_for<'a>(progress: &'a ProgressState, key: &str) -> Option<&'a 
 
 fn prepare_profile_edit(progress: &mut ProgressState, journal: &SharedJournal, char_key: &str) {
     if char_key == "_default" {
+        if progress.pinned_character.is_some() {
+            align_profile(progress, None);
+        }
         return;
     }
     if progress
@@ -3302,21 +3333,78 @@ fn sync_active_profile(progress: &mut ProgressState, name: &str) {
 fn owns_first_choices(progress: &ProgressState, name: &str) -> bool {
     progress.pinned_character.is_none()
         && !progress.waiting_for_character
-        && progress.picked_characters.is_empty()
-        && !progress.characters.contains_key(name)
+        && progress
+            .characters
+            .get(name)
+            .is_none_or(|p| !p.has_saved_choices())
         && (progress.selected_build_id.is_some()
             || !progress.ticked_step_ids.is_empty()
             || !progress.atlas_counts.is_empty()
             || !progress.atlas_overrides.is_empty()
             || progress.manual_level_override.is_some())
-        && !progress
+}
+
+fn pass_gate_choices(progress: &mut ProgressState, name: &str, provisional: bool) -> bool {
+    if provisional
+        && progress
+            .choices_from_gate
+            .as_ref()
+            .is_some_and(|gate| gate.name.eq_ignore_ascii_case(name))
+    {
+        return false;
+    }
+    let Some(gate) = progress.choices_from_gate.take() else {
+        return false;
+    };
+    if gate.name.eq_ignore_ascii_case(name)
+        || owns_first_choices(progress, name)
+        || progress
             .characters
-            .values()
-            .any(CharacterProfile::has_saved_choices)
+            .get(name)
+            .is_some_and(CharacterProfile::has_saved_choices)
+    {
+        return true;
+    }
+    return_gate_choices(progress, gate);
+    true
+}
+
+fn return_gate_choices(progress: &mut ProgressState, gate: CharacterProfile) {
+    if progress.pinned_character.as_deref() == Some(&gate.name) {
+        align_profile(progress, None);
+    }
+    if let Some(holder) = progress.characters.get_mut(&gate.name) {
+        if holder.selected_build_id == gate.selected_build_id {
+            holder.selected_build_id = None;
+            holder
+                .ticked_step_ids
+                .retain(|id| !gate.ticked_step_ids.contains(id));
+        }
+        if holder.atlas_counts == gate.atlas_counts {
+            holder.atlas_counts.clear();
+        }
+        if holder.atlas_overrides == gate.atlas_overrides {
+            holder.atlas_overrides.clear();
+        }
+        if holder.manual_level_set_ms == gate.manual_level_set_ms {
+            holder.manual_level_override = None;
+            holder.manual_level_set_ms = None;
+        }
+    }
+    load_profile_choices(progress, gate);
+}
+
+fn load_profile_choices(progress: &mut ProgressState, profile: CharacterProfile) {
+    progress.selected_build_id = profile.selected_build_id;
+    progress.ticked_step_ids = profile.ticked_step_ids;
+    progress.atlas_counts = profile.atlas_counts;
+    progress.atlas_overrides = profile.atlas_overrides;
+    progress.manual_level_override = profile.manual_level_override;
+    progress.manual_level_set_ms = profile.manual_level_set_ms;
 }
 
 fn activate_character_profile(progress: &mut ProgressState, name: &str, session_mark: Option<i64>) {
-    let known = progress.characters.contains_key(name);
+    let known = progress.characters.contains_key(name) && !owns_first_choices(progress, name);
     let switching_from_other = progress
         .pinned_character
         .as_deref()
@@ -3332,12 +3420,7 @@ fn activate_character_profile(progress: &mut ProgressState, name: &str, session_
                 ..CharacterProfile::default()
             })
             .clone();
-        progress.selected_build_id = profile.selected_build_id;
-        progress.ticked_step_ids = profile.ticked_step_ids;
-        progress.atlas_counts = profile.atlas_counts;
-        progress.atlas_overrides = profile.atlas_overrides;
-        progress.manual_level_override = profile.manual_level_override;
-        progress.manual_level_set_ms = profile.manual_level_set_ms;
+        load_profile_choices(progress, profile);
     } else {
         sync_active_profile(progress, name);
     }
