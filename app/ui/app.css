@@ -772,18 +772,20 @@ html[data-surface="overlay"], html[data-surface="overlay"] body { background: tr
 .pw-xprisk-track {
   position: relative;
   inline-size: 100%;
-  block-size: calc(10px * var(--ov-scale, 1));
+  block-size: var(--xprisk-h, 7px);
   background: transparent;
   box-sizing: border-box;
 }
 [data-edit="true"] .pw-xprisk-track, .pw-stage .pw-xprisk-track {
-  border: 1px dashed rgba(241, 223, 174, 0.85);
+  outline: 1px dashed rgba(241, 223, 174, 0.85);
+  outline-offset: -1px;
   background: rgba(12, 15, 21, 0.42);
 }
 .pw-xprisk-tick {
   position: absolute;
   inset-block: 0;
   inline-size: 1px;
+  translate: -50% 0;
   background: rgba(241, 223, 174, 0.35);
   pointer-events: none;
 }
@@ -793,11 +795,18 @@ html[data-surface="overlay"], html[data-surface="overlay"] body { background: tr
 .pw-xprisk-band {
   position: absolute;
   inset-block: 0;
+  box-sizing: border-box;
   background: repeating-linear-gradient(-45deg, rgba(255, 51, 102, 0.45) 0 4px, rgba(255, 51, 102, 0.25) 4px 8px);
   border-inline-start: 2px solid #ff5c85;
-  border-inline-end: 2px solid #ffd2d2;
-  box-shadow: 0 0 8px rgba(255, 51, 102, 0.55);
   pointer-events: none;
+}
+.pw-xprisk-band[data-mode="slice"]::after {
+  content: "";
+  position: absolute;
+  inset-block: 0;
+  inset-inline-end: 0;
+  inline-size: 2px;
+  background: repeating-linear-gradient(to bottom, rgba(255, 224, 224, 0.78) 0 2px, transparent 2px 4px);
 }
 .pw-xprisk-band[data-mode="caliper"] {
   border-inline-end: 2px solid #ff5c85;
@@ -815,6 +824,8 @@ html[data-surface="overlay"], html[data-surface="overlay"] body { background: tr
 .pw-xprisk-handle[data-side="left"] { inset-inline-start: -5px; }
 .pw-xprisk-handle[data-side="right"] { inset-inline-end: -5px; }
 [data-edit="true"] .pw-xprisk-handle, .pw-stage .pw-xprisk-handle { display: block; }
+.ov-xprisk-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+#ov-xprisk-fit { flex: none; }
 #ov-xprisk-width-out { font-family: var(--sd-font-mono); color: var(--sd-fg); }
 
 .st-page { max-inline-size: 80rem; }

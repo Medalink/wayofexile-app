@@ -27,13 +27,20 @@ fn monitor_bounds(app: &AppHandle) -> (f64, f64, f64, f64) {
     (position.x, position.y, size.width, size.height)
 }
 
+pub fn screen_bounds_and_scale(app: &AppHandle) -> Option<(f64, f64, f64)> {
+    let monitor = app.primary_monitor().ok().flatten()?;
+    let scale = monitor.scale_factor();
+    let size = monitor.size().to_logical::<f64>(scale);
+    (size.width > 0.0 && size.height > 0.0).then_some((size.width, size.height, scale))
+}
+
+pub fn screen_size(app: &AppHandle) -> Option<(f64, f64)> {
+    screen_bounds_and_scale(app).map(|(width, height, _)| (width, height))
+}
+
 pub fn screen_height_and_scale(app: &AppHandle) -> (f64, f64) {
-    let scale = app
-        .primary_monitor()
-        .ok()
-        .flatten()
-        .map_or(1.0, |monitor| monitor.scale_factor());
-    (monitor_bounds(app).3, scale)
+    screen_bounds_and_scale(app)
+        .map_or((FALLBACK_SIZE.1, 1.0), |(_, height, scale)| (height, scale))
 }
 
 fn window(app: &AppHandle) -> Result<WebviewWindow, String> {

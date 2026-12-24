@@ -414,6 +414,28 @@ impl Workspace {
         self.save_overlay(config)
     }
 
+    pub fn migrate_xprisk_for_screen(
+        &self,
+        monitor_width: f64,
+        monitor_height: f64,
+        scale_factor: f64,
+    ) -> Result<OverlayConfig> {
+        let _guard = self.guard();
+        let mut config = self.load_overlay()?;
+        if !config.needs_xprisk_migration() {
+            return Ok(config);
+        }
+        let auto_fit = self.load_settings()?.docs_dir.as_deref().is_none_or(|dir| {
+            tail::read_config_ini(Path::new(dir)).xprisk_should_auto_fit(
+                monitor_width,
+                monitor_height,
+                scale_factor,
+            )
+        });
+        config.migrate_xprisk(auto_fit);
+        self.save_overlay(config)
+    }
+
     pub fn set_overlay_visible(&self, visible: bool) -> Result<OverlayConfig> {
         let _guard = self.guard();
         let mut config = self.load_overlay()?;
@@ -818,6 +840,7 @@ impl Workspace {
             gem_progression,
             progress,
             overlay: self.load_overlay()?,
+            overlay_screen: None,
             last_graded_item,
             character_loaded,
             active_character,

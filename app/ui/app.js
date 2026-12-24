@@ -1,6 +1,6 @@
 import { init, openDialog, closeDialog, place, toast } from "./signal/signal.js";
 import {
-  WIDGETS, PRESETS, GEM_ROW_LIMIT, XPRISK_WIDTH_MIN, XPRISK_WIDTH_MAX, clampXpriskWidth, gemCount, h, icon, choiceItem, errorText, tauriInvoke, tauriListen, num, finite, compact, duration,
+  WIDGETS, PRESETS, GEM_ROW_LIMIT, XPRISK_DEFAULT_Y, XPRISK_WIDTH_MIN, XPRISK_WIDTH_MAX, isXpriskAuto, fitXprisk, clampXpriskWidth, gemCount, h, icon, choiceItem, errorText, tauriInvoke, tauriListen, num, finite, compact, duration,
   indexGame, partForRun, stepLists, primaryVendorRegex, filterAdvice, pobImpactSummary, pobImpactDeltas, applyPreset, applyOverlayStyle, withWidget, ignoresClicks, bundledArtUrl, createWidgetNode, fillWidget, placeWidgetNode, attachDrag,
 } from "./shared.js";
 import { initTitlebar } from "./titlebar.js";
@@ -1376,6 +1376,13 @@ function chordFromEvent(event) {
   return `${mods.join("+")}+${key}`;
 }
 
+function overlayScreen() {
+  const screen = snap?.overlayScreen;
+  return finite(screen?.width) && screen.width > 0 && finite(screen?.height) && screen.height > 0
+    ? { w: screen.width, h: screen.height }
+    : null;
+}
+
 function buildOverlayView() {
   const stage = $("pw-stage");
   for (const widget of WIDGETS) {
@@ -1383,11 +1390,30 @@ function buildOverlayView() {
     stageNodes.set(widget.id, node);
     stage.append(node);
   }
+  const stageSize = () => (stage.clientWidth > 0 && stage.clientHeight > 0
+    ? { w: stage.clientWidth, h: stage.clientHeight }
+    : { w: 1920, h: 1080 });
+  const riskView = () => overlayScreen() ?? stageSize();
+  if (typeof ResizeObserver !== "undefined") {
+    new ResizeObserver(() => {
+      const node = stageNodes.get("xprisk");
+      const state = overlayState()?.widgets?.xprisk;
+      if (node && state && stage.clientWidth > 0 && stage.clientHeight > 0) {
+        placeWidgetNode(node, state, riskView());
+      }
+    }).observe(stage);
+  }
   stageDrag = attachDrag(stage, {
     canDrag: () => Boolean(overlayState()),
     reference: () => ({ w: 1920, h: 1080 }),
     snapOn: () => Boolean(overlayState()?.snapGrid),
-    onCommit: (id, x, y, width) => saveOverlay(withWidget(overlayState(), id, width != null ? { x, y, width } : { x, y })),
+    onCommit: (id, x, y, width) => saveOverlay(withWidget(
+      overlayState(),
+      id,
+      id === "xprisk"
+        ? { x, y, ...(width != null ? { width } : {}), autoFit: false }
+        : (width != null ? { x, y, width } : { x, y }),
+    )),
   });
   $("ov-toggles").append(...WIDGETS.map((widget) => h("div", { class: "pw-toggle-row" },
     h("label", { class: "sd-check" }, h("input", { type: "checkbox", role: "switch", dataset: { widget: widget.id }, onchange: (event) => saveOverlay(withWidget(overlayState(), widget.id, { enabled: event.target.checked })) }), widget.label),
@@ -1462,23 +1488,40 @@ function buildOverlayView() {
   let timer = 0;
   let pendingOverlayPatch = {};
   let pendingRiskWidth = null;
+  const manualRiskPatch = (cur, width) => {
+    let base;
+    if (isXpriskAuto(cur)) {
+      const screen = overlayScreen();
+      if (!screen) return null;
+      base = fitXprisk(screen.w, screen.h);
+    } else {
+      base = { x: cur?.x ?? 50, y: cur?.y ?? XPRISK_DEFAULT_Y };
+    }
+    return {
+      x: Math.round(base.x * 100) / 100,
+      y: Math.round(base.y * 100) / 100,
+      width: clampXpriskWidth(width, base.x),
+      autoFit: false,
+    };
+  };
   const scheduleOverlaySave = (patch, riskWidth = null) => {
     pendingOverlayPatch = { ...pendingOverlayPatch, ...patch };
     if (riskWidth != null) pendingRiskWidth = riskWidth;
     let next = { ...overlayState(), ...pendingOverlayPatch };
+    let riskPatch = null;
     if (pendingRiskWidth != null) {
-      const anchorX = next.widgets?.xprisk?.x ?? 50;
-      next = withWidget(next, "xprisk", { width: clampXpriskWidth(pendingRiskWidth, anchorX) });
+      riskPatch = manualRiskPatch(next.widgets?.xprisk, pendingRiskWidth);
+      if (riskPatch) next = withWidget(next, "xprisk", riskPatch);
     }
     overlayCfg = next;
     applyOverlayStyle(stage, next);
-    if (pendingRiskWidth != null && stageNodes.has("xprisk")) placeWidgetNode(stageNodes.get("xprisk"), next.widgets.xprisk);
+    if (riskPatch && stageNodes.has("xprisk")) placeWidgetNode(stageNodes.get("xprisk"), next.widgets.xprisk, riskView());
     clearTimeout(timer);
     timer = setTimeout(() => {
       let merged = { ...overlayState(), ...pendingOverlayPatch };
       if (pendingRiskWidth != null) {
-        const anchorX = merged.widgets?.xprisk?.x ?? 50;
-        merged = withWidget(merged, "xprisk", { width: clampXpriskWidth(pendingRiskWidth, anchorX) });
+        const delayedPatch = manualRiskPatch(merged.widgets?.xprisk, pendingRiskWidth);
+        if (delayedPatch) merged = withWidget(merged, "xprisk", delayedPatch);
       }
       pendingOverlayPatch = {};
       pendingRiskWidth = null;
@@ -1506,14 +1549,29 @@ function buildOverlayView() {
   riskSlider.min = String(XPRISK_WIDTH_MIN);
   riskSlider.max = String(XPRISK_WIDTH_MAX);
   const onRiskWidthChange = (event) => {
-    const anchorX = overlayState()?.widgets?.xprisk?.x ?? 50;
+    const cur = overlayState()?.widgets?.xprisk;
+    const auto = isXpriskAuto(cur);
+    const screen = overlayScreen();
+    if ((auto || !finite(cur?.width)) && !screen) return;
+    const anchorX = auto ? fitXprisk(screen.w, screen.h).x : (cur?.x ?? 50);
     const width = clampXpriskWidth(event.target.value, anchorX);
     event.target.value = String(width);
     setText($("ov-xprisk-width-out"), `${width}%`);
+    $("ov-xprisk-fit").disabled = false;
     scheduleOverlaySave({}, width);
   };
   riskSlider.addEventListener("input", onRiskWidthChange);
   riskSlider.addEventListener("change", onRiskWidthChange);
+  $("ov-xprisk-fit").addEventListener("click", () => {
+    clearTimeout(timer);
+    pendingOverlayPatch = {};
+    pendingRiskWidth = null;
+    const cur = overlayState();
+    if (!cur) return;
+    const next = withWidget(cur, "xprisk", { x: 50, y: XPRISK_DEFAULT_Y, autoFit: true });
+    delete next.widgets.xprisk.width;
+    saveOverlay(next);
+  });
   $("ov-bg-color").addEventListener("input", (event) => scheduleOverlaySave({ bgColor: event.target.value }));
   $("ov-fg-color").addEventListener("input", (event) => scheduleOverlaySave({ textColor: event.target.value }));
   $("ov-accent-color").addEventListener("input", (event) => scheduleOverlaySave({ accentColor: event.target.value }));
@@ -1534,13 +1592,18 @@ function renderOverlay() {
   if (!cfg || !game || !snap) return;
   const stage = $("pw-stage");
   applyOverlayStyle(stage, cfg);
+  const screen = overlayScreen();
+  const stageView = stage.clientWidth > 0 && stage.clientHeight > 0
+    ? { w: stage.clientWidth, h: stage.clientHeight }
+    : { w: 1920, h: 1080 };
+  const riskView = screen ?? stageView;
   let shown = 0;
   for (const widget of WIDGETS) {
     const node = stageNodes.get(widget.id);
     const state = cfg.widgets?.[widget.id] ?? { enabled: false, x: 0, y: 0 };
     node.hidden = !state.enabled;
     if (state.enabled) shown += 1;
-    if (!stageDrag.isDragging(widget.id)) placeWidgetNode(node, state);
+    if (!stageDrag.isDragging(widget.id)) placeWidgetNode(node, state, widget.id === "xprisk" ? riskView : stageView);
     const previewOverlay = widget.id === "xprisk" ? { ...cfg, editMode: true } : cfg;
     fillWidget(node, widget.id, { ...snap, overlay: previewOverlay }, game);
     const toggle = document.querySelector(`#ov-toggles input[data-widget="${widget.id}"]`);
@@ -1559,16 +1622,26 @@ function renderOverlay() {
   const shownGems = gemCount(cfg);
   if (document.activeElement !== $("ov-gem-count")) $("ov-gem-count").value = String(shownGems);
   setText($("ov-gem-count-out"), String(shownGems));
-  const riskAnchorX = cfg.widgets?.xprisk?.x ?? 50;
-  const riskMax = clampXpriskWidth(XPRISK_WIDTH_MAX, riskAnchorX);
+  const riskState = cfg.widgets?.xprisk;
+  const riskAuto = isXpriskAuto(riskState);
   const riskSlider = $("ov-xprisk-width");
-  riskSlider.max = String(riskMax);
-  const riskWidth = clampXpriskWidth(
-    finite(cfg.widgets?.xprisk?.width) ? cfg.widgets.xprisk.width : 36,
-    riskAnchorX,
-  );
-  if (document.activeElement !== riskSlider) riskSlider.value = String(riskWidth);
-  setText($("ov-xprisk-width-out"), `${riskWidth}%`);
+  const riskKnown = Boolean(screen) || (!riskAuto && finite(riskState?.width));
+  riskSlider.disabled = !riskKnown;
+  if (riskKnown) {
+    const riskFitted = screen ? fitXprisk(screen.w, screen.h) : null;
+    const riskAnchorX = riskAuto ? riskFitted.x : (riskState?.x ?? 50);
+    const riskMax = clampXpriskWidth(XPRISK_WIDTH_MAX, riskAnchorX);
+    riskSlider.max = String(riskMax);
+    const riskWidth = clampXpriskWidth(
+      riskAuto ? riskFitted.width : (finite(riskState?.width) ? riskState.width : riskFitted.width),
+      riskAnchorX,
+    );
+    if (document.activeElement !== riskSlider) riskSlider.value = String(riskWidth);
+    setText($("ov-xprisk-width-out"), riskAuto ? `${riskWidth}% (auto)` : `${riskWidth}%`);
+  } else {
+    setText($("ov-xprisk-width-out"), "Auto");
+  }
+  $("ov-xprisk-fit").disabled = riskAuto;
   const hkErrors = snap.health?.hotkeyErrors ?? {};
   for (const spec of HOTKEY_SPECS) {
     const val = cfg.hotkeys?.[spec.id] ?? null;
@@ -3691,7 +3764,16 @@ function bindChrome() {
     });
   }
   window.addEventListener("hashchange", route);
-  window.addEventListener("resize", () => requestAnimationFrame(syncView));
+  window.addEventListener("resize", () => requestAnimationFrame(() => {
+    syncView();
+    const xpriskNode = stageNodes.get("xprisk");
+    const xpriskState = overlayState()?.widgets?.xprisk;
+    const stage = $("pw-stage");
+    const view = overlayScreen() ?? (stage?.clientWidth > 0 && stage?.clientHeight > 0 ? { w: stage.clientWidth, h: stage.clientHeight } : null);
+    if (xpriskNode && xpriskState && view) {
+      placeWidgetNode(xpriskNode, xpriskState, view);
+    }
+  }));
 }
 
 function bindBuilds() {

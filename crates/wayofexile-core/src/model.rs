@@ -944,6 +944,8 @@ pub struct WidgetPlacement {
     pub width: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ignore_clicks: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_fit: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -997,10 +999,37 @@ impl OverlayConfig {
                 saved.x = placement.x;
                 saved.y = placement.y;
                 saved.width = placement.width;
+                saved.auto_fit = placement.auto_fit;
             }
         }
         self.layout = OVERLAY_LAYOUT;
         self
+    }
+
+    pub fn needs_xprisk_migration(&self) -> bool {
+        self.widgets
+            .get("xprisk")
+            .is_some_and(|widget| widget.auto_fit.is_none())
+    }
+
+    pub fn migrate_xprisk(&mut self, auto_fit: bool) -> bool {
+        let Some(saved) = self.widgets.get_mut("xprisk") else {
+            return false;
+        };
+        if saved.auto_fit.is_some() {
+            return false;
+        }
+        if auto_fit {
+            if let Some(default) = Self::default().widgets.remove("xprisk") {
+                saved.x = default.x;
+                saved.y = default.y;
+            }
+            saved.width = None;
+            saved.auto_fit = Some(true);
+        } else {
+            saved.auto_fit = Some(false);
+        }
+        true
     }
 
     pub fn needs_screen_fit(&self) -> bool {
@@ -1025,7 +1054,7 @@ impl Default for OverlayConfig {
         let placements = [
             ("where", 1.0, 9.0, None),
             ("xp", 50.0, 94.5, None),
-            ("xprisk", 50.0, 99.6, Some(36.0)),
+            ("xprisk", 50.0, 99.55, None),
             ("donow", 1.0, 12.0, None),
             ("gems", 0.5, 74.0, None),
             ("gear", 99.5, 72.0, None),
@@ -1046,6 +1075,7 @@ impl Default for OverlayConfig {
                         y,
                         width,
                         ignore_clicks: None,
+                        auto_fit: (id == "xprisk").then_some(true),
                     },
                 )
             })
@@ -1380,6 +1410,13 @@ pub struct GemProgression {
     pub next: Option<GemGuide>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenSize {
+    pub width: f64,
+    pub height: f64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSnapshot {
@@ -1392,6 +1429,8 @@ pub struct AppSnapshot {
     pub gem_progression: Option<GemProgression>,
     pub progress: ProgressState,
     pub overlay: OverlayConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay_screen: Option<ScreenSize>,
     pub last_graded_item: Option<ItemGrade>,
     #[serde(default)]
     pub character_loaded: bool,

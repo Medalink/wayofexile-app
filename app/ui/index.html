@@ -745,8 +745,11 @@
                 <input type="range" id="ov-gem-count" min="1" step="1" value="4">
               </div>
               <div class="sd-field">
-                <label class="sd-field-label" for="ov-xprisk-width">XP risk bar width <output id="ov-xprisk-width-out" for="ov-xprisk-width">36%</output></label>
-                <input type="range" id="ov-xprisk-width" min="15" max="75" step="0.5" value="36">
+                <div class="ov-xprisk-head">
+                  <label class="sd-field-label" for="ov-xprisk-width">XP risk bar width <output id="ov-xprisk-width-out" for="ov-xprisk-width">Auto</output></label>
+                  <button class="sd-btn sd-btn-ghost sd-btn-sm" type="button" id="ov-xprisk-fit">Fit to game bar</button>
+                </div>
+                <input type="range" id="ov-xprisk-width" min="15" max="100" step="0.5" value="55.5" disabled>
               </div>
               <div class="ov-colors">
                 <label class="ov-color-field" for="ov-bg-color"><span>Background</span><input type="color" id="ov-bg-color" value="#0c0f15"></label>

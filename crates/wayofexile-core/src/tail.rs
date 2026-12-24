@@ -43,7 +43,34 @@ pub struct ConfigIniStatus {
     pub found: bool,
     pub dialogue_to_chat: bool,
     pub item_filter: Option<String>,
+    pub borderless: bool,
+    pub fullscreen: bool,
+    pub resolution_width: Option<u32>,
+    pub resolution_height: Option<u32>,
     pub game_height: Option<u32>,
+}
+
+impl ConfigIniStatus {
+    pub fn xprisk_should_auto_fit(
+        &self,
+        monitor_width: f64,
+        monitor_height: f64,
+        scale_factor: f64,
+    ) -> bool {
+        if !self.found || self.borderless || self.fullscreen {
+            return true;
+        }
+        let scale = scale_factor.max(1.0);
+        let phys_w = (monitor_width * scale).round();
+        let phys_h = (monitor_height * scale).round();
+        let smaller_w = self
+            .resolution_width
+            .is_some_and(|width| f64::from(width) < phys_w - 1.0);
+        let smaller_h = self
+            .resolution_height
+            .is_some_and(|height| f64::from(height) < phys_h - 1.0);
+        !(smaller_w || smaller_h)
+    }
 }
 
 struct Batch {
@@ -262,6 +289,8 @@ pub fn read_config_ini(docs_dir: &Path) -> ConfigIniStatus {
     let mut active_filter: Option<String> = None;
     let mut loaded_filter: Option<String> = None;
     let mut borderless = false;
+    let mut fullscreen = false;
+    let mut resolution_width: Option<u32> = None;
     let mut resolution_height: Option<u32> = None;
     for line in text.lines() {
         let Some((key, value)) = line.split_once('=') else {
@@ -277,6 +306,10 @@ pub fn read_config_ini(docs_dir: &Path) -> ConfigIniStatus {
             loaded_filter = Some(value.to_owned());
         } else if key.eq_ignore_ascii_case("borderless_windowed_fullscreen") {
             borderless = value.eq_ignore_ascii_case("true");
+        } else if key.eq_ignore_ascii_case("fullscreen") {
+            fullscreen = value.eq_ignore_ascii_case("true");
+        } else if key.eq_ignore_ascii_case("resolution_width") {
+            resolution_width = value.parse().ok().filter(|width| *width > 0);
         } else if key.eq_ignore_ascii_case("resolution_height") {
             resolution_height = value.parse().ok().filter(|height| *height > 0);
         }
@@ -285,6 +318,10 @@ pub fn read_config_ini(docs_dir: &Path) -> ConfigIniStatus {
         found: true,
         dialogue_to_chat,
         item_filter: active_filter.or(loaded_filter),
+        borderless,
+        fullscreen,
+        resolution_width,
+        resolution_height,
         game_height: resolution_height.filter(|_| !borderless),
     }
 }

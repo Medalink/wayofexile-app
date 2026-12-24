@@ -140,7 +140,7 @@ async function connect(port, wanted, giveUpAfter, fail) {
     fs.writeFileSync(file, Buffer.from(result.data, "base64"));
   };
 
-  return { evaluate, until, screenshot, problems, detach: () => socket.close() };
+  return { evaluate, until, screenshot, send, problems, detach: () => socket.close() };
 }
 
 export async function launch(options) {

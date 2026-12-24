@@ -153,7 +153,7 @@ export const MOMENT_WIDGETS = new Set(["passive", "bonus", "trial"]);
 const DEFAULT_POSITIONS = {
   where: { x: 1, y: 9 },
   xp: { x: 50, y: 94.5 },
-  xprisk: { x: 50, y: 99.6, width: 36 },
+  xprisk: { x: 50, y: 99.55, autoFit: true },
   donow: { x: 1, y: 12 },
   gems: { x: 0.5, y: 74 },
   gear: { x: 99.5, y: 72 },
@@ -167,7 +167,7 @@ const DEFAULT_POSITIONS = {
 const TOP_STRIP_POSITIONS = {
   where: { x: 30, y: 1 },
   xp: { x: 50, y: 8 },
-  xprisk: { x: 50, y: 99.6, width: 36 },
+  xprisk: { x: 50, y: 99.55, autoFit: true },
   donow: { x: 1, y: 12 },
   gems: { x: 0.5, y: 74 },
   gear: { x: 99.5, y: 72 },
@@ -194,6 +194,8 @@ export function applyPreset(config, key) {
     const next = { ...config.widgets?.[id], x: pos.x, y: pos.y, enabled: preset.widgets[id] };
     if (pos.width != null) next.width = pos.width;
     else delete next.width;
+    if (pos.autoFit != null) next.autoFit = pos.autoFit;
+    else delete next.autoFit;
     widgets[id] = next;
   }
   return { ...config, opacity: preset.opacity, widgets };
@@ -593,8 +595,36 @@ const trialContent = () => [row("Shows open Trials of Ascendancy in town until y
 
 const round2 = (value) => Math.round(value * 100) / 100;
 
+export const XPRISK_BAR = {
+  widthRatio: 1910 / 1440,
+  heightRatio: 7 / 1440,
+  centerFromBottomRatio: 10 / 1440,
+  centerOffsetRatio: -1.11 / 1440,
+};
+export const XPRISK_DEFAULT_Y = round2(((1440 - (10 - 7 / 2)) / 1440) * 100);
 export const XPRISK_WIDTH_MIN = 15;
-export const XPRISK_WIDTH_MAX = 75;
+export const XPRISK_WIDTH_MAX = 100;
+
+export function isXpriskAuto(widget) {
+  return widget?.autoFit !== false;
+}
+
+export function fitXprisk(viewW, viewH) {
+  const w = finite(viewW) && viewW > 0 ? viewW : 1920;
+  const h = finite(viewH) && viewH > 0 ? viewH : 1080;
+  const heightPx = h * XPRISK_BAR.heightRatio;
+  const centerFromBottom = h * XPRISK_BAR.centerFromBottomRatio;
+  const bottomFromBottom = Math.max(0, centerFromBottom - heightPx / 2);
+  const width = Math.min(XPRISK_WIDTH_MAX, ((h * XPRISK_BAR.widthRatio) / w) * 100);
+  const halfW = width / 2;
+  const x = Math.min(100 - halfW, Math.max(halfW, 50 + ((h * XPRISK_BAR.centerOffsetRatio) / w) * 100));
+  return {
+    x,
+    y: ((h - bottomFromBottom) / h) * 100,
+    width,
+    heightPx,
+  };
+}
 
 export function clampXpriskWidth(width, anchorX = 50) {
   const x = finite(anchorX) ? anchorX : 50;
@@ -616,7 +646,7 @@ function xpriskContent(snap) {
   let tagText;
   let tagTone = "danger";
   if (edit && penaltyPct === 0) {
-    tagText = "PoE2 XP bar align · 10% = 1 segment · drag edges for width";
+    tagText = "PoE2 XP bar align · 10% = 2 segments · drag edges for width";
     tagTone = "align";
   } else if (hasProjected && progress === 0) {
     tagText = "0% floor · next death loses 0 XP";
@@ -633,9 +663,11 @@ function xpriskContent(snap) {
       : "";
     tagText = `Est. -${effectivePct}% at risk${detail}`;
   } else {
+    const segs = round2(penaltyPct / 5);
+    const segLabel = segs === 1 ? "1 segment" : `${segs} segments`;
     tagText = atRisk > 0
-      ? `1 segment at risk · -${compact(atRisk)} XP (-${penaltyPct}%)`
-      : `1 segment at risk · -${penaltyPct}% XP`;
+      ? `${segLabel} at risk · -${compact(atRisk)} XP (-${penaltyPct}%)`
+      : `${segLabel} at risk · -${penaltyPct}% XP`;
   }
 
   let band = null;
@@ -656,9 +688,9 @@ function xpriskContent(snap) {
     });
   }
 
-  const ticks = Array.from({ length: 9 }, (_, i) => h("i", {
+  const ticks = Array.from({ length: 19 }, (_, i) => h("i", {
     class: "pw-xprisk-tick",
-    style: { left: `${(i + 1) * 10}%` },
+    style: { left: `${(i + 1) * 5}%` },
   }));
 
   return [
@@ -686,7 +718,23 @@ export function fillWidget(node, id, snap, game) {
   node.querySelector(".pw-body").replaceChildren(...widgetContent(id, snap, game));
 }
 
-export function placeWidgetNode(node, widget) {
+export function placeWidgetNode(node, widget, view = null) {
+  if (node.dataset.widget === "xprisk") {
+    const viewW = view?.w ?? node.parentElement?.clientWidth ?? 0;
+    const viewH = view?.h ?? node.parentElement?.clientHeight ?? 0;
+    const fitted = fitXprisk(viewW, viewH);
+    node.style.setProperty("--xprisk-h", `${fitted.heightPx}px`);
+    if (isXpriskAuto(widget)) {
+      node.style.setProperty("--x", String(fitted.x));
+      node.style.setProperty("--y", String(fitted.y));
+      node.style.setProperty("--w", String(fitted.width));
+      return;
+    }
+    node.style.setProperty("--x", widget.x);
+    node.style.setProperty("--y", widget.y);
+    node.style.setProperty("--w", String(clampXpriskWidth(finite(widget?.width) ? widget.width : fitted.width, widget.x)));
+    return;
+  }
   node.style.setProperty("--x", widget.x);
   node.style.setProperty("--y", widget.y);
   if (finite(widget?.width)) node.style.setProperty("--w", String(widget.width));
@@ -697,6 +745,7 @@ const ANCHORS = { xp: { x: 0.5, y: 1 }, xprisk: { x: 0.5, y: 1 }, gems: { x: 0, 
 const anchorOf = (id) => ANCHORS[id] ?? { x: 0, y: 0 };
 
 const GRID_PX = 20;
+const DRAG_THRESHOLD_PX = 4;
 
 export function attachDrag(container, { canDrag, reference, snapOn, onCommit }) {
   let active = null;
@@ -718,25 +767,48 @@ export function attachDrag(container, { canDrag, reference, snapOn, onCommit }) 
         id: node.dataset.widget,
         box,
         centerPx,
-        origX: Number.isFinite(origX) ? origX : 50,
-        origY: Number.isFinite(origY) ? origY : 99.6,
+        startX: event.clientX,
+        startY: event.clientY,
+        started: false,
+        origX: round2(Number.isFinite(origX) ? origX : 50),
+        origY: round2(Number.isFinite(origY) ? origY : XPRISK_DEFAULT_Y),
         width: null,
       };
     } else {
-      active = { mode: "move", node, id: node.dataset.widget, dx: event.clientX - rect.left, dy: event.clientY - rect.top, box, w: rect.width, h: rect.height, x: null, y: null };
+      const id = node.dataset.widget;
+      active = {
+        mode: "move",
+        node,
+        id,
+        dx: event.clientX - rect.left,
+        dy: event.clientY - rect.top,
+        startX: event.clientX,
+        startY: event.clientY,
+        started: false,
+        box,
+        w: rect.width,
+        h: rect.height,
+        x: null,
+        y: null,
+      };
     }
     node.setPointerCapture(event.pointerId);
-    node.dataset.dragging = "";
   });
 
   container.addEventListener("pointermove", (event) => {
     if (!active || event.target.closest?.(".pw-widget") !== active.node) return;
+    if (!active.started) {
+      if (Math.hypot(event.clientX - active.startX, event.clientY - active.startY) < DRAG_THRESHOLD_PX) return;
+      active.started = true;
+      active.node.dataset.dragging = "";
+    }
     const { box } = active;
     const ref = reference();
+    const snap = snapOn() && active.id !== "xprisk";
     if (active.mode === "resize") {
       const halfPx = Math.abs(event.clientX - active.centerPx);
       let width = ((halfPx * 2) / box.width) * 100;
-      if (snapOn()) {
+      if (snap) {
         width = (Math.round(((width / 100) * ref.w) / GRID_PX) * GRID_PX * 100) / ref.w;
       }
       width = clampXpriskWidth(width, active.origX);
@@ -749,7 +821,7 @@ export function attachDrag(container, { canDrag, reference, snapOn, onCommit }) 
     let py = event.clientY - active.dy - box.top;
     let x = (px / box.width) * 100;
     let y = (py / box.height) * 100;
-    if (snapOn()) {
+    if (snap) {
       x = (Math.round(((x / 100) * ref.w) / GRID_PX) * GRID_PX * 100) / ref.w;
       y = (Math.round(((y / 100) * ref.h) / GRID_PX) * GRID_PX * 100) / ref.h;
     }
@@ -758,7 +830,8 @@ export function attachDrag(container, { canDrag, reference, snapOn, onCommit }) 
     y = round2(Math.min(Math.max(y, 0), Math.max(0, 100 - (height / box.height) * 100)) + (height / box.height) * 100 * anchor.y);
     active.x = x;
     active.y = y;
-    placeWidgetNode(active.node, { x, y, width: active.id === "xprisk" ? Number(active.node.style.getPropertyValue("--w")) || undefined : undefined });
+    active.node.style.setProperty("--x", String(x));
+    active.node.style.setProperty("--y", String(y));
   });
 
   const finish = (event) => {
@@ -766,7 +839,7 @@ export function attachDrag(container, { canDrag, reference, snapOn, onCommit }) 
     const done = active;
     active = null;
     delete done.node.dataset.dragging;
-    if (event.type === "pointerup") {
+    if (event.type === "pointerup" && done.started) {
       if (done.mode === "resize" && done.width != null) onCommit(done.id, done.origX, done.origY, done.width);
       else if (done.x != null) onCommit(done.id, done.x, done.y);
     }
@@ -774,5 +847,5 @@ export function attachDrag(container, { canDrag, reference, snapOn, onCommit }) 
   container.addEventListener("pointerup", finish);
   container.addEventListener("pointercancel", finish);
 
-  return { isDragging: (id) => active?.id === id };
+  return { isDragging: (id) => Boolean(active?.started && active.id === id) };
 }

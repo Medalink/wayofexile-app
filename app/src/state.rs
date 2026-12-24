@@ -4,7 +4,7 @@ use std::sync::{Mutex, PoisonError};
 
 use tauri::{AppHandle, Emitter, Manager};
 use wayofexile_core::Workspace;
-use wayofexile_core::model::{AppSnapshot, OverlayConfig};
+use wayofexile_core::model::{AppSnapshot, OverlayConfig, ScreenSize};
 
 use crate::{clipboard, hotkey, overlay, updater, upload, watch};
 
@@ -52,7 +52,15 @@ fn sync_overlay_focus(app: &AppHandle) {
     }
 }
 
-fn fit_overlay_once(app: &AppHandle, config: OverlayConfig) -> OverlayConfig {
+fn prepare_overlay(app: &AppHandle, mut config: OverlayConfig) -> OverlayConfig {
+    if config.needs_xprisk_migration()
+        && let Some((width, height, scale)) = overlay::screen_bounds_and_scale(app)
+    {
+        config = app
+            .state::<Workspace>()
+            .migrate_xprisk_for_screen(width, height, scale)
+            .unwrap_or(config);
+    }
     if !config.needs_screen_fit() {
         return config;
     }
@@ -63,7 +71,7 @@ fn fit_overlay_once(app: &AppHandle, config: OverlayConfig) -> OverlayConfig {
 }
 
 pub fn apply_overlay_now(app: &AppHandle, config: OverlayConfig) -> Result<OverlayConfig, String> {
-    let config = fit_overlay_once(app, config);
+    let config = prepare_overlay(app, config);
     let _guard = OVERLAY_SYNC_LOCK
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
@@ -86,6 +94,16 @@ pub fn apply_overlay_now(app: &AppHandle, config: OverlayConfig) -> Result<Overl
 
 pub fn snapshot(app: &AppHandle) -> Result<AppSnapshot, String> {
     let mut snapshot = app.state::<Workspace>().load_snapshot().map_err(text)?;
+    if snapshot.overlay.needs_xprisk_migration()
+        && let Some((width, height, scale)) = overlay::screen_bounds_and_scale(app)
+        && let Ok(migrated) = app
+            .state::<Workspace>()
+            .migrate_xprisk_for_screen(width, height, scale)
+    {
+        snapshot.overlay = migrated;
+    }
+    snapshot.overlay_screen =
+        overlay::screen_size(app).map(|(width, height)| ScreenSize { width, height });
     snapshot.updater = updater::status(app);
     snapshot.health.watching = snapshot.health.watching && watch::is_active();
     snapshot.health.hotkey_errors = hotkey::errors();

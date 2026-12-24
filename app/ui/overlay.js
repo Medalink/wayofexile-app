@@ -53,7 +53,13 @@ const drag = attachDrag(hud, {
   canDrag: () => Boolean(cfg?.editMode),
   reference: () => ({ w: window.innerWidth, h: window.innerHeight }),
   snapOn: () => Boolean(cfg?.snapGrid),
-  onCommit: (id, x, y, width) => save(withWidget(cfg, id, width != null ? { x, y, width } : { x, y })),
+  onCommit: (id, x, y, width) => save(withWidget(
+    cfg,
+    id,
+    id === "xprisk"
+      ? { x, y, ...(width != null ? { width } : {}), autoFit: false }
+      : (width != null ? { x, y, width } : { x, y }),
+  )),
 });
 
 function report(cmd, err) {
@@ -462,7 +468,7 @@ function render() {
     const shown = Boolean(state?.enabled) && townAllowed && riskAllowed;
     node.hidden = !shown;
     if (!shown) continue;
-    if (!drag.isDragging(widget.id)) placeWidgetNode(node, state);
+    if (!drag.isDragging(widget.id)) placeWidgetNode(node, state, { w: window.innerWidth, h: window.innerHeight });
     if (snap && game) fillWidget(node, widget.id, { ...snap, overlay: cfg, fresh }, game);
   }
   if (tipTarget && !tipTarget.isConnected) showTip(null);
@@ -497,6 +503,7 @@ async function boot() {
   });
   await tauriListen("wayofexile:overlay-cursor", trackCursor);
   document.addEventListener("mousemove", (event) => trackCursor({ x: event.clientX, y: event.clientY }));
+  window.addEventListener("resize", () => { if (cfg) render(); });
   await tauriListen("wayofexile:hotkey-toast", (message) => {
     showStatusToast(message);
   });
