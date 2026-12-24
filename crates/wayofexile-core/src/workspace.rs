@@ -460,8 +460,17 @@ impl Workspace {
         Ok(config)
     }
 
-    pub fn set_overlay_config(&self, mut config: OverlayConfig) -> Result<OverlayConfig> {
+    pub fn set_overlay_config(
+        &self,
+        mut config: OverlayConfig,
+        base: Option<&OverlayConfig>,
+    ) -> Result<OverlayConfig> {
         let _guard = self.guard();
+        if let Some(base) = base {
+            let mut current = self.load_overlay()?;
+            current.apply_edits(base, config);
+            return self.save_overlay(current);
+        }
         if config.fitted_height.is_none() {
             config.fitted_height = self.load_overlay()?.fitted_height;
         }

@@ -56,6 +56,7 @@ const drag = attachDrag(hud, {
   canDrag: () => Boolean(cfg?.editMode),
   reference: () => ({ w: window.innerWidth, h: window.innerHeight }),
   snapOn: () => Boolean(cfg?.snapGrid),
+  onCancel: render,
   onCommit: (id, x, y, width) => save(withWidget(
     cfg,
     id,
@@ -408,12 +409,14 @@ function applyCfg(next, { allowEqual = false } = {}) {
 }
 
 async function save(next) {
+  const base = cfg;
   cfg = next;
   render();
   try {
-    const saved = await tauriInvoke("set_overlay_config", { config: next });
+    const saved = await tauriInvoke("set_overlay_config", { config: next, base });
     applyCfg(saved, { allowEqual: true });
   } catch (err) {
+    if (cfg === next) cfg = base;
     report("set_overlay_config", err);
   }
   render();
@@ -435,6 +438,7 @@ function renderMoment(node, id, state) {
 function render() {
   if (!cfg) return;
   const shownWindow = effectiveVisible();
+  if (!shownWindow || !cfg.editMode) drag.cancel();
   document.body.hidden = !shownWindow;
   if (!shownWindow || (toastKind === "item" && cfg.widgets?.item?.enabled)) hideToast();
   for (const id of MOMENT_WIDGETS) {
@@ -470,7 +474,7 @@ function render() {
     const riskAllowed = widget.id !== "xprisk" || Boolean(cfg.editMode) || (snap?.run?.deathXpPenaltyPct ?? 0) > 0;
     const shown = Boolean(state?.enabled) && townAllowed && riskAllowed;
     node.hidden = !shown;
-    if (widget.id === "xprisk" && draggingXP(shown && cfg.editMode)) continue;
+    if (widget.id === "xprisk" && (draggingXP(shownWindow && shown && cfg.editMode) || drag.isDragging(widget.id))) continue;
     if (!shown) continue;
     if (!drag.isDragging(widget.id)) placeWidgetNode(node, state, { w: window.innerWidth, h: window.innerHeight });
     if (snap && game) fillWidget(node, widget.id, { ...snap, overlay: cfg, fresh }, game);

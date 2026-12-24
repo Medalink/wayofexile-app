@@ -230,12 +230,13 @@ fn dispatch_hotkey(app: &AppHandle, id: i32) {
             }
         }
         ID_TOGGLE_EDIT => {
-            if let Ok(mut current) = workspace.load_overlay() {
+            if let Ok(base) = workspace.load_overlay() {
+                let mut current = base.clone();
                 current.edit_mode = !current.edit_mode;
                 if current.edit_mode {
                     current.visible = true;
                 }
-                if let Ok(saved) = workspace.set_overlay_config(current) {
+                if let Ok(saved) = workspace.set_overlay_config(current, Some(&base)) {
                     let saved = state::apply_overlay_now(app, saved.clone()).unwrap_or(saved);
                     let _ = app.emit("wayofexile:overlay", &saved);
                     let _ = state::publish(app);

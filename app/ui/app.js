@@ -1464,10 +1464,10 @@ function applyOverlayCfg(next, { allowEqual = false } = {}) {
 }
 
 async function saveOverlay(next) {
-  const prev = overlayCfg;
+  const prev = overlayState();
   overlayCfg = next;
   renderOverlay();
-  const saved = await call("set_overlay_config", { config: next });
+  const saved = await call("set_overlay_config", { config: next, base: prev });
   if (saved) {
     applyOverlayCfg(saved, { allowEqual: true });
   } else if (overlayCfg === next) {
@@ -1526,7 +1526,7 @@ function buildOverlayView() {
     new ResizeObserver(() => {
       const node = stageNodes.get("xprisk");
       const state = overlayState()?.widgets?.xprisk;
-      if (node && state && stage.clientWidth > 0 && stage.clientHeight > 0) {
+      if (node && state && !stageDrag.isDragging("xprisk") && stage.clientWidth > 0 && stage.clientHeight > 0) {
         placeWidgetNode(node, state, riskView());
       }
     }).observe(stage);
@@ -1535,6 +1535,7 @@ function buildOverlayView() {
     canDrag: () => Boolean(overlayState()),
     reference: () => ({ w: 1920, h: 1080 }),
     snapOn: () => Boolean(overlayState()?.snapGrid),
+    onCancel: renderOverlay,
     onCommit: (id, x, y, width) => saveOverlay(withWidget(
       overlayState(),
       id,
@@ -1642,9 +1643,9 @@ function buildOverlayView() {
       riskPatch = manualRiskPatch(next.widgets?.xprisk, pendingRiskWidth);
       if (riskPatch) next = withWidget(next, "xprisk", riskPatch);
     }
-    overlayCfg = next;
     applyOverlayStyle(stage, next);
-    if (riskPatch && stageNodes.has("xprisk")) placeWidgetNode(stageNodes.get("xprisk"), next.widgets.xprisk, riskView());
+    if (patch.upcomingGemCount != null) renderOverlay(next);
+    if (riskPatch && !stageDrag.isDragging("xprisk") && stageNodes.has("xprisk")) placeWidgetNode(stageNodes.get("xprisk"), next.widgets.xprisk, riskView());
     clearTimeout(timer);
     timer = setTimeout(() => {
       let merged = { ...overlayState(), ...pendingOverlayPatch };
@@ -1672,7 +1673,6 @@ function buildOverlayView() {
     const upcomingGemCount = gemCount({ upcomingGemCount: event.target.value });
     setText($("ov-gem-count-out"), String(upcomingGemCount));
     scheduleOverlaySave({ upcomingGemCount });
-    renderOverlay();
   });
   const riskSlider = $("ov-xprisk-width");
   riskSlider.min = String(XPRISK_WIDTH_MIN);
@@ -1693,10 +1693,9 @@ function buildOverlayView() {
   riskSlider.addEventListener("change", onRiskWidthChange);
   $("ov-xprisk-fit").addEventListener("click", () => {
     clearTimeout(timer);
+    const cur = { ...overlayState(), ...pendingOverlayPatch };
     pendingOverlayPatch = {};
     pendingRiskWidth = null;
-    const cur = overlayState();
-    if (!cur) return;
     const next = withWidget(cur, "xprisk", { x: 50, y: XPRISK_DEFAULT_Y, autoFit: true });
     delete next.widgets.xprisk.width;
     saveOverlay(next);
@@ -1715,9 +1714,8 @@ function buildOverlayView() {
   )));
 }
 
-function renderOverlay() {
+function renderOverlay(cfg = overlayState()) {
   renderOverlayDock();
-  const cfg = overlayState();
   if (!cfg || !game || !snap) return;
   const stage = $("pw-stage");
   applyOverlayStyle(stage, cfg);
@@ -1732,6 +1730,7 @@ function renderOverlay() {
     const state = cfg.widgets?.[widget.id] ?? { enabled: false, x: 0, y: 0 };
     node.hidden = !state.enabled;
     if (state.enabled) shown += 1;
+    if (widget.id === "xprisk" && stageDrag.isDragging(widget.id)) continue;
     if (!stageDrag.isDragging(widget.id)) placeWidgetNode(node, state, widget.id === "xprisk" ? riskView : stageView);
     const previewOverlay = widget.id === "xprisk" ? { ...cfg, editMode: true } : cfg;
     fillWidget(node, widget.id, { ...snap, overlay: previewOverlay }, game);
@@ -4109,6 +4108,7 @@ function route() {
   hideEqTooltip(true);
   const [rawView, rawSub] = location.hash.slice(1).split("/");
   const view = VIEWS.includes(rawView) ? rawView : startPage;
+  if (view !== "overlay" && stageDrag?.cancel()) renderOverlay();
   document.body.dataset.view = view;
   journey.hidden = view !== "journey";
   treePage.hidden = view !== "tree";

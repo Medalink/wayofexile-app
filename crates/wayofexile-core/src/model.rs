@@ -1160,6 +1160,51 @@ pub struct OverlayConfig {
 }
 
 impl OverlayConfig {
+    pub(crate) fn apply_edits(&mut self, base: &Self, edited: Self) {
+        macro_rules! update {
+            ($($field:ident),+ $(,)?) => {
+                $(if edited.$field != base.$field {
+                    self.$field = edited.$field;
+                })+
+            };
+        }
+        update!(
+            visible,
+            edit_mode,
+            opacity,
+            font_scale,
+            bg_color,
+            text_color,
+            accent_color,
+            snap_grid,
+            vendor_town_only,
+            auto_copy_vendor_in_town,
+            auto_hide_unfocused,
+            show_death_card,
+            transient_item_toast,
+            upcoming_gem_count,
+            hotkeys,
+        );
+        for (id, placement) in edited.widgets {
+            let (Some(previous), Some(current)) =
+                (base.widgets.get(&id), self.widgets.get_mut(&id))
+            else {
+                self.widgets.insert(id, placement);
+                continue;
+            };
+            if placement.enabled != previous.enabled {
+                current.enabled = placement.enabled;
+            }
+            if placement.ignore_clicks != previous.ignore_clicks {
+                current.ignore_clicks = placement.ignore_clicks;
+            }
+            let geometry = |p: &WidgetPlacement| (p.x, p.y, p.width, p.auto_fit);
+            if geometry(&placement) != geometry(previous) {
+                (current.x, current.y, current.width, current.auto_fit) = geometry(&placement);
+            }
+        }
+    }
+
     #[must_use]
     pub fn with_current_layout(mut self) -> Self {
         let defaults = Self::default().widgets;

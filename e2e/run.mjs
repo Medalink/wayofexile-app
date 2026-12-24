@@ -2171,8 +2171,11 @@ async function appLane(ctx, lane) {
       await app.evaluate(click("#ov-xprisk-fit"));
       await waitFile(() => overlayFile().widgets?.xprisk?.autoFit === true && overlayFile().widgets?.xprisk?.width == null, "Fit to game bar restores autoFit after ArrowLeft check");
 
-      await app.evaluate("document.querySelector('#pw-stage [data-widget=xprisk] .pw-xprisk-track').scrollIntoView({block:'center',behavior:'instant'})");
-      await app.until("(() => { const el=document.querySelector('#pw-stage [data-widget=xprisk] .pw-xprisk-track'); const r=el.getBoundingClientRect(); return el.closest('[data-widget]').contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2)); })()", "XP preview is ready to drag");
+      const readyPreview = async () => {
+        await app.evaluate("document.querySelector('#pw-stage [data-widget=xprisk] .pw-xprisk-track').scrollIntoView({block:'center',behavior:'instant'})");
+        await app.until("(() => { const el=document.querySelector('#pw-stage [data-widget=xprisk] .pw-xprisk-track'); const r=el.getBoundingClientRect(); return el.closest('[data-widget]').contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2)); })()", "XP preview is ready to drag");
+      };
+      await readyPreview();
       const stageBefore2px = await app.evaluate(`(() => { const r = document.querySelector('#pw-stage [data-widget="xprisk"] .pw-xprisk-track').getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
       await app.send("Input.dispatchMouseEvent", { type: "mousePressed", x: stageBefore2px.x, y: stageBefore2px.y, button: "left", clickCount: 1 });
       await app.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: stageBefore2px.x + 2, y: stageBefore2px.y, button: "left", buttons: 1 });
@@ -2180,6 +2183,18 @@ async function appLane(ctx, lane) {
       await new Promise((resolve) => setTimeout(resolve, 350));
       expectEqual("2 px preview drag keeps autoFit true", overlayFile().widgets?.xprisk?.autoFit, true);
       expectEqual("2 px preview drag does not save width", overlayFile().widgets?.xprisk?.width, undefined);
+
+      const previewPress = { ...stageBefore2px, button: "left", clickCount: 1 };
+      await app.send("Input.dispatchMouseEvent", { ...previewPress, type: "mousePressed" });
+      await app.send("Input.dispatchMouseEvent", { ...previewPress, type: "mouseMoved", y: previewPress.y - 8, buttons: 1 });
+      const movingPreview = '!!document.querySelector("#pw-stage [data-widget=xprisk][data-dragging]")';
+      await app.until(movingPreview, "moving the preview before leaving Overlay");
+      await view("journey");
+      expectEqual("leaving Overlay ends the preview drag before release", await app.evaluate(movingPreview), false);
+      await app.send("Input.dispatchMouseEvent", { ...previewPress, type: "mouseReleased", y: previewPress.y - 8 });
+      await view("overlay");
+      await readyPreview();
+      expectEqual("leaving the preview keeps automatic fit", overlayFile().widgets.xprisk.autoFit, true);
 
       expectEqual("snap grid defaults on for preview move check", overlayFile().snapGrid, true);
       const stageMoveStart = await app.evaluate(`(() => {
@@ -2250,6 +2265,11 @@ async function appLane(ctx, lane) {
         await new Promise((resolve) => setTimeout(resolve, 300));
         expectEqual("1 px click jitter on xp widget does not move it", [overlayFile().widgets.xp.x, overlayFile().widgets.xp.y], [xpBeforeJitter.x, xpBeforeJitter.y]);
 
+        const setOpacity = async (opacity, base = overlayFile()) => {
+          const config = { ...base, opacity };
+          await app.evaluate(`window.__TAURI__.core.invoke("set_overlay_config", ${js({ config, base })})`);
+          await overlay.until(`Number(document.querySelector("#hud").style.getPropertyValue("--alpha")) === ${opacity / 100}`, "overlay applies opacity " + opacity);
+        };
         const riskPt = await overlay.evaluate(`(() => { const n = document.querySelector('#hud [data-widget="xprisk"]'); const r = n.querySelector('.pw-xprisk-track').getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2, curX: Number(n.style.getPropertyValue('--x')), curY: Number(n.style.getPropertyValue('--y')), w: window.innerWidth, h: window.innerHeight }; })()`);
         await overlay.send("Input.dispatchMouseEvent", { type: "mousePressed", x: riskPt.x, y: riskPt.y, button: "left", clickCount: 1 });
         await overlay.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: riskPt.x + 1, y: riskPt.y, button: "left", buttons: 1 });
@@ -2258,8 +2278,36 @@ async function appLane(ctx, lane) {
         expectEqual("1 px click jitter on xprisk keeps autoFit true", overlayFile().widgets?.xprisk?.autoFit, true);
         expectEqual("1 px click jitter on xprisk saves no width", overlayFile().widgets?.xprisk?.width, undefined);
 
+        const setExperience = (percent) => app.evaluate(`window.__TAURI__.core.invoke("set_experience", {character: ${js(CHARACTER)}, level: 12, percent: ${percent}})`);
+        const markerPercent = 'parseFloat(document.querySelector("#hud .pw-xprisk-value")?.style.left)';
+        const savedBar = overlayFile().widgets.xprisk;
+        const restored = [];
+        for (const lock of [true, false]) {
+          const initial = lock ? 30 : 20;
+          await setExperience(initial);
+          await overlay.until(`Math.abs(${markerPercent} - ${initial}) < 0.1`, "initial XP before interrupted drag");
+          const press = { x: riskPt.x, y: riskPt.y, button: "left", clickCount: 1 };
+          await overlay.send("Input.dispatchMouseEvent", { ...press, type: "mousePressed" });
+          if (!lock) {
+            await overlay.send("Input.dispatchMouseEvent", { ...press, type: "mouseMoved", buttons: 1, x: press.x + 8 });
+            await overlay.until('!!document.querySelector("#hud [data-widget=xprisk][data-dragging]")', "moving before hiding");
+          }
+          await setExperience(lock ? 55 : 70);
+          const toggle = lock ? () => app.evaluate(click("#ov-edit")) : setOverlayVisible;
+          await toggle(false);
+          await overlay.until("document.body.hidden", "overlay hides before pointer release");
+          await toggle(true);
+          await overlay.until('!document.body.hidden && document.body.dataset.edit === "true"', "overlay returns without mouse input");
+          restored.push(Math.round(await overlay.evaluate(markerPercent)));
+          await overlay.send("Input.dispatchMouseEvent", { ...press, type: "mouseReleased" });
+        }
+        expectEqual("locking or hiding during a press restores current XP before another mouse event", restored, [55, 70]);
+        expectEqual("cancelling a drag keeps the saved placement", overlayFile().widgets.xprisk, savedBar);
+
         await overlay.send("Input.dispatchMouseEvent", { type: "mousePressed", x: riskPt.x, y: riskPt.y, button: "left", clickCount: 1 });
+        await setOpacity(11);
         await overlay.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: riskPt.x + 7, y: riskPt.y - 7, button: "left", buttons: 1 });
+        await setOpacity(12);
         await overlay.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: riskPt.x + 7, y: riskPt.y - 7, button: "left", clickCount: 1 });
         await waitFile(() => overlayFile().widgets?.xprisk?.autoFit === false, "7 px precise xprisk move saves with snap on");
         const movedRisk = overlayFile().widgets.xprisk;
@@ -2267,17 +2315,46 @@ async function appLane(ctx, lane) {
         const expMovedX = riskPt.curX + (7 / riskPt.w) * 100;
         const expMovedY = riskPt.curY - (7 / riskPt.h) * 100;
         expectTrue(`precise xprisk move with snap on skips 20 px grid (x=${movedRisk.x} vs ${expMovedX.toFixed(2)}, y=${movedRisk.y} vs ${expMovedY.toFixed(2)})`, Math.abs(movedRisk.x - expMovedX) <= 0.15 && Math.abs(movedRisk.y - expMovedY) <= 0.15);
+        for (const percent of [95, 99.9]) {
+          await setExperience(percent);
+          await overlay.until(`Math.abs(${markerPercent} - ${percent}) < 0.1`, "XP marker at " + percent);
+          expectEqual("marker and right handle reachable at " + percent, await overlay.evaluate(`(() => {
+            const reachable = (selector, atEnd = false) => {
+              const node = document.querySelector("#hud " + selector);
+              const r = node.getBoundingClientRect();
+              const x = atEnd ? node.parentElement.getBoundingClientRect().right : r.left + r.width / 2;
+              return node.contains(document.elementFromPoint(x, r.top + r.height / 2));
+            };
+            return reachable('.pw-xprisk-value') && reachable('.pw-xprisk-handle[data-side="right"]')
+              && (${percent} === 95 || reachable('.pw-xprisk-value', true));
+          })()`), true);
+        }
         await app.until(`!document.getElementById("ov-xprisk-fit").disabled`, "Fit to game bar enables after overlay move", 5000);
         await app.evaluate(click("#ov-xprisk-fit"));
         await waitFile(() => overlayFile().widgets?.xprisk?.autoFit === true && overlayFile().widgets?.xprisk?.width == null, "Fit to game bar restores autoFit after precise move");
-        await overlay.until(`Math.abs(Number(document.querySelector('#hud [data-widget="xprisk"]').style.getPropertyValue('--x')) - ${riskPt.curX}) < 0.05`, "overlay xprisk back at auto x before resize check", 5000);
+        await overlay.until(`(() => {
+          const bar = document.querySelector('#hud [data-widget="xprisk"]');
+          const r = bar.querySelector(".pw-xprisk-track").getBoundingClientRect();
+          return Math.abs(Number(bar.style.getPropertyValue("--x")) - ${riskPt.curX}) < 0.05
+            && Math.abs(r.left + r.width / 2 - ${riskPt.x}) < 0.5
+            && Math.abs(r.top + r.height / 2 - ${riskPt.y}) < 0.5;
+        })()`, "Fit to game bar returns the visible track to its original position", 5000);
+
+        const beforeResize = overlayFile();
 
         const handlePt = await overlay.evaluate(`(() => { const n = document.querySelector('#hud [data-widget="xprisk"]'); const r = n.querySelector('.pw-xprisk-handle[data-side="right"]').getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2, curW: Number(n.style.getPropertyValue('--w')), vw: window.innerWidth }; })()`);
         await overlay.send("Input.dispatchMouseEvent", { type: "mousePressed", x: handlePt.x, y: handlePt.y, button: "left", clickCount: 1 });
+        await setOpacity(21);
         await overlay.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: handlePt.x + 6, y: handlePt.y, button: "left", buttons: 1 });
+        await setOpacity(22);
         await overlay.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: handlePt.x + 6, y: handlePt.y, button: "left", clickCount: 1 });
         await waitFile(() => overlayFile().widgets?.xprisk?.autoFit === false && typeof overlayFile().widgets?.xprisk?.width === "number", "6 px precise xprisk resize saves with snap on");
         const resizedRisk = overlayFile().widgets.xprisk;
+        expectEqual("the overlay resize keeps the main window edit", overlayFile().opacity, 22);
+        await setOpacity(37, beforeResize);
+        expectEqual("a pending main window save applies its own change", overlayFile().opacity, 37);
+        expectEqual("a pending main window save keeps the overlay resize", overlayFile().widgets.xprisk, resizedRisk);
+        await setOpacity(0);
         const expResizeW = handlePt.curW + ((6 * 2) / handlePt.vw) * 100;
         expectTrue(`precise xprisk resize with snap on skips 20 px grid (w=${resizedRisk.width} vs ${expResizeW.toFixed(2)})`, Math.abs(resizedRisk.width - expResizeW) <= 0.15);
         await app.until(`!document.getElementById("ov-xprisk-fit").disabled`, "Fit to game bar enables after overlay resize", 5000);
@@ -2331,7 +2408,7 @@ async function appLane(ctx, lane) {
             expectEqual(`xprisk ${vw}x${vh} has 19 ticks`, geo.ticks.length, 19);
             const maxTickErr = Math.max(...geo.ticks.map((tx, i) => Math.abs(tx - (expLeft + ((i + 1) / 20) * expW))));
             expectTrue(`xprisk ${vw}x${vh} 19 ticks match 5% positions (maxErr=${maxTickErr.toFixed(2)}px)`, maxTickErr <= 1.5);
-            if (scale !== 1 || vh === 1440 || vw === 1920 && vh === 1080) await dragExperience({ overlay, scale, vw, vh, expLeft, expW, shots: ctx.shots, overlayFile, progress, waitFile, expectEqual });
+            if (scale !== 1 || vh === 1440 || vw === 1920 && vh === 1080) await dragExperience({ overlay, scale, vw, vh, expLeft, expW, shots: ctx.shots, overlayFile, progress, waitFile, expectEqual, setOpacity });
           }
           await overlay.send("Emulation.setDeviceMetricsOverride", { width: 3440, height: 1440, deviceScaleFactor: 1, mobile: false });
           await overlay.until(`window.innerWidth === 3440 && window.innerHeight === 1440`, "overlay viewport at 3440x1440 for fontScale check", 5000);

@@ -679,9 +679,12 @@ pub fn set_overlay_config(
     app: AppHandle,
     state: State<'_, Workspace>,
     mut config: OverlayConfig,
+    base: Option<OverlayConfig>,
 ) -> Result<OverlayConfig, String> {
     config.hotkeys = hotkey::normalize_hotkeys(&config.hotkeys)?;
-    let saved = state.set_overlay_config(config).map_err(text)?;
+    let saved = state
+        .set_overlay_config(config, base.as_ref())
+        .map_err(text)?;
     let _ = hotkey::sync(&app, &saved.hotkeys);
     apply_overlay(&app, saved)
 }

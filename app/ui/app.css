@@ -793,6 +793,7 @@ html[data-surface="overlay"], html[data-surface="overlay"] body { background: tr
 .pw-widget[data-widget="gems"] { translate: 0 -100%; }
 .pw-widget[data-widget="gear"] { translate: -100% -100%; justify-items: end; }
 .pw-widget[data-widget="xp"] { translate: -50% -100%; inline-size: calc(320px * var(--ov-scale, 1)); }
+.pw-widget[data-widget="xprisk"], .pw-xprisk-value, .pw-xprisk-band { transition-property: none; }
 .pw-widget[data-widget="xprisk"] {
   translate: -50% -100%;
   inline-size: calc(var(--w, 36) * 1%);

@@ -293,7 +293,7 @@ export async function experienceCurves({ root, cli }) {
   assert.equal(failed.join("\n"), "");
 }
 
-export async function dragExperience({ overlay, vw, vh, expLeft, expW, scale, shots, overlayFile, progress, waitFile, expectEqual }) {
+export async function dragExperience({ overlay, vw, vh, expLeft, expW, scale, shots, overlayFile, progress, waitFile, expectEqual, setOpacity }) {
   const saved = overlayFile().widgets.xprisk;
   const handle = 'document.querySelector("#hud .pw-xprisk-value")';
   const mouse = (type, x, y) => overlay.send("Input.dispatchMouseEvent", {
@@ -319,7 +319,9 @@ export async function dragExperience({ overlay, vw, vh, expLeft, expW, scale, sh
     const output = handle + '.querySelector("output").textContent';
     const offset = 4;
     await mouse("mousePressed", x + offset, y - 3);
+    if (vw === 3440 && !cancel) await setOpacity(30);
     await mouse("mouseMoved", to + offset, y - 3);
+    if (vw === 3440 && !cancel) await setOpacity(0);
     await overlay.until(`Math.abs(parseFloat(${output}) - ${expected}) <= 0.16`, "drag follows game pixels at " + vw);
     if (cancel) {
       await overlay.send("Input.dispatchKeyEvent", { type: "keyDown", key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 });

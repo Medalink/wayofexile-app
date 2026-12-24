@@ -455,7 +455,7 @@ A `suggested` vendor regex has two quoted groups, and the game shows only items 
 - `reset_progress() -> AppSnapshot`
 - `grade_item_text(raw: String) -> Option<ItemGrade>` (returns `null` for non-items, non-gear items such as waystones and tablets, and gear when neither a guide match nor a PoB2 snapshot is available; clears `lastGradedItem` and emits `wayofexile:grade-status` so stale verdicts never linger; when PoB2 comparison fails or times out without a heuristic grade, returns a minimal `ItemGrade` carrying `pobNote`)
 - `grade_clipboard() -> Option<ItemGrade>` (same return and `wayofexile:grade-status` semantics as `grade_item_text` for the current clipboard text)
-- `set_overlay_config(config: OverlayConfig) -> OverlayConfig`
+- `set_overlay_config(config: OverlayConfig, base?: OverlayConfig) -> OverlayConfig`. Both windows send the settings they edited as `base`. The workspace applies changes to the latest saved settings under its write lock. Widget position, width and automatic fit change together, independently of visibility and click handling. Omitting `base` replaces the configuration.
 - `set_overlay_visible(visible: bool) -> OverlayConfig`
 - `set_overlay_edit_mode(edit_mode: bool) -> OverlayConfig`
 - `set_overlay_cursor_capture(capture: bool) -> ()` (the overlay window takes mouse input while the cursor is over a widget whose `ignoreClicks` is off, and lets clicks through to the game otherwise)

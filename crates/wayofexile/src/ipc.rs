@@ -198,7 +198,8 @@ commands! {
     }
     Plain "set_overlay_config" (host, args) {
         let config = arg!(args, "config", OverlayConfig);
-        apply_overlay(host, host.ws.set_overlay_config(config).map_err(text)?)
+        let base = arg!(args, "base", Option<OverlayConfig>);
+        apply_overlay(host, host.ws.set_overlay_config(config, base.as_ref()).map_err(text)?)
     }
     Plain "set_overlay_visible" (host, args) {
         let visible = arg!(args, "visible", bool);

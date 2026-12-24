@@ -783,12 +783,12 @@ const anchorOf = (id) => ANCHORS[id] ?? { x: 0, y: 0 };
 const GRID_PX = 20;
 const DRAG_THRESHOLD_PX = 4;
 
-export function attachDrag(container, { canDrag, reference, snapOn, onCommit }) {
+export function attachDrag(container, { canDrag, reference, snapOn, onCommit, onCancel }) {
   let active = null;
 
   container.addEventListener("pointerdown", (event) => {
     const node = event.target.closest?.(".pw-widget");
-    if (!node || !canDrag() || event.button !== 0 || event.target.closest(".pw-gem-more")) return;
+    if (active || !node || !canDrag() || event.button !== 0 || event.target.closest(".pw-gem-more")) return;
     event.preventDefault();
     const box = container.getBoundingClientRect();
     const rect = node.getBoundingClientRect();
@@ -828,11 +828,12 @@ export function attachDrag(container, { canDrag, reference, snapOn, onCommit }) 
         y: null,
       };
     }
+    active.pointerId = event.pointerId;
     node.setPointerCapture(event.pointerId);
   });
 
-  container.addEventListener("pointermove", (event) => {
-    if (!active || event.target.closest?.(".pw-widget") !== active.node) return;
+  const move = (event) => {
+    if (event.pointerId !== active?.pointerId) return;
     if (!active.started) {
       if (Math.hypot(event.clientX - active.startX, event.clientY - active.startY) < DRAG_THRESHOLD_PX) return;
       active.started = true;
@@ -868,22 +869,34 @@ export function attachDrag(container, { canDrag, reference, snapOn, onCommit }) 
     active.y = y;
     active.node.style.setProperty("--x", String(x));
     active.node.style.setProperty("--y", String(y));
-  });
+  };
+  container.addEventListener("pointermove", move);
 
-  const finish = (event) => {
-    if (!active) return;
-    const done = active;
+  const endDrag = () => {
+    if (!active) return false;
+    const { node, pointerId } = active;
     active = null;
-    delete done.node.dataset.dragging;
+    delete node.dataset.dragging;
+    if (node.hasPointerCapture(pointerId)) node.releasePointerCapture(pointerId);
+    return true;
+  };
+  const finish = (event) => {
+    if (event.pointerId !== active?.pointerId) return;
+    if (event.type === "pointerup") move(event);
+    const done = active;
+    endDrag();
     if (event.type === "pointerup" && done.started) {
       if (done.mode === "resize" && done.width != null) onCommit(done.id, done.origX, done.origY, done.width);
       else if (done.x != null) onCommit(done.id, done.x, done.y);
+    } else if (done.started || done.id === "xprisk") {
+      onCancel();
     }
   };
   container.addEventListener("pointerup", finish);
   container.addEventListener("pointercancel", finish);
+  container.addEventListener("lostpointercapture", finish);
 
-  return { isDragging: (id) => Boolean(active?.started && active.id === id) };
+  return { isDragging: (id) => active?.id === id, cancel: endDrag };
 }
 
 export function isOlderState(current, next) {
