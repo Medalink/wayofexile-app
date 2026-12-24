@@ -120,7 +120,7 @@ fn build_client(no_proxy: bool) -> Option<Client> {
     builder.build().ok()
 }
 
-fn client_for(url: &str) -> Option<&'static Client> {
+pub(crate) fn client_for(url: &str) -> Option<&'static Client> {
     static REMOTE: OnceLock<Option<Client>> = OnceLock::new();
     static LOOPBACK: OnceLock<Option<Client>> = OnceLock::new();
     if url.starts_with("http://127.0.0.1") || url.starts_with("http://localhost") {

@@ -96,7 +96,7 @@ Item Level: 82
 </PathOfBuilding2>`;
 }
 
-function mockSyncServer() {
+export function mockSyncServer() {
   const requests = [];
   const payloads = [];
   const deletedSlugs = [];
@@ -474,8 +474,8 @@ export async function appShellChecks({ root, appExe, shots, check, expectEqual, 
             buildTitle: buildBtn.title || "",
           };
         })()`);
-        expectEqual(`9 tabs present at ${width}px`, rail.tabCount, 9);
-        expectEqual(`all 9 tabs visible at ${width}px`, rail.allFit, true);
+        expectEqual(`10 tabs present at ${width}px`, rail.tabCount, 10);
+        expectEqual(`all 10 tabs visible at ${width}px`, rail.allFit, true);
         expectTrue(`build button has accessible name at ${width}px`, rail.buildAria.length > 0 && rail.buildTitle.length > 0);
         expectTrue(`character button has accessible name at ${width}px`, rail.charAria.includes(LONG_NAME));
         if (shots) await app.screenshot(path.join(shots, `shell-rail-${width}.png`));

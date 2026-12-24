@@ -11,12 +11,13 @@ import { coreCorrectnessChecks } from "./core-correctness.mjs";
 import { cFindings2Checks, sessionOwnerSimCheck } from "./session-owner-sim.mjs";
 import { devhostSmoke } from "./devhost.mjs";
 import { adviceProof } from "./advice-proof.mjs";
+import { advisorLane } from "./advisor-page.mjs";
 import { pobAdvisorChecks } from "./pob-advisor.mjs";
 import { CHARACTER, CLASS, BUILD_NAME, POB_NAME, CHAT_MARKERS, SERVER_IP, NOTICE, AREAS, SCENES, MINUTE, stamp, logWriter, areaLines, clientLog, appendedLog, buildPlannerJson, pobXml, writeFixture, cleanEnv } from "./fixture.mjs";
 
 const REPO = path.resolve(import.meta.dirname, "..");
 const WINDOWS = process.platform === "win32";
-const APP_LANES = ["journey", "builds", "act2", "pob"];
+const APP_LANES = ["journey", "builds", "act2", "pob", "advisor"];
 const USAGE = `usage: node e2e/run.mjs [--only cli|app|shell|${APP_LANES.join("|")}] [--no-build] [--keep <dir>] [--shots <dir>]`;
 
 const LATEST_FEED_VERSION = "9.9.9-beta";
@@ -1822,6 +1823,7 @@ async function appLane(ctx, lane) {
         try {
           await ov1.until(`!document.body.hidden && document.body.dataset.edit === "true" && !document.querySelector('#hud [data-widget="xprisk"]').hidden`, "overlay shows xprisk in edit mode for drag", STARTUP_MS);
           const before = await ov1.evaluate(`(() => { const r = document.querySelector('#hud [data-widget="xprisk"] .pw-xprisk-track').getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2, left: r.left, top: r.top, w: r.width }; })()`);
+          const previousY = overlayFile().widgets.xprisk.y;
           const targetX = Math.round(before.x - 40);
           const targetY = Math.round(before.y - 80);
           await ov1.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: before.x, y: before.y });
@@ -1830,7 +1832,7 @@ async function appLane(ctx, lane) {
           await ov1.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: targetX, y: targetY, button: "left", buttons: 1 });
           await ov1.until(`document.querySelector('#hud [data-widget="xprisk"]').hasAttribute("data-dragging")`, "XP drag starts before release");
           await ov1.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: targetX, y: targetY, button: "left", clickCount: 1 });
-          await waitFile(() => overlayFile().widgets?.xprisk?.autoFit === false && overlayFile().widgets?.xprisk?.y < 98, "overlay.json saves manual xprisk drag with autoFit false", 8000);
+          await waitFile(() => overlayFile().widgets?.xprisk?.autoFit === false && overlayFile().widgets?.xprisk?.y < Math.min(98, previousY), "overlay.json saves manual xprisk drag with autoFit false", 8000);
         } finally {
           ov1.detach();
         }
@@ -2003,7 +2005,8 @@ async function appLane(ctx, lane) {
       expectEqual("watcher status", await app.evaluate(text("#watch-status")), "Reading Client.txt");
       expectEqual("top bar stays 44px single row", Math.round(await app.evaluate(`document.querySelector(".jx-top").getBoundingClientRect().height`)), 44);
       expectEqual("bottom bar stays 44px single row", Math.round(await app.evaluate(`document.querySelector(".jx-statusbar").getBoundingClientRect().height`)), 44);
-      expectEqual("boxed nav tabs with icons", await app.evaluate(count(".jx-tabs a svg")), 9);
+      expectEqual("boxed nav tabs with icons", await app.evaluate(count(".jx-tabs a svg")), 10);
+      expectEqual("campaign starts on Journey", await app.evaluate("document.querySelector('.jx-tabs a').dataset.nav"), "journey");
       const gameData = JSON.parse(fs.readFileSync(path.join(REPO, "crates/wayofexile-core/data/poe2_data.json"), "utf8"));
       const partCount = gameData.parts.length;
       const bonusCount = gameData.stops.filter((stop) => stop.reward).length;
@@ -2150,6 +2153,8 @@ async function appLane(ctx, lane) {
       await app.evaluate(click("#ov-xprisk-fit"));
       await waitFile(() => overlayFile().widgets?.xprisk?.autoFit === true && overlayFile().widgets?.xprisk?.width == null, "Fit to game bar restores autoFit after ArrowLeft check");
 
+      await app.evaluate("document.querySelector('#pw-stage [data-widget=xprisk] .pw-xprisk-track').scrollIntoView({block:'center',behavior:'instant'})");
+      await app.until("(() => { const el=document.querySelector('#pw-stage [data-widget=xprisk] .pw-xprisk-track'); const r=el.getBoundingClientRect(); return el.closest('[data-widget]').contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2)); })()", "XP preview is ready to drag");
       const stageBefore2px = await app.evaluate(`(() => { const r = document.querySelector('#pw-stage [data-widget="xprisk"] .pw-xprisk-track').getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; })()`);
       await app.send("Input.dispatchMouseEvent", { type: "mousePressed", x: stageBefore2px.x, y: stageBefore2px.y, button: "left", clickCount: 1 });
       await app.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: stageBefore2px.x + 2, y: stageBefore2px.y, button: "left", buttons: 1 });
@@ -2159,7 +2164,15 @@ async function appLane(ctx, lane) {
       expectEqual("2 px preview drag does not save width", overlayFile().widgets?.xprisk?.width, undefined);
 
       expectEqual("snap grid defaults on for preview move check", overlayFile().snapGrid, true);
-      const stageMoveStart = await app.evaluate(`(() => { const s = document.getElementById('pw-stage').getBoundingClientRect(); const r = document.querySelector('#pw-stage [data-widget="xprisk"] .pw-xprisk-track').getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2, sh: s.height, curY: Number(document.querySelector('#pw-stage [data-widget="xprisk"]').style.getPropertyValue('--y')) }; })()`);
+      const stageMoveStart = await app.evaluate(`(() => {
+        const stage = document.getElementById("pw-stage").getBoundingClientRect();
+        const widget = document.querySelector('#pw-stage [data-widget="xprisk"]');
+        const r = widget.querySelector(".pw-xprisk-track").getBoundingClientRect();
+        return {
+          x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2),
+          sh: stage.height, curY: (widget.getBoundingClientRect().bottom - stage.top) * 100 / stage.height,
+        };
+      })()`);
       await app.send("Input.dispatchMouseEvent", { type: "mousePressed", x: stageMoveStart.x, y: stageMoveStart.y, button: "left", clickCount: 1 });
       await app.send("Input.dispatchMouseEvent", { type: "mouseMoved", x: stageMoveStart.x, y: stageMoveStart.y - 6, button: "left", buttons: 1 });
       await app.send("Input.dispatchMouseEvent", { type: "mouseReleased", x: stageMoveStart.x, y: stageMoveStart.y - 6, button: "left", clickCount: 1 });
@@ -2312,10 +2325,10 @@ async function appLane(ctx, lane) {
         }
         await app.evaluate(`(() => { const el = document.getElementById("ov-xprisk-width"); el.value = "42"; el.dispatchEvent(new Event("input", { bubbles: true })); return true; })()`);
         await waitFile(() => overlayFile().widgets?.xprisk?.width === 42 && overlayFile().widgets?.xprisk?.autoFit === false, "overlay.json persists manual xprisk width with autoFit false");
-        expectEqual("Fit to game bar button enables when manual", await app.evaluate(`document.getElementById("ov-xprisk-fit").disabled`), false);
+        await app.until(`!document.getElementById("ov-xprisk-fit").disabled`, "Fit to game bar button enables when manual");
         await app.evaluate(click("#ov-xprisk-fit"));
         await waitFile(() => overlayFile().widgets?.xprisk?.autoFit === true && overlayFile().widgets?.xprisk?.width == null, "Fit to game bar restores autoFit true and clears width");
-        expectEqual("Fit to game bar button disables when auto", await app.evaluate(`document.getElementById("ov-xprisk-fit").disabled`), true);
+        await app.until(`document.getElementById("ov-xprisk-fit").disabled`, "Fit to game bar button disables when auto");
         await app.evaluate(click("#ov-edit"));
         await waitFile(() => overlayFile().editMode === false, "overlay.json records edit mode off");
         await overlay.until(`document.body.dataset.edit === "false" && document.body.hidden`, "the unfocused overlay hides again after leaving edit mode");
@@ -2552,7 +2565,7 @@ async function appLane(ctx, lane) {
 
       await app.evaluate(`window.__TAURI__.core.invoke("link_poeninja_character", { url: ${js(pobShareCode(pobXmlWithAscendancy("Stormweaver")))} })`);
       await app.evaluate(click("#set-up-gear"));
-      await app.until(`document.getElementById("set-up-gear").checked`, "#set-up-gear checked");
+      await app.until(`document.getElementById("set-up-gear").checked && window.__TAURI__.core.invoke("app_state").then(s=>s.settings.upload.groups.gear)`, "#set-up-gear saved");
       await app.until(`!document.getElementById("sy-sync").disabled`, "sync button ready");
       const gearOnReady = await app.evaluate(`(async () => { for (let i = 0; i < 40; i++) { const s = await window.__TAURI__.core.invoke("app_state"); if (s.settings.upload.groups.gear === true) return true; await new Promise((r) => setTimeout(r, 25)); } return false; })()`);
       expectTrue("upload.groups.gear persisted true", gearOnReady);
@@ -4781,6 +4794,10 @@ async function main() {
     if (runAppLane) {
       for (const lane of APP_LANES) {
         if (!values.only || values.only === "app" || values.only === lane) {
+          if (lane === "advisor") {
+            lanes.push(advisorLane(ctx, check));
+            continue;
+          }
           lanes.push(lane === "act2" ? catchUpAppLane(ctx) : lane === "pob" ? pobAppLane(ctx) : appLane(ctx, lane));
         }
       }

@@ -31,7 +31,9 @@ function focusXml(xml, focus, support) {
   const copy = activePart(xml, "Skills", "SkillSet", "activeSkillSet", (part) =>
     part.replace(/<Skill\b[^>]*>[\s\S]*?<\/Skill>/g, (skill) => {
       group++;
-      skill = skill.replace(/^<Skill\b[^>]*>/, (tag) => setAttr(tag, "includeInFullDPS", focus.includes(group)));
+      skill = skill.replace(/^<Skill\b[^>]*>/, (tag) =>
+        setAttr(tag, "includeInFullDPS", focus.includes(group)),
+      );
       if (!support || Number(support[1]) !== group) return skill;
       let slot = 0;
       return skill.replace(/<Gem\b[^>]*\/>/g, (tag) => {
@@ -56,7 +58,9 @@ function applyRow(xml, focus, row) {
   if (row.kind === "anoints" || row.kind === "runes") {
     let itemId;
     activePart(xml, "Items", "ItemSet", "activeItemSet", (part) => {
-      itemId = (part.match(/<Slot\b[^>]*>/g) || []).find((tag) => attr(tag, "name") === (row.slot || "Amulet"));
+      itemId = (part.match(/<Slot\b[^>]*>/g) || []).find(
+        (tag) => attr(tag, "name") === (row.slot || "Amulet"),
+      );
       return part;
     });
     const id = attr(itemId, "itemId");
@@ -134,7 +138,9 @@ function problems(before, after, row, primary, build, tree) {
       modes.some(
         (key, i) =>
           counts["weaponSet" + (i + 1) + "Free"] !==
-          (i >= counts.weaponSetCount ? 0 : Math.max(0, counts.weaponSetAvailable + max(counts) - counts[key])),
+          (i >= counts.weaponSetCount
+            ? 0
+            : Math.max(0, counts.weaponSetAvailable + max(counts) - counts[key])),
       ),
     ) ||
     (next.allocatedNodes &&
@@ -169,6 +175,20 @@ function problems(before, after, row, primary, build, tree) {
   if (primary) {
     const natural = row.original ?? row;
     const metrics = { fullDps: natural.dpsPct, ehp: natural.ehpPct };
+    const weakest = pct(smallestHit(a), smallestHit(b));
+    if (Math.abs(weakest - natural.weakestHitPct) > 0.15) errors.push("smallest hit=" + weakest.toFixed(2));
+    if (!row.original) {
+      for (const [key, stat] of Object.entries({
+        ...req,
+        FireResist: "fireRes",
+        ColdResist: "coldRes",
+        LightningResist: "lightningRes",
+        ChaosResist: "chaosRes",
+      })) {
+        const loss = Math.min(0, b[stat] - a[stat]);
+        if (Math.abs(loss - (row.statLosses?.[key] || 0)) > 0.01) errors.push(stat + " loss=" + loss);
+      }
+    }
     for (const [name, val] of Object.entries(natural.maxHit))
       metrics[(name === "physical" ? "phys" : name) + "MaxHit"] = val;
     for (const [stat, claimed] of Object.entries(metrics)) {
@@ -211,12 +231,19 @@ function adjacent(tree, nodes) {
   return [...out].filter((i) => !nodes.has(i) && tree[i] && !tree[i].ascendancyName);
 }
 
+function smallestHit(calc) {
+  return Math.min(
+    ...["phys", "fire", "cold", "lightning", "chaos"].map((key) => calc[key + "MaxHit"]).filter((n) => n > 0),
+  );
+}
+
 function measured(before, after, weakest) {
   const hit = weakest === "physical" ? "physMaxHit" : weakest + "MaxHit";
   return {
     dpsPct: pct(before.fullDps, after.fullDps),
     ehpPct: pct(before.ehp, after.ehp),
     maxHit: { [weakest]: pct(before[hit], after[hit]) },
+    weakestHitPct: pct(smallestHit(before), smallestHit(after)),
   };
 }
 
@@ -358,7 +385,8 @@ async function checkMissed({
     cases.push([45363, "conditionEnemyHeavyStunned", [false, true]]);
   if (build === "melee" && section === "anoints") {
     const replacement = main.find(
-      (row) => row.replaces === "Bloodthirsty" && row.checkedOptions?.some((o) => o.id === "conditionLeeching"),
+      (row) =>
+        row.replaces === "Bloodthirsty" && row.checkedOptions?.some((o) => o.id === "conditionLeeching"),
     );
     if (!replacement) issues.push(["1 missing measured replacement"]);
     else cases.push([replacement.title, "conditionLeeching", [false, true]]);
@@ -367,7 +395,9 @@ async function checkMissed({
   if (build === "dual" && section === "supports") cases.push(["Close Combat II", "enemyDistance", [5, 80]]);
   for (const [key, id, values] of cases) {
     const row = raw.find((r) =>
-      typeof key === "number" ? r.addNodes.includes(key) && r.title.includes(tree[key].name) : r.title === key,
+      typeof key === "number"
+        ? r.addNodes.includes(key) && r.title.includes(tree[key].name)
+        : r.title === key,
     );
     if (!row) {
       issues.push(["missing condition example", key]);
@@ -392,7 +422,8 @@ async function checkMissed({
 function sample(rows, full, seed) {
   if (full) return rows;
   const chosen = new Set(rows.slice(0, 2));
-  if (rows.length > 2) chosen.add(rows[2 + (((Math.imul(seed, 1664525) + 1013904223) >>> 0) % (rows.length - 2))]);
+  if (rows.length > 2)
+    chosen.add(rows[2 + (((Math.imul(seed, 1664525) + 1013904223) >>> 0) % (rows.length - 2))]);
   for (const target of ["Mana Burst", "Fiery Death", "Inexorable Critical", 5227, 11886, 34201, 42065]) {
     const row = rows.find(
       (r) => r.title === target || r.removeNodes.includes(target) || r.addNodes.includes(target),
@@ -436,7 +467,9 @@ function compareRows(fast, slow) {
       y = b.get(id);
     if (!x || !y) different.push([id, x ? "fast only" : "slow only"]);
     else {
-      const mismatches = Object.keys(x).filter((k) => JSON.stringify(x[k], round) !== JSON.stringify(y[k], round));
+      const mismatches = Object.keys(x).filter(
+        (k) => JSON.stringify(x[k], round) !== JSON.stringify(y[k], round),
+      );
       if (mismatches.length) different.push([id, mismatches]);
     }
   }
@@ -460,8 +493,17 @@ async function verifyBuild({
   sectionFilter,
 }) {
   const advice = spawnWorkerInteractive(cli, runtime);
-  const workers = Array.from({ length: timeOnly ? 0 : build === "snapshot" && full ? 3 : 1 }, () =>
-    spawnWorkerInteractive(cli, runtime),
+  const workers = Array.from(
+    {
+      length: timeOnly
+        ? 0
+        : build === "snapshot" && full
+          ? process.argv.includes("--reserve-worker")
+            ? 2
+            : 3
+          : 1,
+    },
+    () => spawnWorkerInteractive(cli, runtime),
   );
   const [verifier] = workers;
   let failed = 0;
@@ -505,7 +547,9 @@ async function verifyBuild({
           skillGroup: weaponSet === sets[0] ? load.calc.mainSocketGroup : skillGroup,
         };
         const before = await send(verifier, { ...args, xml: baseXml });
-        assert(before.adviceMeta.allocatedNodes && before.adviceMeta.requirements && before.adviceMeta.warnings);
+        assert(
+          before.adviceMeta.allocatedNodes && before.adviceMeta.requirements && before.adviceMeta.warnings,
+        );
         assert.equal(before.calc.weaponSet, weaponSet);
         bases.push({ args, before });
       }
@@ -514,7 +558,12 @@ async function verifyBuild({
       load.runtimeVersion,
       treeVersion,
       focus,
-      bases.map(({ before: b }) => [b.calc.weaponSet, b.adviceMeta.points.used, b.calc.fullDps, b.calc.dexterity]),
+      bases.map(({ before: b }) => [
+        b.calc.weaponSet,
+        b.adviceMeta.points.used,
+        b.calc.fullDps,
+        b.calc.dexterity,
+      ]),
     );
     const requested = sections.filter((name) => !sectionFilter || sectionFilter.includes(name));
     assert(requested.length, "no sections selected");
@@ -528,13 +577,15 @@ async function verifyBuild({
       firstPage += ms;
       if (section === "passives") console.log(build, "first passive rows", firstRows, "ms");
       if (!sectionFilter && section === "runes") console.log(build, "first page", firstPage, "ms");
-      const gain = (row) => row.dpsPct + 0.5 * (row.ehpPct + (row.maxHit[weakest] || 0));
+      const gain = (row) => row.dpsPct + 0.5 * (row.ehpPct + (row.weakestHitPct ?? row.maxHit[weakest] ?? 0));
       const score = (row) => gain(row) / Math.max(1, row.points);
       const ranked = raw
         .filter(
           (r) =>
             r.measured &&
-            (section === "refunds" || r.dpsPct > 1e-6 || r.ehpPct + Math.max(...Object.values(r.maxHit)) > 1e-6),
+            (section === "refunds" ||
+              r.dpsPct > 1e-6 ||
+              r.ehpPct + Math.max(...Object.values(r.maxHit)) > 1e-6),
         )
         .sort(
           (a, b) =>
@@ -633,7 +684,8 @@ async function verifyBuild({
                 [false, true],
                 weakest,
               );
-              if (Math.abs(gain(states[Number(option.value)]) - gain(row)) > 0.15) errors.add("stated condition");
+              if (Math.abs(gain(states[Number(option.value)]) - gain(row)) > 0.15)
+                errors.add("stated condition");
               console.log(
                 build,
                 row.id,
@@ -648,7 +700,10 @@ async function verifyBuild({
             const tests = row.checkedOptions.map((o) => [o]);
             if (tests.length > 1) tests.push(row.checkedOptions);
             for (const options of tests) {
-              const trial = options.reduce((doc, option) => withOption(doc, option.id, !option.value), baseXml);
+              const trial = options.reduce(
+                (doc, option) => withOption(doc, option.id, !option.value),
+                baseXml,
+              );
               const { args } = bases[0];
               const key = options.map((o) => o.id).join(",");
               if (!altBases.has(key)) altBases.set(key, send(worker, { ...args, xml: trial }));
@@ -667,7 +722,9 @@ async function verifyBuild({
       }
       const next = requested[index + 1];
       [prefetched] = await Promise.all([
-        next && !full && !timeOnly && build !== "snapshot" ? sectionRows(advice, buildToken, next) : undefined,
+        next && !full && !timeOnly && build !== "snapshot"
+          ? sectionRows(advice, buildToken, next)
+          : undefined,
         ...workers.map(verifyRows),
       ]);
       failed += failures.length;

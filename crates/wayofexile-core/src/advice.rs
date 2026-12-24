@@ -343,6 +343,12 @@ pub struct AdviceGain {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AdviceRow {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub item_key: String,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub gives_up: Vec<String>,
+    pub lineage: bool,
+    pub stat_losses: BTreeMap<String, f64>,
     pub id: String,
     pub kind: AdviceSection,
     pub title: String,
@@ -399,6 +405,10 @@ pub struct AdviceRow {
 impl Default for AdviceRow {
     fn default() -> Self {
         Self {
+            lineage: false,
+            item_key: String::new(),
+            gives_up: Vec::new(),
+            stat_losses: BTreeMap::new(),
             id: String::new(),
             kind: AdviceSection::Passives,
             title: String::new(),
@@ -472,6 +482,9 @@ pub struct PointsSummary {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AdviceLoadMeta {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plain_summary: Option<Box<crate::model::PobCalcSummary>>,
+    pub weapon_sets_with_items: Vec<u8>,
     pub character_level: u32,
     pub passive_delta: PassiveDeltaReport,
     pub rejected_conditions: Vec<String>,
@@ -588,14 +601,15 @@ pub fn sanitize_baseline(mut baseline: AdviceBaseline) -> AdviceBaseline {
     baseline
 }
 
-pub fn sanitize_row(mut row: AdviceRow, baseline: &AdviceBaseline) -> AdviceRow {
+pub fn sanitize_row(mut row: AdviceRow) -> AdviceRow {
     row.dps_pct = finite(row.dps_pct);
     row.ehp_pct = finite(row.ehp_pct);
     row.max_hit.sanitize();
-    let weakest_type =
-        DamageType::parse(&baseline.weakest).unwrap_or_else(|| baseline.max_hits.weakest().0);
-    row.weakest_hit_pct = row.max_hit.get(weakest_type);
+    row.weakest_hit_pct = finite(row.weakest_hit_pct);
     let game = GameData::get();
+    if row.kind == AdviceSection::Runes && row.art_key.is_none() {
+        row.art_key = crate::builds::art_slug("item", &row.title, "png");
+    }
     if row.kind == AdviceSection::Supports && row.art_key.is_none() {
         row.art_key = resolve_gem_art_key(game, &row.title);
     }
@@ -859,8 +873,12 @@ pub fn survival_target_type(
         .unwrap_or_else(|| baseline.max_hits.weakest().0)
 }
 
-pub fn objective_gain(row: &AdviceRow, objective: AdviceObjective, target: DamageType) -> f64 {
-    let survival = row.ehp_pct + row.max_hit.get(target);
+pub fn objective_gain(
+    row: &AdviceRow,
+    objective: AdviceObjective,
+    target: Option<DamageType>,
+) -> f64 {
+    let survival = row.ehp_pct + target.map_or(row.weakest_hit_pct, |kind| row.max_hit.get(kind));
     match objective {
         AdviceObjective::Damage => row.dps_pct,
         AdviceObjective::Survival => survival,
@@ -872,17 +890,17 @@ pub fn partition_and_rank_rows_at(
     section: AdviceSection,
     rows: Vec<AdviceRow>,
     objective: AdviceObjective,
-    baseline: &AdviceBaseline,
+    _baseline: &AdviceBaseline,
     death_counts: &DeathTypeCounts,
     prices: Option<&PriceSnapshot>,
     now_secs: i64,
 ) -> (Vec<AdviceRow>, Vec<AdviceRow>, Vec<AdviceRow>) {
-    let target = survival_target_type(baseline, death_counts);
+    let target = death_counts.dominant_death_type();
     let mut main_scored: Vec<(f64, f64, AdviceRow)> = Vec::new();
     let mut conditional_scored: Vec<(f64, f64, AdviceRow)> = Vec::new();
     let mut unmeasured: Vec<AdviceRow> = Vec::new();
     for raw in rows {
-        let mut row = sanitize_row(raw, baseline);
+        let mut row = sanitize_row(raw);
         if !row.measured {
             unmeasured.push(row);
             continue;

@@ -5,6 +5,7 @@ import {
 } from "./shared.js";
 import { initTitlebar } from "./titlebar.js";
 import { initTelemetry } from "./telemetry.js";
+import { createAdvisor } from "./advisor.js";
 import { createGemJourney } from "./journey.js";
 import { createTreeController } from "./tree.js";
 import { loadTreeModel, treeSpriteUrl } from "./tree-loader.js";
@@ -31,7 +32,7 @@ const GROUPS = [
   ["builds", "Builds"],
   ["gear", "Gear, passives and PoB2 stats"],
 ];
-const VIEWS = ["journey", "stats", "tree", "gear", "group", "filter", "overlay", "vetting", "settings"];
+const VIEWS = ["journey", "advisor", "stats", "tree", "gear", "group", "filter", "overlay", "vetting", "settings"];
 const SUBVIEWS = {
   vetting: ["signals", "grader", "log"],
   settings: ["general", "sync", "updates"],
@@ -90,6 +91,8 @@ let eqHoverAnchor = null;
 let eqHoverTimer = 0;
 
 const journey = $("journey");
+const advisor = createAdvisor(artTile, installPob);
+let startPage = "journey";
 const gemJourney = createGemJourney(artTile, flushCenter);
 const treePage = $("tree");
 const tape = $("jx-tape");
@@ -4010,7 +4013,22 @@ function renderCharacters() {
 
 function onState(next) {
   if (isOlderState(snap, next)) return;
+  const changed = snap?.activeCharacter !== next.activeCharacter || !snap;
   snap = next;
+  const run = next.run;
+  const endgame = Boolean(next.activeCharacter && (run.mapRuns?.length || run.mapsCompleted || run.areaPart === "Maps" || (!run.areaPart && Math.max(run.level ?? 0, next.linkedCharacter?.level ?? 0) >= 65)));
+  if (changed || endgame !== (startPage === "advisor")) {
+    startPage = endgame ? "advisor" : "journey";
+    const tab = document.querySelector('[data-nav="advisor"]');
+    const first = document.querySelector('[data-nav="journey"]');
+    if (endgame) first.before(tab);
+    else first.after(tab);
+    if (changed && !location.hash) route();
+    if (!changed && endgame && document.body.dataset.view !== "advisor") {
+      toast(h("span", null, "Maps reached. ", h("a", { href: "#advisor" }, "See upgrades in Advisor")));
+    }
+  }
+  advisor.update(next);
   applyOverlayCfg(next.overlay);
   updater = next.updater ?? updater;
   if (!game) {
@@ -4078,11 +4096,13 @@ async function loadGame() {
 function route() {
   hideEqTooltip(true);
   const [rawView, rawSub] = location.hash.slice(1).split("/");
-  const view = VIEWS.includes(rawView) ? rawView : "journey";
+  const view = VIEWS.includes(rawView) ? rawView : startPage;
   document.body.dataset.view = view;
   journey.hidden = view !== "journey";
   treePage.hidden = view !== "tree";
-  $("content").hidden = view === "journey" || view === "tree";
+  $("advisor").hidden = view !== "advisor";
+  $("content").hidden = view === "journey" || view === "tree" || view === "advisor";
+  if (view === "advisor" && snap) advisor.update(snap, true);
   for (const page of document.querySelectorAll(".pw-page")) page.hidden = page.dataset.page !== view;
   for (const link of document.querySelectorAll("[data-nav]")) {
     if (link.dataset.nav === view) link.setAttribute("aria-current", "page");
@@ -4657,6 +4677,27 @@ function bindSettings() {
   });
 }
 
+async function installPob() {
+  if (pobInstallBusy) return "Installation is already in progress.";
+  pobInstallBusy = true;
+  pobError = "";
+  renderPob();
+  try {
+    const next = await tauriInvoke("install_pob_runtime", {});
+    if (next) applyPobStatus(next);
+    const appSnap = await call("app_state");
+    if (appSnap) applySnapshot(appSnap);
+    toast("PoB2 calculation engine installed", { tone: "success" });
+  } catch (err) {
+    pobError = errorText(err);
+  } finally {
+    pobInstallBusy = false;
+    renderPob();
+    if (snap) renderSettings();
+  }
+  return pobError;
+}
+
 function bindGear() {
   $("gr-url").addEventListener("input", () => dirtyInputs.add("gr-url"));
   $("gr-url").addEventListener("keydown", (event) => {
@@ -4777,24 +4818,7 @@ function bindGear() {
     runPobCalc({ bossMode: event.target.value });
   });
   $("gr-pob-recalc").addEventListener("click", () => runPobCalc());
-  $("gr-pob-install").addEventListener("click", async () => {
-    pobInstallBusy = true;
-    pobError = "";
-    renderPob();
-    try {
-      const next = await tauriInvoke("install_pob_runtime", {});
-      if (next) applyPobStatus(next);
-      const appSnap = await call("app_state");
-      if (appSnap) applySnapshot(appSnap);
-      toast("PoB2 calculation engine installed", { tone: "success" });
-    } catch (err) {
-      pobError = errorText(err);
-    } finally {
-      pobInstallBusy = false;
-      renderPob();
-      if (snap) renderSettings();
-    }
-  });
+  $("gr-pob-install").addEventListener("click", installPob);
   const beginCompareWait = () => {
     clearTimeout(compareSlowTimer);
     if (pobStatus?.available && pobStatus?.hasSnapshotXml) {
@@ -4930,6 +4954,7 @@ async function boot() {
   bindVetting();
   route();
   if (!window.__TAURI__?.core?.invoke) showError("The Tauri bridge is missing. Open Way of Exile through the desktop app.");
+  await advisor.listen();
   await tauriListen("wayofexile:state", onState);
   await tauriListen("wayofexile:overlay", (cfg) => {
     if (applyOverlayCfg(cfg)) renderOverlay();

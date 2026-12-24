@@ -1,6 +1,6 @@
 local dkjson = require("dkjson")
 
-local BUDGET_MS = 1000
+local BATCH_MS, INTERACTIVE_MS = 1000, 180
 local MAX_PASSIVE_DIST = 8
 local SWAP_TOP_ADDS_PER_METRIC = 15
 local SWAP_TOP_REFUNDS_PER_METRIC = 20
@@ -59,6 +59,7 @@ local function reset_cache()
 	advisor_state.hasAllocatedNotableMod = false
 	advisor_state.mainSkillKey = nil
 	advisor_state.focusSkills = {}
+	advisor_state.focusNames = {}
 	advisor_state.rejectedFocusSkills = {}
 	advisor_state.focusReady = false
 	advisor_state.unknownAttributeNodes = {}
@@ -226,7 +227,15 @@ local function compute_deltas(out, baseOut, baseRawHits, weakest, useFull)
 	end
 	local dpsPct = pct_delta(metric_dps(out, useFull), baseDps)
 	local ehpPct = pct_delta(woex_num(out and out.TotalEHP), baseEhp)
-	return dpsPct, ehpPct, maxHitPct, maxHitPct[weakest] or 0, immLost, immGained
+	local before, after = baseRawHits[weakest_type(baseRawHits)], rawHits[weakest_type(rawHits)]
+	local weakestPct = before ~= math.huge and after ~= math.huge and pct_delta(after, before) or 0
+	local losses = setmetatable({}, { __jsontype = "object" })
+	for _, stat in ipairs({ "Str", "Dex", "Int", "FireResist", "ColdResist", "LightningResist", "ChaosResist" }) do
+		if out[stat] and baseOut[stat] and out[stat] < baseOut[stat] then
+			losses[stat] = out[stat] - baseOut[stat]
+		end
+	end
+	return dpsPct, ehpPct, maxHitPct, weakestPct, immLost, immGained, losses
 end
 
 local function is_row_measured(dpsPct, ehpPct, maxHitPct, immLost, immGained)
@@ -1343,7 +1352,15 @@ end
 
 local function get_meta(b)
 	local points = read_points(b)
+	local occupied, sets = {}, {}
+	for _, slot in ipairs(b.itemsTab.orderedSlots) do
+		if slot.weaponSet and (slot.selItemId or 0) ~= 0 then occupied[slot.weaponSet] = true end
+	end
+	for set = 1, points.weaponSetCount or 0 do
+		if occupied[set] then table.insert(sets, set) end
+	end
 	return {
+		weaponSetsWithItems = sets,
 		characterLevel = b.characterLevel,
 		passiveDelta = advisor_state.passiveDelta,
 		rejectedConditions = advisor_state.rejectedConditions,
@@ -1371,6 +1388,7 @@ local function ensure_advisor_focus(b)
 end
 
 local DEFENCE_SNAPSHOT_FIELDS = {
+	"FireResist", "ColdResist", "LightningResist", "ChaosResist",
 	"TotalEHP",
 	"PhysicalMaximumHitTaken",
 	"FireMaximumHitTaken",
@@ -1784,8 +1802,8 @@ local function measure_options(b, row, override, weakest, useFull)
 			advisor_state.cache.flipped[key] = base
 		end
 		local result = flipped_calc(override)
-		local d, e, hits, w, lost = compute_deltas(result, base, raw_max_hits(base), weakest, useFull)
-		local other = { dpsPct = d, ehpPct = e, maxHit = hits, weakestHitPct = w }
+		local d, e, hits, w, lost, _, losses = compute_deltas(result, base, raw_max_hits(base), weakest, useFull)
+		local other = { statLosses = losses, dpsPct = d, ehpPct = e, maxHit = hits, weakestHitPct = w }
 		if #lost > 0 or (original.dpsPct > 0.00001 and d <= 0) or (original.ehpPct > 0.00001 and e <= 0)
 			or (original.weakestHitPct > 0.00001 and w <= 0) or gain(other) <= 0 then return false end
 		if gain(other) < gain(low) - 0.00001 then
@@ -1839,7 +1857,7 @@ local function eval_passive_entry(b, entry, calcFunc, baseOut, baseRawHits, weak
 		advisor_state.droppedLegality = advisor_state.droppedLegality + 1
 		return nil
 	end
-	local dpsPct, ehpPct, maxHit, weakestPct, immLost, immGained = compute_deltas(out, baseOut, baseRawHits, weakest, useFull)
+	local dpsPct, ehpPct, maxHit, weakestPct, immLost, immGained, losses = compute_deltas(out, baseOut, baseRawHits, weakest, useFull)
 	local measured = is_row_measured(dpsPct, ehpPct, maxHit, immLost, immGained)
 	if measured and #entry.path > 1 and (dpsPct > 0 or ehpPct > 0 or weakestPct > 0 or entry.swapOnly) then
 		local prefix = { unpack(entry.path, 2) }
@@ -1893,10 +1911,21 @@ local function eval_passive_entry(b, entry, calcFunc, baseOut, baseRawHits, weak
 		conditional = cond,
 		assumes = assumes,
 		measured = measured,
+		statLosses = losses,
 		immunityLost = immLost,
 		immunityGained = immGained,
 		cost = {},
 	}, { addNodes = node_set_from_list(entry.path) }, weakest, useFull)
+end
+
+local function removed_stats(nodes)
+	local lines = {}
+	for _, node in ipairs(nodes) do
+		for _, line in ipairs(node.sd or {}) do
+			table.insert(lines, StripEscapes(line))
+		end
+	end
+	return #lines > 0 and lines or nil
 end
 
 local function refund_title(entry)
@@ -1919,7 +1948,7 @@ local function eval_refund_entry(b, entry, calcFunc, baseOut, baseRawHits, weake
 		advisor_state.droppedLegality = advisor_state.droppedLegality + 1
 		return nil
 	end
-	local dpsPct, ehpPct, maxHit, weakestPct, immLost, immGained = compute_deltas(out, baseOut, baseRawHits, weakest, useFull)
+	local dpsPct, ehpPct, maxHit, weakestPct, immLost, immGained, losses = compute_deltas(out, baseOut, baseRawHits, weakest, useFull)
 	local measured = is_row_measured(dpsPct, ehpPct, maxHit, immLost, immGained)
 	local node = entry.node
 	local title = refund_title(entry)
@@ -1968,6 +1997,7 @@ local function eval_refund_entry(b, entry, calcFunc, baseOut, baseRawHits, weake
 		detail = detail,
 		addNodes = {},
 		removeNodes = entry.ids,
+		givesUp = removed_stats(entry.depends),
 		points = entry.points,
 		needsPoints = 0,
 		dpsPct = dpsPct,
@@ -1977,6 +2007,7 @@ local function eval_refund_entry(b, entry, calcFunc, baseOut, baseRawHits, weake
 		conditional = #assumes > 0,
 		assumes = assumes,
 		measured = measured,
+		statLosses = losses,
 		immunityLost = immLost,
 		immunityGained = immGained,
 		cost = {},
@@ -2191,12 +2222,16 @@ local function build_rune_candidates(b)
 				if okRunes and type(validRunes) == "table" then
 					local charLevel = tonumber(b.characterLevel) or 1
 					local baseRaw = item.raw or item:BuildRaw()
-					local seenCurrent = {}
+					local seenCurrent, linesByRune = {}, {}
+					for _, rune in ipairs(validRunes) do
+						if rune.name then linesByRune[rune.name] = rune.lines end
+					end
 					for sockIdx = 1, item.itemSocketCount do
 						local current = (item.runes and item.runes[sockIdx]) or "None"
 						local socketBound = itemsTab.IsSocketBoundRune and itemsTab:IsSocketBoundRune(item, current, validRunes) or false
 						if not socketBound and not seenCurrent[current] and can_rebuild_runes(item, sockIdx) then
 							seenCurrent[current] = true
+							local givesUp = filter_bonded_lines(b, item, linesByRune[current])
 							for _, rune in ipairs(validRunes) do
 								local runeReq = tonumber(rune.req) or 0
 								if rune.name and rune.name ~= "None" and rune.name ~= current and not rune.isSocketBound and runeReq <= charLevel then
@@ -2213,6 +2248,7 @@ local function build_rune_candidates(b)
 											runeReq = runeReq,
 											runeLines = filter_bonded_lines(b, item, rune.lines or {}),
 											originalLines = item.runeModLines,
+											givesUp = #givesUp > 0 and givesUp or nil,
 											cost = { { itemId = rune.name, qty = 1 } },
 										})
 									end
@@ -2362,7 +2398,7 @@ local function eval_support_entry(b, entry, calcFunc, baseOut, baseRawHits, weak
 	if disabledOut and same_calc_result(out, disabledOut, useFull) then
 		return nil, true
 	end
-	local dpsPct, ehpPct, maxHit, weakestPct, immLost, immGained = compute_deltas(out, baseOut, baseRawHits, weakest, useFull)
+	local dpsPct, ehpPct, maxHit, weakestPct, immLost, immGained, losses = compute_deltas(out, baseOut, baseRawHits, weakest, useFull)
 	local assumes, seenAssumes = {}, {}
 	gem_assumptions(b, entry.gemData, assumes, seenAssumes)
 	gem_assumptions(b, oldGem.gemData, assumes, seenAssumes)
@@ -2390,6 +2426,7 @@ local function eval_support_entry(b, entry, calcFunc, baseOut, baseRawHits, weak
 	return {
 		id = "support:" .. tostring(entry.groupIdx) .. ":" .. tostring(entry.gemSlotIdx) .. ":" .. tostring(entry.gemData.id or entry.gemData.name),
 		kind = "supports",
+		lineage = entry.gemData.tags and entry.gemData.tags.lineage and true or false,
 		title = tostring(entry.gemData.name),
 		detail = entry.groupLabel .. " · replaces " .. entry.oldName,
 		addNodes = {},
@@ -2405,6 +2442,7 @@ local function eval_support_entry(b, entry, calcFunc, baseOut, baseRawHits, weak
 		conditional = cond,
 		assumes = assumes,
 		measured = true,
+		statLosses = losses,
 		immunityLost = immLost,
 		immunityGained = immGained,
 		cost = {},
@@ -2499,7 +2537,7 @@ local function eval_refund_cached(b, entry, calcFunc, baseOut, baseRawHits, weak
 	return row, true
 end
 
-local function advise_section_inner(b, section, cursor, reqToken)
+local function advise_section_inner(b, section, cursor, reqToken, budgetMs)
 	local startMs = GetTime()
 	if not advisor_state.loadedOk or advisor_state.buildToken == "" then
 		error("no PoB2 build is loaded")
@@ -2545,7 +2583,7 @@ local function advise_section_inner(b, section, cursor, reqToken)
 					calcs = calcs + 1
 				end
 				idx = idx + 1
-				if idx <= #cache.list and (GetTime() - startMs) >= BUDGET_MS then
+				if idx <= #cache.list and (GetTime() - startMs) >= budgetMs then
 					nextCursor = idx - 1
 					done = false
 					break
@@ -2574,7 +2612,7 @@ local function advise_section_inner(b, section, cursor, reqToken)
 					calcs = calcs + 1
 				end
 				idx = idx + 1
-				if idx <= #cache.list and (GetTime() - startMs) >= BUDGET_MS then
+				if idx <= #cache.list and (GetTime() - startMs) >= budgetMs then
 					nextCursor = idx - 1
 					done = false
 					break
@@ -2629,7 +2667,7 @@ local function advise_section_inner(b, section, cursor, reqToken)
 						if didCalc then
 							calcs = calcs + 1
 						end
-						if (GetTime() - startMs) >= BUDGET_MS then
+						if (GetTime() - startMs) >= budgetMs then
 							nextCursor = #st.refundEntries + st.addIdx - 1
 							done = false
 							break
@@ -2651,7 +2689,7 @@ local function advise_section_inner(b, section, cursor, reqToken)
 						if didCalc then
 							calcs = calcs + 1
 						end
-						if (GetTime() - startMs) >= BUDGET_MS then
+						if (GetTime() - startMs) >= budgetMs then
 							nextCursor = st.refundIdx - 1
 							done = false
 							break
@@ -2673,7 +2711,7 @@ local function advise_section_inner(b, section, cursor, reqToken)
 					if has_new_legality_problem(advisor_state.baseLegality, leg) then
 						advisor_state.droppedLegality = advisor_state.droppedLegality + 1
 					else
-						local dpsPct, ehpPct, maxHit, weakestPct, immLost, immGained = compute_deltas(out, baseOut, baseRawHits, weakest, useFull)
+						local dpsPct, ehpPct, maxHit, weakestPct, immLost, immGained, losses = compute_deltas(out, baseOut, baseRawHits, weakest, useFull)
 						local measured = is_row_measured(dpsPct, ehpPct, maxHit, immLost, immGained)
 						local assumes, seenAssumes = {}, {}
 						unset_config_assumptions_for_nodes(b, p.addEntry.path, assumes, seenAssumes)
@@ -2693,6 +2731,7 @@ local function advise_section_inner(b, section, cursor, reqToken)
 							detail = detail,
 							addNodes = p.addEntry.ids,
 							removeNodes = p.refEntry.ids,
+							givesUp = removed_stats(p.refEntry.depends),
 							points = #p.addEntry.ids,
 							needsPoints = 0,
 							dpsPct = dpsPct,
@@ -2702,6 +2741,7 @@ local function advise_section_inner(b, section, cursor, reqToken)
 							conditional = cond,
 							assumes = assumes,
 							measured = measured,
+							statLosses = losses,
 							immunityLost = immLost,
 							immunityGained = immGained,
 							cost = {},
@@ -2710,7 +2750,7 @@ local function advise_section_inner(b, section, cursor, reqToken)
 					end
 					st.pairIdx = st.pairIdx + 1
 					calcs = calcs + 1
-					if st.pairIdx <= #st.pairs and (GetTime() - startMs) >= BUDGET_MS then
+					if st.pairIdx <= #st.pairs and (GetTime() - startMs) >= budgetMs then
 						nextCursor = #st.addEntries + #st.refundEntries + st.pairIdx - 1
 						done = false
 						break
@@ -2797,7 +2837,7 @@ local function advise_section_inner(b, section, cursor, reqToken)
 						if has_new_legality_problem(advisor_state.baseLegality, leg) then
 							advisor_state.droppedLegality = advisor_state.droppedLegality + 1
 						else
-							local dpsPct, ehpPct, maxHit, weakestPct, immLost, immGained = compute_deltas(out, baseOut, baseRawHits, weakest, useFull)
+							local dpsPct, ehpPct, maxHit, weakestPct, immLost, immGained, losses = compute_deltas(out, baseOut, baseRawHits, weakest, useFull)
 							local assumes, seenAssumes = {}, {}
 							local nodeObj = b.spec and b.spec.nodes and b.spec.nodes[entry.nodeId]
 							if nodeObj then
@@ -2807,6 +2847,7 @@ local function advise_section_inner(b, section, cursor, reqToken)
 							local anoint = {
 								id = "anoint:" .. tostring(entry.nodeId),
 								kind = "anoints",
+								itemKey = cache.baseRaw,
 								title = entry.name,
 								detail = table.concat(entry.recipe, " + "),
 								addNodes = { entry.nodeId },
@@ -2815,6 +2856,7 @@ local function advise_section_inner(b, section, cursor, reqToken)
 								needsPoints = 0,
 								slot = "Amulet",
 								replaces = cache.currentAnoint,
+								givesUp = removed_stats({ cache.currentAnointNode }),
 								dpsPct = dpsPct,
 								ehpPct = ehpPct,
 								maxHit = maxHit,
@@ -2822,6 +2864,7 @@ local function advise_section_inner(b, section, cursor, reqToken)
 								conditional = cond,
 								assumes = assumes,
 								measured = true,
+								statLosses = losses,
 								immunityLost = immLost,
 								immunityGained = immGained,
 								cost = entry.cost,
@@ -2831,7 +2874,7 @@ local function advise_section_inner(b, section, cursor, reqToken)
 						calcs = calcs + 1
 					end
 					idx = idx + 1
-					if idx <= #cache.list and (GetTime() - startMs) >= BUDGET_MS then
+					if idx <= #cache.list and (GetTime() - startMs) >= budgetMs then
 						nextCursor = idx - 1
 						done = false
 						break
@@ -2897,7 +2940,7 @@ local function advise_section_inner(b, section, cursor, reqToken)
 					if has_new_legality_problem(advisor_state.baseLegality, leg) then
 						advisor_state.droppedLegality = advisor_state.droppedLegality + 1
 					else
-						local dpsPct, ehpPct, maxHit, weakestPct, immLost, immGained = compute_deltas(out, baseOut, baseRawHits, weakest, useFull)
+						local dpsPct, ehpPct, maxHit, weakestPct, immLost, immGained, losses = compute_deltas(out, baseOut, baseRawHits, weakest, useFull)
 						local assumes, seenAssumes = {}, {}
 						for _, lines in ipairs({ entry.originalLines, newItem.runeModLines }) do
 							for _, line in ipairs(lines) do scan_mods(b, line.modList, assumes, seenAssumes) end
@@ -2906,6 +2949,7 @@ local function advise_section_inner(b, section, cursor, reqToken)
 						table.insert(rows, {
 							id = "rune:" .. entry.slotName .. ":" .. tostring(entry.sockIdx) .. ":" .. entry.runeName,
 							kind = "runes",
+							itemKey = entry.baseRaw,
 							title = entry.runeName,
 							detail = (entry.weaponSet and "Weapon set " .. entry.weaponSet .. " · " or "") .. entry.slotName .. " #" .. tostring(entry.sockIdx) .. (#entry.runeLines > 0 and (" · " .. table.concat(entry.runeLines, ", ")) or ""),
 							addNodes = {},
@@ -2914,6 +2958,7 @@ local function advise_section_inner(b, section, cursor, reqToken)
 							needsPoints = 0,
 							slot = entry.slotName,
 							replaces = entry.current ~= "None" and entry.current or nil,
+							givesUp = entry.givesUp,
 							dpsPct = dpsPct,
 							ehpPct = ehpPct,
 							maxHit = maxHit,
@@ -2921,6 +2966,7 @@ local function advise_section_inner(b, section, cursor, reqToken)
 							conditional = cond,
 							assumes = assumes,
 							measured = true,
+							statLosses = losses,
 							immunityLost = immLost,
 							immunityGained = immGained,
 							cost = entry.cost,
@@ -2929,7 +2975,7 @@ local function advise_section_inner(b, section, cursor, reqToken)
 					calcs = calcs + 1
 				end
 				idx = idx + 1
-				if idx <= #cache.list and (GetTime() - startMs) >= BUDGET_MS then
+				if idx <= #cache.list and (GetTime() - startMs) >= budgetMs then
 					nextCursor = idx - 1
 					done = false
 					break
@@ -2991,7 +3037,7 @@ local function advise_section_inner(b, section, cursor, reqToken)
 					local cnt = cache.inertCountBySlot[sk]
 					local assumes, seen = {}, {}
 					gem_assumptions(b, b.skillsTab.socketGroupList[m.groupIdx].gemList[m.gemSlotIdx].gemData, assumes, seen)
-					local dpsPct, ehpPct, maxHit, weakestPct, immLost, immGained = compute_deltas(disabledOut, baseOut, baseRawHits, weakest, useFull)
+					local dpsPct, ehpPct, maxHit, weakestPct, immLost, immGained, losses = compute_deltas(disabledOut, baseOut, baseRawHits, weakest, useFull)
 					check_ehp_discontinuity(disabledOut, baseOut, ehpPct, maxHit, assumes, seen)
 					table.insert(rows, {
 						id = "support-remove:" .. sk,
@@ -3011,13 +3057,14 @@ local function advise_section_inner(b, section, cursor, reqToken)
 						conditional = #assumes > 0,
 						assumes = assumes,
 						measured = true,
+						statLosses = losses,
 						immunityLost = immLost,
 						immunityGained = immGained,
 						cost = {},
 					})
 				end
 				idx = idx + 1
-				if idx <= #cache.list and (GetTime() - startMs) >= BUDGET_MS then
+				if idx <= #cache.list and (GetTime() - startMs) >= budgetMs then
 					nextCursor = idx - 1
 					done = false
 					break
@@ -3069,7 +3116,7 @@ local function advise_section_inner(b, section, cursor, reqToken)
 	}
 end
 
-local function advise_section(b, section, cursor, reqToken)
+local function advise_section(b, section, cursor, reqToken, budgetMs)
 	if not advisor_state.loadedOk or advisor_state.buildToken == "" then
 		error("no PoB2 build is loaded")
 	end
@@ -3077,9 +3124,9 @@ local function advise_section(b, section, cursor, reqToken)
 		error("stale cursor: build token mismatch")
 	end
 	ensure_advisor_focus(b)
-	if advisor_state.adviceMode then return advise_section_inner(b, section, cursor, reqToken) end
+	if advisor_state.adviceMode then return advise_section_inner(b, section, cursor, reqToken, budgetMs) end
 	return with_focus_flags(b, advisor_state.focusSkills, function()
-		return advise_section_inner(b, section, cursor, reqToken)
+		return advise_section_inner(b, section, cursor, reqToken, budgetMs)
 	end)
 end
 
@@ -3110,7 +3157,7 @@ function __woex_advise(reqJson)
 	local section = tostring(req.section or "")
 	local cursor = math.max(0, math.floor(tonumber(req.cursor) or 0))
 	local reqToken = req.buildToken
-	local ok, result = pcall(advise_section, b, section, cursor, reqToken)
+	local ok, result = pcall(advise_section, b, section, cursor, reqToken, req.interactive and INTERACTIVE_MS or BATCH_MS)
 	if not ok then
 		return dkjson.encode({ ok = false, error = tostring(result) })
 	end

@@ -13,9 +13,11 @@ use reqwest::Client;
 use reqwest::redirect::Policy;
 use serde::Deserialize;
 use tauri::{AppHandle, Emitter, Manager};
+use wayofexile_core::advice::{AdviceLoadMeta, AdviceLoadOptions, AdviceResponse, AdviceSection};
 use wayofexile_core::model::{
     PobCalcOptions, PobCalcSummary, PobEngineStatus, PobItemImpact, SettingsPatch,
 };
+use wayofexile_core::pob_calc::WorkerResponse;
 use wayofexile_core::pob_calc::normalize_boss_mode;
 use wayofexile_core::{Workspace, builds, discover, import, pob_worker};
 
@@ -49,6 +51,9 @@ struct EngineCache {
     loaded_xml_key: Option<String>,
     loaded_key: Option<String>,
     last_options: PobCalcOptions,
+    advice_options: Option<AdviceLoadOptions>,
+    advice_meta: Option<AdviceLoadMeta>,
+    advice_summary: Option<PobCalcSummary>,
     last_summary: Option<PobCalcSummary>,
     last_error: Option<String>,
     calculating: bool,
@@ -217,7 +222,7 @@ impl WorkerHandle {
         &mut self,
         request: &serde_json::Value,
         timeout: Duration,
-    ) -> Result<WorkerResponseOwned, String> {
+    ) -> Result<WorkerResponse, String> {
         let deadline = Instant::now() + timeout;
         let mut line = serde_json::to_string(request)
             .map_err(|err| format!("encoding PoB2 worker request: {err}"))?;
@@ -232,7 +237,7 @@ impl WorkerHandle {
             ));
         }
         match self.rx.recv_timeout(remaining) {
-            Ok(Ok(raw)) => serde_json::from_str::<WorkerResponseOwned>(&raw)
+            Ok(Ok(raw)) => serde_json::from_str::<WorkerResponse>(&raw)
                 .map_err(|err| format!("parsing PoB2 worker response: {err}")),
             Ok(Err(err)) => {
                 self.kill_and_wait();
@@ -302,20 +307,6 @@ impl Drop for WorkerHandle {
         self.kill_and_wait();
         let _ = fs::remove_dir_all(&self.scratch_dir);
     }
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct WorkerResponseOwned {
-    ok: bool,
-    #[serde(default)]
-    error: Option<String>,
-    #[serde(default)]
-    runtime_version: Option<String>,
-    #[serde(default)]
-    calc: Option<PobCalcSummary>,
-    #[serde(default)]
-    compare: Option<PobItemImpact>,
 }
 
 pub struct PobEngine {
@@ -483,6 +474,12 @@ pub fn is_ready_for_compare(app: &AppHandle) -> bool {
         && workspace.active_pob_xml().ok().flatten().is_some()
 }
 
+pub fn stopping(app: &AppHandle) -> bool {
+    app.state::<PobEngine>()
+        .shutting_down
+        .load(Ordering::Acquire)
+}
+
 pub fn current_generation(app: &AppHandle) -> u64 {
     app.state::<PobEngine>()
         .cache
@@ -491,10 +488,7 @@ pub fn current_generation(app: &AppHandle) -> u64 {
         .generation
 }
 
-fn invalidate_inner(app: &AppHandle, clear_grade: bool) {
-    if clear_grade {
-        crate::commands::clear_grade_and_bump_seq(app);
-    }
+fn reset_calculation(app: &AppHandle) {
     let current_runtime = app.state::<Workspace>().resolved_pob_runtime();
     let engine = app.state::<PobEngine>();
     {
@@ -505,6 +499,9 @@ fn invalidate_inner(app: &AppHandle, clear_grade: bool) {
         cache.last_summary = None;
         cache.last_error = None;
         cache.calculating = false;
+        cache.advice_options = None;
+        cache.advice_summary = None;
+        cache.advice_meta = None;
         cache.last_options.skill_group = None;
         cache.last_options.weapon_set = None;
     }
@@ -516,16 +513,16 @@ fn invalidate_inner(app: &AppHandle, clear_grade: bool) {
             worker.shutdown(false);
         }
     }
-    let cleared = status_from_workspace(app);
-    emit_status(app, &cleared);
 }
 
 pub fn invalidate_state(app: &AppHandle) {
-    invalidate_inner(app, true);
+    crate::commands::clear_grade_and_bump_seq(app);
+    invalidate_keep_grade(app);
 }
 
 pub fn invalidate_keep_grade(app: &AppHandle) {
-    invalidate_inner(app, false);
+    reset_calculation(app);
+    emit_status(app, &status_from_workspace(app));
 }
 
 pub fn invalidate_and_trigger(app: &AppHandle) {
@@ -560,28 +557,44 @@ fn ensure_loaded_locked(
         return Err("PoB2 engine is shutting down".to_owned());
     }
     let x_key = xml_key(runtime_dir, source, xml);
-    let f_key = full_key(&x_key, options);
+    let mut f_key = full_key(&x_key, options);
+    let installed = wayofexile_core::pob_calc::runtime_version(runtime_dir);
+    let runtime_changed;
+    let advice;
     {
         let cache = engine.cache.lock().unwrap_or_else(PoisonError::into_inner);
         if cache.generation != expected_gen {
             return Err("PoB2 calculation superseded".to_owned());
         }
-        let worker_matches = io_slot
-            .as_ref()
-            .is_some_and(|handle| handle.runtime_dir == runtime_dir);
+        advice = cache.advice_options.clone();
+        if let Some(advice) = &advice {
+            f_key.push_str(&format!("|advice={:?}", advice.level));
+        }
+        runtime_changed = installed.is_some()
+            && cache.runtime_version.is_some()
+            && installed != cache.runtime_version;
+        let worker_matches = !runtime_changed
+            && io_slot
+                .as_ref()
+                .is_some_and(|handle| handle.runtime_dir == runtime_dir);
+        let summary = if advice.is_some() {
+            &cache.advice_summary
+        } else {
+            &cache.last_summary
+        };
         if worker_matches
             && cache.loaded_key.as_deref() == Some(f_key.as_str())
-            && cache.last_summary.is_some()
+            && summary.is_some()
         {
             return Ok((
                 cache.runtime_version.clone().unwrap_or_default(),
-                cache.last_summary.clone(),
+                summary.clone(),
             ));
         }
     }
     if io_slot
         .as_ref()
-        .is_some_and(|handle| handle.runtime_dir != runtime_dir)
+        .is_some_and(|handle| runtime_changed || handle.runtime_dir != runtime_dir)
         && let Some(old) = io_slot.take()
     {
         old.shutdown(true);
@@ -589,7 +602,7 @@ fn ensure_loaded_locked(
     if io_slot.is_none() {
         *io_slot = Some(WorkerHandle::spawn(runtime_dir)?);
     }
-    let req = serde_json::json!({
+    let mut req = serde_json::json!({
         "cmd": "load",
         "xml": xml,
         "source": source,
@@ -597,6 +610,13 @@ fn ensure_loaded_locked(
         "skillGroup": options.skill_group,
         "bossMode": normalize_boss_mode(&options.boss_mode),
     });
+    if let Some(options) = &advice {
+        req["adviceMode"] = true.into();
+        req["level"] = options.level.into();
+        req["passiveDelta"] = serde_json::json!(options.passive_delta);
+        req["conditions"] = serde_json::json!(options.conditions);
+        req["focusSkills"] = serde_json::json!(options.focus_skills);
+    }
     let worker = match io_slot.as_mut() {
         Some(handle) => handle,
         None => return Err("PoB2 worker failed to start".to_owned()),
@@ -634,10 +654,26 @@ fn ensure_loaded_locked(
     if !version.is_empty() {
         cache.runtime_version = Some(version.clone());
     }
+    cache.advice_meta = resp.advice_meta;
+    if advice.is_some() {
+        cache.advice_summary.clone_from(&calc);
+        let plain = cache
+            .advice_meta
+            .as_mut()
+            .and_then(|meta| meta.plain_summary.take());
+        if runtime_changed
+            || cache.loaded_xml_key.as_ref() != Some(&x_key)
+            || cache.last_summary.is_none()
+        {
+            cache.last_summary =
+                plain.map(|summary| wayofexile_core::pob_calc::sanitize_summary(*summary));
+        }
+    } else {
+        cache.last_options = options.clone();
+        cache.last_summary.clone_from(&calc);
+    }
     cache.loaded_xml_key = Some(x_key);
     cache.loaded_key = Some(f_key);
-    cache.last_options = options.clone();
-    cache.last_summary.clone_from(&calc);
     cache.last_error = None;
     Ok((version, calc))
 }
@@ -664,7 +700,11 @@ fn calculate_with_gen(
         }
         cache.calculating = true;
         cache.last_error = None;
-        options.unwrap_or_else(|| cache.last_options.clone())
+        if cache.advice_options.is_some() {
+            PobCalcOptions::default()
+        } else {
+            options.unwrap_or_else(|| cache.last_options.clone())
+        }
     };
     let my_gen = initial_gen;
     let outcome = ensure_loaded_locked(
@@ -704,7 +744,78 @@ pub fn calculate(
     app: &AppHandle,
     options: Option<PobCalcOptions>,
 ) -> Result<PobEngineStatus, String> {
+    if options.is_some()
+        && app
+            .state::<PobEngine>()
+            .cache
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .advice_options
+            .is_some()
+    {
+        crate::commands::clear_grade_and_bump_seq(app);
+        reset_calculation(app);
+    }
     calculate_with_gen(app, options, None)
+}
+
+pub fn activate_advice(app: &AppHandle, options: AdviceLoadOptions) -> u64 {
+    let engine = app.state::<PobEngine>();
+    let mut cache = engine.cache.lock().unwrap_or_else(PoisonError::into_inner);
+    cache.generation = cache.generation.wrapping_add(1);
+    if cache.advice_options.as_ref() != Some(&options) {
+        cache.loaded_key = None;
+        cache.advice_summary = None;
+        cache.advice_meta = None;
+    }
+    cache.advice_options = Some(options);
+    cache.last_error = None;
+    cache.generation
+}
+
+pub fn load_advice(
+    app: &AppHandle,
+    generation: u64,
+) -> Result<(PobCalcSummary, AdviceLoadMeta), String> {
+    calculate_with_gen(app, None, Some(generation))?;
+    let engine = app.state::<PobEngine>();
+    let cache = engine.cache.lock().unwrap_or_else(PoisonError::into_inner);
+    if cache.generation == generation
+        && let Some(pair) = cache.advice_summary.clone().zip(cache.advice_meta.clone())
+    {
+        return Ok(pair);
+    }
+    Err("The character changed while loading.".to_owned())
+}
+
+pub fn advice_chunk(
+    app: &AppHandle,
+    generation: u64,
+    section: AdviceSection,
+    cursor: usize,
+    token: &str,
+) -> Result<AdviceResponse, String> {
+    let engine = app.state::<PobEngine>();
+    let mut slot = engine.io.lock().unwrap_or_else(PoisonError::into_inner);
+    if current_generation(app) != generation || engine.shutting_down.load(Ordering::Acquire) {
+        return Err("Advice cancelled".to_owned());
+    }
+    let worker = slot.as_mut().ok_or("PoB2 worker unavailable")?;
+    let req = serde_json::json!({"cmd":"advise","interactive":true,"section":section,"cursor":cursor,"buildToken":token});
+    let response = match worker.send(&req, LOAD_TIMEOUT) {
+        Ok(reply) => reply,
+        Err(error) => {
+            if let Some(dead) = slot.take() {
+                dead.shutdown(false);
+            }
+            return Err(error);
+        }
+    };
+    response.advice.ok_or_else(|| {
+        response
+            .error
+            .unwrap_or_else(|| "PoB2 could not calculate this section.".to_owned())
+    })
 }
 
 pub fn compare_item(app: &AppHandle, raw_text: &str) -> Result<Option<PobItemImpact>, String> {
@@ -723,7 +834,11 @@ pub fn compare_item(app: &AppHandle, raw_text: &str) -> Result<Option<PobItemImp
         if cache.generation != initial_gen {
             return Err("PoB2 calculation superseded".to_owned());
         }
-        cache.last_options.clone()
+        if cache.advice_options.is_some() {
+            PobCalcOptions::default()
+        } else {
+            cache.last_options.clone()
+        }
     };
     ensure_loaded_locked(
         &engine,
@@ -780,7 +895,10 @@ pub fn trigger_background_calc(app: &AppHandle) {
     }
     let my_gen = {
         let mut cache = engine.cache.lock().unwrap_or_else(PoisonError::into_inner);
-        if cache.loaded_xml_key.as_deref() == Some(x_key.as_str()) && cache.last_summary.is_some() {
+        if cache.advice_options.is_some()
+            || (cache.loaded_xml_key.as_deref() == Some(x_key.as_str())
+                && cache.last_summary.is_some())
+        {
             return;
         }
         cache.generation = cache.generation.wrapping_add(1);
@@ -1023,6 +1141,15 @@ pub async fn install_runtime(app: &AppHandle) -> Result<PobEngineStatus, String>
             "Downloaded PoB2 archive was missing required runtime files (Launch.lua, Modules/Main.lua, Classes/CalcsTab.lua, lua51.dll)."
                 .to_owned(),
         );
+    }
+    {
+        let engine = app.state::<PobEngine>();
+        let mut io = engine.io.lock().unwrap_or_else(PoisonError::into_inner);
+        if io.as_ref().is_some_and(|w| w.runtime_dir == dest)
+            && let Some(worker) = io.take()
+        {
+            worker.shutdown(true);
+        }
     }
     if let Err(err) = replace_dir_atomic(&staging, &dest) {
         let _ = fs::remove_dir_all(&staging);

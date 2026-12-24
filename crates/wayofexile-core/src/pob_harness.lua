@@ -555,6 +555,7 @@ function __woex_ping()
 end
 
 local function load_build(req)
+	local plainSummary
 	if launch then
 		launch.promptMsg = nil
 	end
@@ -578,6 +579,7 @@ local function load_build(req)
 		if not b.calcsTab or not b.calcsTab.miscCalculator then
 			error("PoB2 " .. tostring(launch.versionNumber) .. " could not initialize this build. Check the tree version or update PoB2.", 0)
 		end
+		if req.adviceMode then plainSummary = woex_build_summary(b, req.source) end
 		local changed = false
 		if type(req.level) == "number" and req.level >= 1 and req.level <= 100 then
 			b.characterLevelAutoMode = false
@@ -661,6 +663,7 @@ local function load_build(req)
 	local meta = _G.__woex_advisor and _G.__woex_advisor.get_meta and _G.__woex_advisor.get_meta(b) or nil
 	if meta then
 		local out = b.calcsTab.mainOutput
+		meta.plainSummary = plainSummary
 		meta.allocatedNodes = setmetatable({}, { __jsontype = "object" })
 		for id, node in pairs(b.spec.allocNodes) do
 			meta.allocatedNodes[tostring(id)] = node.allocMode or 0

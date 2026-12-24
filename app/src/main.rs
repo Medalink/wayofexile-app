@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod advisor;
+mod advisor_prices;
 mod build_import;
 mod clipboard;
 mod commands;
@@ -88,6 +90,7 @@ fn on_window_event(window: &tauri::Window, event: &WindowEvent) {
         return;
     }
     match event {
+        WindowEvent::Focused(focused) => advisor::window_focus(window.app_handle(), *focused),
         WindowEvent::Moved(_) | WindowEvent::Resized(_) => window_state::record(window, false),
         WindowEvent::CloseRequested { .. } => window_state::record(window, true),
         WindowEvent::Destroyed => {
@@ -135,6 +138,7 @@ fn main() {
     let built = builder
         .manage(workspace)
         .manage(pob_engine::PobEngine::new())
+        .manage(advisor::Advisor::default())
         .invoke_handler(tauri::generate_handler![
             commands::get_game_data,
             commands::app_state,
@@ -187,6 +191,7 @@ fn main() {
             commands::accept_snapshot_offer,
             commands::inspect_loot_filters,
             commands::write_level_loot_filter,
+            advisor::pob_advice,
             commands::pob_status,
             commands::pob_calc,
             commands::pob_compare_item,
@@ -207,6 +212,7 @@ fn main() {
         ])
         .on_window_event(on_window_event)
         .setup(|app| {
+            advisor::start(app.handle());
             open_main_window(app.handle())?;
             let workspace = app.state::<Workspace>();
             let mut overlay_config = workspace.load_overlay().unwrap_or_default();

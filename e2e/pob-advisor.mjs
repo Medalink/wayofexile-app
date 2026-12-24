@@ -221,7 +221,7 @@ const LIMITED_JEWEL = [
   "",
 ].join("\n");
 
-const TEST_RING = [
+export const TEST_RING = [
   "Item Class: Rings",
   "Rarity: Rare",
   "Test Band",

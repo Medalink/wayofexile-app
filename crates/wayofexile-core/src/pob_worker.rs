@@ -7,6 +7,19 @@ use crate::advice::{
 use crate::error::Result;
 use crate::model::{PobCalcOptions, PobCalcSummary, PobItemImpact};
 
+const HARNESS_LUA: &str = include_str!("pob_harness.lua");
+const ADVISOR_LUA: &str = include_str!("pob_advisor.lua");
+const RANKING_VERSION: u32 = 1;
+
+pub fn advice_rules() -> &'static str {
+    static RULES: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    RULES.get_or_init(|| {
+        crate::upload::payload_hash(&format!(
+            "{HARNESS_LUA}{ADVISOR_LUA}ranking:{RANKING_VERSION}"
+        ))
+    })
+}
+
 #[derive(Debug, Clone)]
 pub struct PobAdviceRequest<'a> {
     pub xml: &'a str,
@@ -68,15 +81,13 @@ mod platform {
         sanitize_summary,
     };
 
-    use super::{PobAdviceOutput, PobAdviceRequest, PobCalcOutput};
+    use super::{ADVISOR_LUA, HARNESS_LUA, PobAdviceOutput, PobAdviceRequest, PobCalcOutput};
 
     const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x0000_0008;
     const LUA_GLOBALSINDEX: c_int = -10002;
     const LUA_TBOOLEAN: c_int = 1;
     const LUA_TSTRING: c_int = 4;
     const MAX_INFLATE_BYTES: usize = 16 * 1024 * 1024;
-    const HARNESS_LUA: &str = include_str!("pob_harness.lua");
-    const ADVISOR_LUA: &str = include_str!("pob_advisor.lua");
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -854,6 +865,7 @@ mod platform {
             section: AdviceSection,
             cursor: usize,
             build_token: Option<&str>,
+            interactive: bool,
         ) -> Result<AdviceResponse> {
             if self.last_calc.is_none() {
                 return Err(Error::message("no PoB2 build is loaded"));
@@ -863,6 +875,7 @@ mod platform {
                 "section": section.as_str(),
                 "cursor": cursor,
                 "buildToken": token,
+                "interactive": interactive,
             });
             let req_json = serde_json::to_string(&req)
                 .map_err(|err| Error::json("encoding advise request", err))?;
@@ -882,6 +895,11 @@ mod platform {
             advice
                 .rejected_focus_skills
                 .extend_from_slice(&self.rejected_focus);
+            for row in &mut advice.rows {
+                if !row.item_key.is_empty() {
+                    row.item_key = crate::upload::payload_hash(&row.item_key);
+                }
+            }
             advice.baseline = sanitize_baseline(advice.baseline);
             Ok(advice)
         }
@@ -1017,23 +1035,26 @@ mod platform {
                     section,
                     cursor,
                     build_token,
+                    interactive,
                 } => {
-                    let resp = match engine.advise(section, cursor, build_token.as_deref()) {
-                        Ok(advice) => WorkerResponse {
-                            ok: true,
-                            error: None,
-                            runtime_version: Some(engine.runtime_version.clone()),
-                            calc: None,
-                            compare: None,
-                            advice_meta: None,
-                            advice: Some(advice),
-                            boot_ms: Some(engine.boot_ms),
-                            elapsed_ms: Some(
-                                u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
-                            ),
-                        },
-                        Err(err) => WorkerResponse::err(err.to_string()),
-                    };
+                    let resp =
+                        match engine.advise(section, cursor, build_token.as_deref(), interactive) {
+                            Ok(advice) => WorkerResponse {
+                                ok: true,
+                                error: None,
+                                runtime_version: Some(engine.runtime_version.clone()),
+                                calc: None,
+                                compare: None,
+                                advice_meta: None,
+                                advice: Some(advice),
+                                boot_ms: Some(engine.boot_ms),
+                                elapsed_ms: Some(
+                                    u64::try_from(started.elapsed().as_millis())
+                                        .unwrap_or(u64::MAX),
+                                ),
+                            },
+                            Err(err) => WorkerResponse::err(err.to_string()),
+                        };
                     write_response(&mut stdout, &resp)?;
                 }
                 WorkerRequest::Quit => {
@@ -1120,7 +1141,7 @@ mod platform {
         let mut max_chunk_ms = 0_u64;
         let mut final_resp: AdviceResponse = loop {
             let chunk_start = Instant::now();
-            let mut resp = engine.advise(request.section, cursor, Some(&build_token))?;
+            let mut resp = engine.advise(request.section, cursor, Some(&build_token), false)?;
             let chunk_ms = u64::try_from(chunk_start.elapsed().as_millis())
                 .unwrap_or(u64::MAX)
                 .max(resp.elapsed_ms);

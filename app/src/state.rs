@@ -128,6 +128,7 @@ pub fn snapshot(app: &AppHandle) -> Result<AppSnapshot, String> {
 
 pub fn publish(app: &AppHandle) -> Result<AppSnapshot, String> {
     let snapshot = snapshot(app)?;
+    crate::advisor::sync_focus(app, &snapshot);
     note_town_transition(app, &snapshot, true);
     sync_overlay_focus(app);
     let _ = app.emit("wayofexile:state", &snapshot);

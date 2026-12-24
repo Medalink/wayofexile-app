@@ -90,6 +90,8 @@ pub enum WorkerRequest {
         cursor: usize,
         #[serde(default, alias = "buildToken")]
         build_token: Option<String>,
+        #[serde(default)]
+        interactive: bool,
     },
     Quit,
 }
@@ -136,7 +138,7 @@ impl WorkerRequest {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkerResponse {
     pub ok: bool,
@@ -212,6 +214,17 @@ pub fn decode_build_input(raw: &str) -> Result<String> {
         return Ok(trimmed.to_owned());
     }
     decode_pob_code(trimmed)
+}
+
+pub fn runtime_version(dir: &std::path::Path) -> Option<String> {
+    let text = std::fs::read_to_string(dir.join("manifest.xml"))
+        .or_else(|_| std::fs::read_to_string(dir.parent().unwrap_or(dir).join("manifest.xml")))
+        .ok()?;
+    let doc = roxmltree::Document::parse(&text).ok()?;
+    doc.descendants()
+        .find(|n| n.has_tag_name("Version"))?
+        .attribute("number")
+        .map(str::to_owned)
 }
 
 pub fn sanitize_summary(mut summary: PobCalcSummary) -> PobCalcSummary {
