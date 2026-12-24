@@ -725,7 +725,6 @@ fn open(
     if workspace.active_character_key().map_err(text)? != key.character {
         return Err("The selected character changed. Open Advisor again.".to_owned());
     }
-    crate::commands::clear_grade_and_bump_seq(app);
     let generation = pob_engine::activate_advice(app, key.options.clone());
     let previous = std::mem::take(&mut cache.active);
     if previous.page.status == "ready" && !(retry && current) {

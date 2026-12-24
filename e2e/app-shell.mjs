@@ -781,8 +781,8 @@ export async function appShellChecks({ root, appExe, shots, check, expectEqual, 
       await app.until(`window.__TAURI__.core.invoke("app_state").then((s) => s.linkedCharacter?.level === 87)`, "different hash at level 87 (>= 86) without Last-Modified replaces accepted file", 10_000);
     });
 
+    const char2 = "MapRefreshExile";
     await check("shell 4: unchanged poe.ninja auto-refresh after map preserves verdict", async () => {
-      const char2 = "MapRefreshExile";
       const switchLog = logWriter();
       const swTs = Date.now() - 2000;
       switchLog.raw(swTs, "***** LOG FILE OPENING *****");
@@ -847,8 +847,29 @@ export async function appShellChecks({ root, appExe, shots, check, expectEqual, 
       }
     });
 
+    await check("shell 4b: Advisor reload preserves completed and in-flight Equipment comparisons", async () => {
+      const results = await app.evaluate(`(async () => {
+        const invoke = window.__TAURI__.core.invoke;
+        const grade = () => invoke("grade_item_text", { raw: ${js(RARE_SCEPTRE_TEXT)} });
+        const reload = () => invoke("pob_advice", { character: ${js(char2)}, retry: true });
+        const verdict = () => invoke("app_state").then(s => s.lastGradedItem);
+        const first = await grade();
+        const advice = await reload();
+        const kept = await verdict();
+        const [second] = await Promise.all([grade(), reload()]);
+        return { first, kept, second, saved: await verdict(), status: advice.status };
+      })()`);
+      expectTrue("Equipment returned a verdict", results.first);
+      expectTrue("Advisor can load or needs its runtime", ["loading", "ready", "runtime"].includes(results.status));
+      expectEqual("an Advisor reload keeps the stored verdict", results.kept, results.first);
+      expectTrue("a competing reload cannot cancel the item", results.second);
+      expectEqual("overlapping comparison was stored", results.saved, results.second);
+      expectEqual("Advisor keeps Equipment impact", results.second.pobImpact, results.first.pobImpact);
+    });
+
     await check("shell 6: deaths table shows date+time, caps at 50 rows, keeps focus and roving tabindex", async () => {
-      await app.evaluate(`window.__TAURI__.core.invoke("select_character", { name: ${js(LONG_NAME)} })`);
+      const switched = await app.evaluate(`window.__TAURI__.core.invoke("select_character", { name: ${js(LONG_NAME)} })`);
+      expectEqual("switching players clears the previous verdict", switched.lastGradedItem, null);
       await app.evaluate(`location.hash = "#stats"`);
       await app.until(`document.body.dataset.view === "stats" && document.querySelectorAll("#rs-deaths-table tbody tr").length > 0`, "deaths table rendered", 8000);
 

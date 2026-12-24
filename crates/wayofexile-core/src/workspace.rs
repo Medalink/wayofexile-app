@@ -829,7 +829,11 @@ impl Workspace {
         self.refresh_builds_for(&settings);
         let progress = self.load_progress()?;
         let key = self.current_char_key(&progress)?;
-        Ok(selected_build_for(&progress, &key).and_then(|id| self.catalog_active(id)))
+        Ok(self.profile_build(&progress, &key))
+    }
+
+    fn profile_build(&self, progress: &ProgressState, key: &str) -> Option<ActiveBuild> {
+        selected_build_for(progress, key).and_then(|id| self.catalog_active(id))
     }
 
     pub fn load_death_causes(
@@ -1127,7 +1131,7 @@ impl Workspace {
                 .unwrap_or_else(PoisonError::into_inner)
                 .gem_progression(active, &builds)
         });
-        let current_ctx = self.grade_context_key(&progress, other_players, &run);
+        let current_ctx = self.grade_context_key(&progress, &char_key);
         let last_graded_item =
             match store::read_json_opt::<StoredGradedItem>(&self.paths.last_item())? {
                 Some(StoredGradedItem::Tagged { context, grade }) if context == current_ctx => {
@@ -2662,40 +2666,29 @@ impl Workspace {
         discover::find_pob_runtime(Some(&self.paths.pob_runtime_dir()))
     }
 
-    fn grade_context_key(
-        &self,
-        progress: &ProgressState,
-        other_players: &HashSet<String>,
-        run: &RunState,
-    ) -> String {
-        let char_key = loaded_character_key(progress, other_players, run);
-        let build_id = selected_build_for(progress, &char_key).unwrap_or("");
+    fn grade_context_key(&self, progress: &ProgressState, char_key: &str) -> String {
+        let build_id = selected_build_for(progress, char_key).unwrap_or("");
         let fetched_ts = progress
             .linked_characters
-            .get(&char_key)
+            .get(char_key)
             .map_or(0, |linked| linked.fetched_ts_ms);
-        let has_xml = self.paths.snapshot_xml(&char_key).is_file();
+        let has_xml = self.paths.snapshot_xml(char_key).is_file();
         format!("{char_key}|{build_id}|{fetched_ts}|{has_xml}")
     }
 
-    pub fn save_last_graded_item(&self, grade: &ItemGrade) -> Result<()> {
+    pub fn save_last_graded_item(&self, grade: &ItemGrade, expected: &str) -> Result<bool> {
         let _guard = self.guard();
-        let journal = self.load_events_cached()?;
-        let (events, other_players) = (&journal.events, &journal.other_players);
         let progress = self.load_progress()?;
-        let run = reducer::reduce_with_others(
-            events,
-            other_players,
-            self.game,
-            &progress,
-            self.log_now_ms(),
-        );
-        let context = self.grade_context_key(&progress, other_players, &run);
+        let context = self.grade_context_key(&progress, &self.current_char_key(&progress)?);
+        if context != expected {
+            return Ok(false);
+        }
         let stored = StoredGradedItem::Tagged {
             context,
             grade: grade.clone(),
         };
-        store::write_json(&self.paths.last_item(), &stored)
+        store::write_json(&self.paths.last_item(), &stored)?;
+        Ok(true)
     }
 
     pub fn clear_last_graded_item(&self) -> Result<()> {
@@ -2854,8 +2847,7 @@ impl Workspace {
         let builds = self.refresh_builds_for(&settings);
         let health = self.health(&settings, &builds);
         let key = loaded_character_key(&progress, other_players, &run);
-        let active_build =
-            selected_build_for(&progress, &key).and_then(|id| self.catalog_active(id));
+        let active_build = self.profile_build(&progress, &key);
         let active_filter_hints: Vec<&str> = [
             run.filter_loaded_id.as_deref(),
             health.config_filter_id.as_deref(),
@@ -2902,8 +2894,7 @@ impl Workspace {
         let builds = self.refresh_builds_for(&settings);
         let health = self.health(&settings, &builds);
         let key = loaded_character_key(&progress, other_players, &run);
-        let active_build =
-            selected_build_for(&progress, &key).and_then(|id| self.catalog_active(id));
+        let active_build = self.profile_build(&progress, &key);
         let active_filter_hints: Vec<&str> = [
             run.filter_loaded_id.as_deref(),
             health.config_filter_id.as_deref(),
@@ -2924,22 +2915,24 @@ impl Workspace {
         )
     }
 
-    pub fn grade_item_only(&self, raw: &str) -> Result<Option<ItemGrade>> {
-        let Some(item) = grader::parse_item(raw) else {
-            return Ok(None);
-        };
-        if !grader::is_gradable_gear(&item.item_class) {
-            return Ok(None);
-        }
+    pub fn grade_item_only(&self, raw: &str) -> Result<(String, Option<ItemGrade>)> {
         let _guard = self.guard();
-        let active = self.active_build()?;
-        Ok(grader::grade(&item, active.as_ref()))
+        self.refresh_builds_for(&self.load_settings()?);
+        let progress = self.load_progress()?;
+        let key = self.current_char_key(&progress)?;
+        let context = self.grade_context_key(&progress, &key);
+        let grade = grader::parse_item(raw)
+            .filter(|item| grader::is_gradable_gear(&item.item_class))
+            .and_then(|item| grader::grade(&item, self.profile_build(&progress, &key).as_ref()));
+        Ok((context, grade))
     }
 
     pub fn grade_item_text(&self, raw: &str) -> Result<Option<ItemGrade>> {
-        let grade = self.grade_item_only(raw)?;
-        if let Some(ref value) = grade {
-            self.save_last_graded_item(value)?;
+        let (context, grade) = self.grade_item_only(raw)?;
+        if let Some(ref value) = grade
+            && !self.save_last_graded_item(value, &context)?
+        {
+            return Ok(None);
         }
         Ok(grade)
     }

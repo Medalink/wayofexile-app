@@ -13,7 +13,7 @@ mod imp {
         GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
     };
 
-    use crate::{commands, home, pob_engine};
+    use crate::{commands, home};
 
     const CF_UNICODETEXT: u32 = 13;
     const POLL: Duration = Duration::from_millis(400);
@@ -157,57 +157,7 @@ mod imp {
                 if let Some(text) =
                     read_text().filter(|text| text.trim_start().starts_with(ITEM_PREFIX))
                 {
-                    let Some(parsed) = wayofexile_core::grader::parse_item(&text) else {
-                        commands::clear_grade_and_bump_seq(&app);
-                        commands::emit_grade_status(&app, "not-item", None);
-                        let _ = crate::state::publish(&app);
-                        continue;
-                    };
-                    if !wayofexile_core::grader::is_gradable_gear(&parsed.item_class) {
-                        commands::clear_grade_and_bump_seq(&app);
-                        commands::emit_grade_status(&app, "non-gear", None);
-                        let _ = crate::state::publish(&app);
-                        continue;
-                    }
-                    let seq = commands::next_grade_seq();
-                    let pob_gen = pob_engine::current_generation(&app);
-                    commands::remember_compare_raw(&text);
-                    let workspace = app.state::<Workspace>();
-                    let heuristic = workspace.grade_item_only(&text).ok().flatten();
-                    if pob_engine::is_ready_for_compare(&app) {
-                        let handle = app.clone();
-                        let _ = std::thread::Builder::new()
-                            .name("pob-clip-compare".to_owned())
-                            .spawn(move || {
-                                if !commands::is_grade_seq_current(seq)
-                                    || pob_engine::current_generation(&handle) != pob_gen
-                                {
-                                    return;
-                                }
-                                let enriched =
-                                    commands::apply_pob_enrichment(&handle, &text, heuristic);
-                                if let Some(ref grade) = enriched.grade {
-                                    let _ = commands::commit_grade_if_current(
-                                        &handle, seq, pob_gen, grade, true,
-                                    );
-                                } else if commands::is_grade_seq_current(seq)
-                                    && pob_engine::current_generation(&handle) == pob_gen
-                                {
-                                    commands::clear_grade_and_bump_seq(&handle);
-                                    if !enriched.failed {
-                                        commands::emit_grade_status(&handle, "non-gear", None);
-                                    }
-                                    let _ = crate::state::publish(&handle);
-                                }
-                            });
-                    } else if let Some(ref grade) = heuristic {
-                        let _ = commands::commit_grade_if_current(&app, seq, pob_gen, grade, true);
-                    } else {
-                        commands::clear_grade_and_bump_seq(&app);
-                        let reason = commands::empty_grade_reason(&workspace, false);
-                        commands::emit_grade_status(&app, reason, None);
-                        let _ = crate::state::publish(&app);
-                    }
+                    commands::grade_copied_item(&app, text);
                 }
             }
         });
