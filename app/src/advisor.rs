@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -565,57 +565,73 @@ fn update(
 }
 
 fn calculate(app: &AppHandle, generation: u64, cached: bool) -> Result<(), String> {
-    await_background(app, generation)?;
-    let (summary, mut meta) = pob_engine::load_advice(app, generation)?;
-    let baseline = meta
-        .baseline
-        .take()
-        .ok_or("PoB2 did not return an advice baseline")?;
-    let token = meta.build_token.clone();
-    let mut reused = false;
-    update(app, generation, None, |job| {
-        reused = cached && job.page.version == summary.runtime_version;
-        if !reused {
-            job.page.sections.clear();
-            job.set_baseline(baseline);
-            job.page.status = "loading";
+    let mut published: [HashSet<String>; SECTIONS.len()] = Default::default();
+    let mut resumed = false;
+    'load: loop {
+        await_background(app, generation)?;
+        let (summary, mut meta) = pob_engine::load_advice(app, generation)?;
+        let baseline = meta
+            .baseline
+            .take()
+            .ok_or("PoB2 did not return an advice baseline")?;
+        let token = meta.build_token.clone();
+        let mut reused = false;
+        update(app, generation, None, |job| {
+            if !resumed {
+                reused = cached && job.page.version == summary.runtime_version;
+                if !reused {
+                    job.page.sections.clear();
+                    job.set_baseline(baseline);
+                    job.page.status = "loading";
+                }
+            }
+            job.page.meta = Some(meta);
+            job.page.skills = summary.skill_groups;
+            job.page.version = summary.runtime_version;
+        });
+        if reused {
+            return Ok(());
         }
-        job.page.meta = Some(meta);
-        job.page.skills = summary.skill_groups;
-        job.page.version = summary.runtime_version;
-    });
-    if reused {
+        for (section, shown) in SECTIONS.into_iter().zip(&mut published) {
+            let mut cursor = 0;
+            let mut pending = Vec::new();
+            let mut last_publish = None;
+            loop {
+                await_background(app, generation)?;
+                let Some(mut response) =
+                    pob_engine::advice_chunk(app, generation, section, cursor, &token)?
+                else {
+                    resumed = true;
+                    app.state::<Advisor>()
+                        .run_now
+                        .store(generation, Ordering::Release);
+                    continue 'load;
+                };
+                let done = response.done;
+                let next = response.next_cursor;
+                response.rows.retain(|row| !shown.contains(&row.id));
+                pending.append(&mut response.rows);
+                if done
+                    || (!pending.is_empty()
+                        && last_publish
+                            .is_none_or(|at: Instant| at.elapsed() >= Duration::from_millis(600)))
+                {
+                    last_publish = Some(Instant::now());
+                    response.rows = std::mem::take(&mut pending);
+                    shown.extend(response.rows.iter().map(|row| row.id.clone()));
+                    update(app, generation, Some(section), |job| job.append(response));
+                }
+                if done {
+                    break;
+                }
+                cursor = next
+                    .filter(|n| *n > cursor)
+                    .ok_or("PoB2 stopped before the section was complete.")?;
+            }
+        }
+        persist(app, generation);
         return Ok(());
     }
-    for section in SECTIONS {
-        let mut cursor = 0;
-        let mut pending = Vec::new();
-        let mut last_publish = None;
-        loop {
-            await_background(app, generation)?;
-            let mut response = pob_engine::advice_chunk(app, generation, section, cursor, &token)?;
-            let done = response.done;
-            let next = response.next_cursor;
-            pending.append(&mut response.rows);
-            if done
-                || (!pending.is_empty()
-                    && last_publish
-                        .is_none_or(|at: Instant| at.elapsed() >= Duration::from_millis(600)))
-            {
-                last_publish = Some(Instant::now());
-                response.rows = std::mem::take(&mut pending);
-                update(app, generation, Some(section), |job| job.append(response));
-            }
-            if done {
-                break;
-            }
-            cursor = next
-                .filter(|n| *n > cursor)
-                .ok_or("PoB2 stopped before the section was complete.")?;
-        }
-    }
-    persist(app, generation);
-    Ok(())
 }
 
 fn refresh_prices(app: AppHandle, market: Market, generation: u64, retry: bool) {

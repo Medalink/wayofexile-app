@@ -4,7 +4,7 @@ use serde::Serialize;
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeStats {
     pub cpu_percent: f32,
-    pub resident_bytes: u64,
+    pub memory_bytes: u64,
     pub virtual_bytes: u64,
     pub threads: u32,
     pub uptime_secs: u64,
@@ -25,7 +25,7 @@ mod imp {
         TH32CS_SNAPPROCESS,
     };
     use windows_sys::Win32::System::ProcessStatus::{
-        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+        K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX2,
     };
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, GetCurrentProcessId, GetProcessIoCounters, GetProcessTimes, IO_COUNTERS,
@@ -85,6 +85,19 @@ mod imp {
     }
 
     fn process_memory(handle: HANDLE) -> (u64, u64) {
+        // SAFETY: PROCESS_MEMORY_COUNTERS_EX2 is plain integer fields, begins with PROCESS_MEMORY_COUNTERS and cb equals its byte size.
+        let (ok, counters) = unsafe {
+            let mut counters: PROCESS_MEMORY_COUNTERS_EX2 = mem::zeroed();
+            counters.cb = mem::size_of::<PROCESS_MEMORY_COUNTERS_EX2>() as u32;
+            let ok = K32GetProcessMemoryInfo(handle, (&raw mut counters).cast(), counters.cb);
+            (ok, counters)
+        };
+        if ok != 0 && counters.PrivateWorkingSetSize > 0 {
+            return (
+                counters.PrivateWorkingSetSize as u64,
+                counters.PagefileUsage as u64,
+            );
+        }
         // SAFETY: PROCESS_MEMORY_COUNTERS is plain integer fields and cb equals its byte size.
         let (ok, counters) = unsafe {
             let mut counters: PROCESS_MEMORY_COUNTERS = mem::zeroed();
@@ -96,7 +109,7 @@ mod imp {
             return (0, 0);
         }
         (
-            counters.WorkingSetSize as u64,
+            counters.WorkingSetSize.min(counters.PagefileUsage) as u64,
             counters.PagefileUsage as u64,
         )
     }
@@ -206,7 +219,7 @@ mod imp {
             }
             None => (None, Duration::ZERO),
         };
-        let (mut resident_bytes, mut virtual_bytes) = process_memory(self_handle);
+        let (mut memory_bytes, mut virtual_bytes) = process_memory(self_handle);
         let (mut read_bytes, mut write_bytes) = process_io(self_handle);
         let (mut threads, descendants) = snapshot_tree(root_pid);
 
@@ -225,8 +238,8 @@ mod imp {
             }
             cpu_samples.insert((pid, created), cpu);
             threads = threads.saturating_add(child_threads);
-            let (res, virt) = process_memory(handle.0);
-            resident_bytes = resident_bytes.saturating_add(res);
+            let (private, virt) = process_memory(handle.0);
+            memory_bytes = memory_bytes.saturating_add(private);
             virtual_bytes = virtual_bytes.saturating_add(virt);
             let (rd, wr) = process_io(handle.0);
             read_bytes = read_bytes.saturating_add(rd);
@@ -235,7 +248,7 @@ mod imp {
 
         RuntimeStats {
             cpu_percent: cpu_percent(Instant::now(), cpu_samples),
-            resident_bytes,
+            memory_bytes,
             virtual_bytes,
             threads,
             uptime_secs: uptime.as_secs(),

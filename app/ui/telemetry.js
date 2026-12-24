@@ -118,8 +118,8 @@ export function initTelemetry() {
     try {
       const st = await tauriInvoke("runtime_stats");
       show("cpu", `${Math.round(st.cpuPercent)}%`);
-      show("mem", memCompact(st.residentBytes));
-      show("resident", bytesWhole(st.residentBytes));
+      show("mem", memCompact(st.memoryBytes));
+      show("memory", bytesWhole(st.memoryBytes));
       show("virtual", bytesWhole(st.virtualBytes));
       show("threads", st.threads > 0 ? st.threads.toLocaleString("en-US") : "Unavailable");
       show("uptime", formatUptime(st.uptimeSecs));

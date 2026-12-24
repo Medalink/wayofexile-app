@@ -200,7 +200,7 @@ async function plainEquipment(exe, home, xml, base) {
   }
 }
 
-export async function advisorLane(ctx, check, workerWrites) {
+export async function advisorLane(ctx, check, workerWrites, workerPids) {
   const root = path.join(ctx.root, "advisor");
   const requests = [];
   let code = 200;
@@ -233,10 +233,10 @@ export async function advisorLane(ctx, check, workerWrites) {
   const server = "http://127.0.0.1:" + api.address().port;
   const { dual } = proofBuilds();
   let app, launchedAt;
-  const start = async (home) => {
+  const start = async (home, extra = {}) => {
     const env = { APPDATA: path.join(home, "roaming"), LOCALAPPDATA: path.join(home, "local") };
     for (const folder of Object.values(env)) fs.mkdirSync(folder, { recursive: true });
-    env.WAYOFEXILE_POB_RELEASE_BASE = server;
+    Object.assign(env, extra, { WAYOFEXILE_POB_RELEASE_BASE: server });
     launchedAt = performance.now();
     app = await launch({ exe: ctx.appExe, home, env });
     await app.until(
@@ -316,7 +316,7 @@ export async function advisorLane(ctx, check, workerWrites) {
       let plainRing;
       const normalOptions = { skillGroup: 2, weaponSet: 2, bossMode: "None" };
       let normalRing;
-      const startEquipment = async (name) => {
+      const startEquipment = async (name, env) => {
         const dir = path.join(root, name);
         fixture(dir, server, dual);
         const progress = path.join(dir, "progress.json");
@@ -327,7 +327,7 @@ export async function advisorLane(ctx, check, workerWrites) {
           p.linkedCharacters[character].level =
             40;
         write(progress, p);
-        await start(dir);
+        await start(dir, env);
         assert.equal(await app.evaluate("document.body.dataset.view"), "journey");
         await click(app, "[data-nav=gear]");
         return dir;
@@ -726,6 +726,175 @@ Implicits: 0
           ),
         );
       });
+      const idleAfter = (secs) => ({ WAYOFEXILE_POB_IDLE_SECS: String(secs) });
+      const scratchOf = (dir, launched = app) =>
+        fs.readdirSync(path.join(dir, "temp")).filter((name) => name.startsWith(`wayofexile-pob-worker-${launched.pid}-`));
+      const workerIn = (dir) => {
+        const [only, ...others] = scratchOf(dir);
+        assert(only && !others.length, "one PoB2 worker scratch folder, saw " + JSON.stringify([only, ...others]));
+        return only;
+      };
+      const watchEngine = () =>
+        app.evaluate(`(async () => {
+          window.engineEvents = [];
+          for (const name of ["wayofexile:pob-calc", "wayofexile:advice", "wayofexile:advice-paused", "wayofexile:item-graded"])
+            await window.__TAURI__.event.listen(name, () => window.engineEvents.push(name));
+          return true;
+        })()`);
+      const settled = async (name, args) => {
+        await app.evaluate(`window.settled = null;
+          window.__TAURI__.core.invoke(${js(name)},${js(args)}).then(value => { window.settled = { value }; }, error => { window.settled = { error: String(error) }; }); true`);
+        const { value, error } = await app.until("window.settled", name + " settles", 60000);
+        if (error) throw new Error(name + " " + error);
+        return value;
+      };
+      const idleStop = async (dir, worker, secs) => {
+        await waitFile(() => !scratchOf(dir).includes(worker), "idle PoB2 worker stops", (secs + 20) * 1000);
+        assert.deepEqual(scratchOf(dir), []);
+        assert.deepEqual(workerPids(app, ctx.appExe), []);
+      };
+      const closeLeavesNoWorker = async (dir) => {
+        const launched = app;
+        await stop();
+        assert.deepEqual(workerPids(launched, ctx.appExe), []);
+        assert.deepEqual(scratchOf(dir, launched), []);
+      };
+      await test("stops the idle PoB2 worker and reloads it for the next copied item", async () => {
+        const secs = 10;
+        const dir = await startEquipment("idle-equipment", idleAfter(secs));
+        await invoke(app, "pob_calc", { options: normalOptions });
+        assert.deepEqual((await gradeRing()).pobImpact, normalRing);
+        const first = workerIn(dir);
+        await watchEngine();
+        const used = performance.now();
+        while (performance.now() - used < secs * 1500) {
+          await new Promise((resolve) => setTimeout(resolve, 2000));
+          assert.deepEqual(await invoke(app, "pob_compare_item", { raw: TEST_RING }), normalRing);
+        }
+        assert.equal(workerIn(dir), first, "use closer together than the idle time keeps the worker");
+        const calc = (await invoke(app, "pob_status")).calc;
+        const item = (await invoke(app, "app_state")).lastGradedItem;
+        await idleStop(dir, first, secs);
+        assert.deepEqual(await app.evaluate("window.engineEvents"), []);
+        assert.deepEqual((await invoke(app, "pob_status")).calc, calc);
+        assert.deepEqual((await invoke(app, "app_state")).lastGradedItem, item);
+        const began = performance.now();
+        const copied = await settled("grade_item_text", { raw: TEST_RING });
+        console.log("First copied item after an idle stop (ms)", Math.round(performance.now() - began));
+        assert.deepEqual(copied.pobImpact, normalRing);
+        assert.notEqual(workerIn(dir), first, "the next item starts a new worker");
+        await app.evaluate(`window.__TAURI__.core.invoke("pob_calc", { options: ${js({ ...normalOptions, bossMode: "pinnacle" })} }); true`);
+        await closeLeavesNoWorker(dir);
+      });
+      await test("keeps a finished Advisor page when its idle PoB2 worker stops", async () => {
+        const secs = 2;
+        const dir = path.join(root, "idle-advisor");
+        fixture(dir, server, dual);
+        await start(dir, idleAfter(secs));
+        await rows();
+        const seen = new Set(scratchOf(dir));
+        const watch = setInterval(() => scratchOf(dir).forEach((name) => seen.add(name)), 50);
+        const began = performance.now();
+        try {
+          await ready();
+        } finally {
+          clearInterval(watch);
+        }
+        const run = Math.round(performance.now() - began);
+        console.log("Advisor run after its first rows with a 2 s idle time (ms)", run);
+        assert(run > secs * 1000, "the run outlasts the idle time");
+        assert.equal(seen.size, 1, "one worker serves the whole run, saw " + JSON.stringify([...seen]));
+        assert.deepEqual((await gradeRing()).pobImpact, plainRing);
+        const before = await page();
+        const calc = (await invoke(app, "pob_status")).calc;
+        const item = (await invoke(app, "app_state")).lastGradedItem;
+        await watchEngine();
+        assert.deepEqual(await invoke(app, "pob_compare_item", { raw: TEST_RING }), plainRing);
+        await waitFile(() => !scratchOf(dir).length, "idle PoB2 worker stops", (secs + 20) * 1000);
+        assert.deepEqual(workerPids(app, ctx.appExe), []);
+        assert.deepEqual(await app.evaluate("window.engineEvents"), []);
+        assert.deepEqual((await invoke(app, "pob_status")).calc, calc);
+        assert.deepEqual((await invoke(app, "app_state")).lastGradedItem, item);
+        const after = await page();
+        assert.deepEqual([after.generation, after.status, after.sections], [before.generation, before.status, before.sections]);
+        const first = await invoke(app, "pob_advice", { character, retry: true });
+        await waitFile(() => scratchOf(dir).length, "a retry starts a PoB2 worker", 10000);
+        const second = await invoke(app, "pob_advice", { character, retry: true });
+        assert(second.generation > first.generation && second.status === "loading", "the second retry replaces the first while its build loads");
+        const deadline = performance.now() + 60000;
+        let retried = second;
+        while (retried.status === "loading" && performance.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 250));
+          retried = await page();
+        }
+        assert.deepEqual([retried.generation, retried.status, retried.error], [second.generation, "ready", null]);
+        await closeLeavesNoWorker(dir);
+      });
+      let uninterrupted;
+      const rowsOf = (sections) => JSON.parse(JSON.stringify(sections, (key, value) => (key === "priceHour" ? undefined : value)));
+      for (const copied of [false, true])
+        await test("finishes a run paused past the idle time with the rows of an uninterrupted run" + (copied ? " after a copied item" : ""), async () => {
+          if (!uninterrupted) {
+            const reference = path.join(root, "idle-reference");
+            fixture(reference, server, dual);
+            await start(reference);
+            await ready();
+            uninterrupted = rowsOf((await page()).sections);
+            await stop();
+          }
+          const secs = 10;
+          const dir = path.join(root, copied ? "idle-resume-copied" : "idle-resume");
+          fixture(dir, server, dual);
+          await start(dir, idleAfter(secs));
+          await rows();
+          const first = workerIn(dir);
+          await click(app, ".ad-row");
+          const picked = await app.evaluate(`${selected}.dataset.id`);
+          const log = logWriter();
+          const now = Date.now();
+          log.raw(now - 2000, "***** LOG FILE OPENING *****");
+          log.at(now, "[WINDOW] Gained focus");
+          fs.mkdirSync(path.join(dir, "logs"), { recursive: true });
+          fs.writeFileSync(path.join(dir, "logs", "Client.txt"), log.text());
+          await invoke(app, "ingest_now");
+          await invoke(app, "set_overlay_visible", { visible: true });
+          await invoke(app, "set_overlay_edit_mode", { editMode: true });
+          await app.until("document.querySelector('.ad-count')?.textContent.includes('Paused')", "run pauses for the game", 10000);
+          assert.equal(await app.evaluate(status), "loading", "paused before the run finished");
+          const generation = await app.evaluate(gen);
+          const shown = await app.evaluate("document.querySelectorAll('.ad-row').length");
+          await idleStop(dir, first, secs);
+          await app.evaluate(`window.rowCounts = [];
+            requestAnimationFrame(function track() { rowCounts.push(document.querySelectorAll('.ad-row').length); if (${status}==="loading") requestAnimationFrame(track); }); true`);
+          let replacement;
+          if (copied) {
+            assert.deepEqual(await settled("pob_compare_item", { raw: TEST_RING }), plainRing);
+            replacement = workerIn(dir);
+          }
+          if (copied) await click(app, "#ad-now");
+          else {
+            const focus = async (line) => {
+              const written = log.text().length;
+              log.at(Date.now(), "[WINDOW] " + line);
+              fs.appendFileSync(path.join(dir, "logs", "Client.txt"), log.text().slice(written));
+              await invoke(app, "ingest_now");
+            };
+            await focus("Lost focus");
+            await waitFile(() => scratchOf(dir).length, "the run starts a new PoB2 worker", 10000);
+            await focus("Gained focus");
+          }
+          await ready();
+          const resumed = workerIn(dir);
+          if (copied) assert.equal(resumed, replacement, "the resumed run uses the worker the copied item started");
+          else assert.notEqual(resumed, first, "the resumed run starts a new worker");
+          const result = await page();
+          assert.equal(result.generation, generation);
+          assert.equal(result.error, null);
+          assert.deepEqual(rowsOf(result.sections), uninterrupted);
+          assert(Math.min(...(await app.evaluate("window.rowCounts"))) >= shown, "rows already shown stay while the run resumes");
+          assert.equal(await app.evaluate(`${selected}.dataset.id`), picked);
+          await closeLeavesNoWorker(dir);
+        });
       requests.length = 0;
 
       await test("loads both weapon sets, draws the selected route and compares during a run", async () => {
@@ -790,7 +959,7 @@ Implicits: 0
           frames: frames.length,
           over33: frames.filter((n) => n > 33).length,
           longest: Math.max(...frames),
-          residentMiB: Math.round(memory.residentBytes / 1048576),
+          memoryMiB: Math.round(memory.memoryBytes / 1048576),
         });
         const result = await page();
         assert.equal(result.generation, before);

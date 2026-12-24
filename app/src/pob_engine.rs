@@ -4,8 +4,8 @@ use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Mutex, PoisonError, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -28,6 +28,8 @@ const SCRATCH_FLAG: &str = "--scratch";
 const RELEASE_ENV: &str = "WAYOFEXILE_POB_RELEASE_BASE";
 const RELEASE_DEFAULT: &str = "https://api.github.com";
 const RELEASE_PATH: &str = "/repos/PathOfBuildingCommunity/PathOfBuilding-PoE2/releases/latest";
+const IDLE_ENV: &str = "WAYOFEXILE_POB_IDLE_SECS";
+const IDLE_DEFAULT: Duration = Duration::from_secs(120);
 
 const LOAD_TIMEOUT: Duration = Duration::from_secs(30);
 const COMPARE_TIMEOUT: Duration = Duration::from_secs(8);
@@ -61,11 +63,14 @@ struct EngineCache {
 }
 
 struct WorkerHandle {
+    seq: u64,
     runtime_dir: PathBuf,
     scratch_dir: PathBuf,
     child: Arc<Mutex<Option<Child>>>,
     stdin: Arc<Mutex<Option<ChildStdin>>>,
     rx: Receiver<io::Result<String>>,
+    last_used: Instant,
+    _idle_timer: Option<Sender<()>>,
 }
 
 impl WorkerHandle {
@@ -155,12 +160,28 @@ impl WorkerHandle {
             return Err(format!("starting PoB2 worker reader thread: {err}"));
         }
         Ok(Self {
+            seq,
             runtime_dir: runtime_dir.to_path_buf(),
             scratch_dir,
             child: Arc::new(Mutex::new(Some(child))),
             stdin: Arc::new(Mutex::new(Some(stdin))),
             rx,
+            last_used: Instant::now(),
+            _idle_timer: None,
         })
+    }
+
+    fn stop_when_idle(mut self, app: &AppHandle) -> Self {
+        let (timer, wake) = mpsc::channel();
+        let app = app.clone();
+        let seq = self.seq;
+        let started = thread::Builder::new()
+            .name("pob-worker-idle".to_owned())
+            .spawn(move || stop_idle_worker(&app, seq, &wake));
+        if started.is_ok() {
+            self._idle_timer = Some(timer);
+        }
+        self
     }
 
     fn kill_and_wait(&self) {
@@ -227,6 +248,17 @@ impl WorkerHandle {
         let mut line = serde_json::to_string(request)
             .map_err(|err| format!("encoding PoB2 worker request: {err}"))?;
         line.push('\n');
+        let reply = self.exchange(line, deadline, timeout);
+        self.last_used = Instant::now();
+        reply
+    }
+
+    fn exchange(
+        &self,
+        line: String,
+        deadline: Instant,
+        timeout: Duration,
+    ) -> Result<WorkerResponse, String> {
         self.write_line_with_deadline(line, deadline)?;
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -306,6 +338,40 @@ impl Drop for WorkerHandle {
     fn drop(&mut self) {
         self.kill_and_wait();
         let _ = fs::remove_dir_all(&self.scratch_dir);
+    }
+}
+
+fn idle_limit() -> Duration {
+    std::env::var(IDLE_ENV)
+        .ok()
+        .and_then(|val| val.trim().parse::<u64>().ok())
+        .filter(|secs| *secs > 0)
+        .map_or(IDLE_DEFAULT, Duration::from_secs)
+}
+
+fn stop_idle_worker(app: &AppHandle, seq: u64, wake: &Receiver<()>) {
+    let idle = idle_limit();
+    let mut wait = idle;
+    while let Err(RecvTimeoutError::Timeout) = wake.recv_timeout(wait) {
+        let engine = app.state::<PobEngine>();
+        let mut slot = match engine.io.try_lock() {
+            Ok(slot) => slot,
+            Err(TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                wait = idle;
+                continue;
+            }
+        };
+        let Some(worker) = slot.as_ref().filter(|worker| worker.seq == seq) else {
+            return;
+        };
+        wait = idle.saturating_sub(worker.last_used.elapsed());
+        if wait.is_zero()
+            && let Some(worker) = slot.take()
+        {
+            worker.shutdown(true);
+            return;
+        }
     }
 }
 
@@ -570,7 +636,7 @@ pub fn shutdown(app: &AppHandle) {
 }
 
 fn ensure_loaded_locked(
-    engine: &PobEngine,
+    app: &AppHandle,
     io_slot: &mut Option<WorkerHandle>,
     runtime_dir: &Path,
     source: &str,
@@ -578,6 +644,7 @@ fn ensure_loaded_locked(
     options: &PobCalcOptions,
     expected_gen: u64,
 ) -> Result<(String, Option<PobCalcSummary>), String> {
+    let engine = app.state::<PobEngine>();
     if engine.shutting_down.load(Ordering::Acquire) {
         return Err("PoB2 calculation superseded".to_owned());
     }
@@ -588,7 +655,7 @@ fn ensure_loaded_locked(
     let advice;
     let equipment;
     {
-        let cache = engine.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut cache = engine.cache.lock().unwrap_or_else(PoisonError::into_inner);
         if cache.generation != expected_gen {
             return Err("PoB2 calculation superseded".to_owned());
         }
@@ -626,6 +693,7 @@ fn ensure_loaded_locked(
                 summary.clone(),
             ));
         }
+        cache.loaded_key = None;
     }
     if io_slot
         .as_ref()
@@ -635,7 +703,7 @@ fn ensure_loaded_locked(
         old.shutdown(true);
     }
     if io_slot.is_none() {
-        *io_slot = Some(WorkerHandle::spawn(runtime_dir)?);
+        *io_slot = Some(WorkerHandle::spawn(runtime_dir)?.stop_when_idle(app));
     }
     let mut req = serde_json::json!({
         "cmd": "load",
@@ -737,7 +805,7 @@ pub fn calculate(app: &AppHandle, required_gen: Option<u64>) -> Result<PobEngine
     };
     let my_gen = initial_gen;
     let outcome = ensure_loaded_locked(
-        &engine,
+        app,
         &mut io_slot,
         &runtime_dir,
         &source,
@@ -804,13 +872,22 @@ pub fn advice_chunk(
     section: AdviceSection,
     cursor: usize,
     token: &str,
-) -> Result<AdviceResponse, String> {
+) -> Result<Option<AdviceResponse>, String> {
     let engine = app.state::<PobEngine>();
     let mut slot = engine.io.lock().unwrap_or_else(PoisonError::into_inner);
     if current_generation(app) != generation || engine.shutting_down.load(Ordering::Acquire) {
         return Err("Advice cancelled".to_owned());
     }
-    let worker = slot.as_mut().ok_or("PoB2 worker unavailable")?;
+    let loaded = engine
+        .cache
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .advice_meta
+        .as_ref()
+        .is_some_and(|meta| meta.build_token == token);
+    let Some(worker) = slot.as_mut().filter(|_| loaded) else {
+        return Ok(None);
+    };
     let req = serde_json::json!({"cmd":"advise","interactive":true,"section":section,"cursor":cursor,"buildToken":token});
     let response = match worker.send(&req, LOAD_TIMEOUT) {
         Ok(reply) => reply,
@@ -821,7 +898,7 @@ pub fn advice_chunk(
             return Err(error);
         }
     };
-    response.advice.ok_or_else(|| {
+    response.advice.map(Some).ok_or_else(|| {
         response
             .error
             .unwrap_or_else(|| "PoB2 could not calculate this section.".to_owned())
@@ -855,7 +932,7 @@ pub fn compare_item(
         }
     };
     ensure_loaded_locked(
-        &engine,
+        app,
         &mut io_slot,
         &runtime_dir,
         &source,

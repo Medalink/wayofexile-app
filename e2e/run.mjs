@@ -1978,7 +1978,7 @@ async function appLane(ctx, lane) {
       expectEqual("titlebar brand", await app.evaluate(text(".jx-title")), "Way of Exile");
       expectEqual("titlebar beta flag visible", await app.evaluate(`document.getElementById("title-beta").hidden`), false);
       expectEqual("titlebar version", await app.evaluate(text("#title-ver")), "dev");
-      await app.until(`/^\\d+[MG]$/.test(document.querySelector('#telemetry b[data-t="mem"]')?.textContent.trim() ?? "")`, "runtime_stats populates resident memory", 6000);
+      await app.until(`/^\\d+[MG]$/.test(document.querySelector('#telemetry b[data-t="mem"]')?.textContent.trim() ?? "")`, "runtime_stats populates memory", 6000);
       await app.until(`/^\\d+$/.test(document.querySelector('#telemetry b[data-t="fps"]')?.textContent.trim() ?? "")`, "telemetry burst populates FPS", 4000);
       expectTrue("telemetry CPU shows percent", /^\d+%$/.test(await app.evaluate(text('#telemetry b[data-t="cpu"]'))));
       expectTrue("telemetry threads populated", /^\d[\d,]*$/.test(await app.evaluate(text('#telemetry-card dd[data-t="threads"]'))));
@@ -4443,21 +4443,38 @@ function listWorkerScratchDirs(pids = null) {
   }
 }
 
+function workersOf(app) {
+  return `@(Get-CimInstance Win32_Process -Filter "ParentProcessId = ${app.pid} AND Name = 'wayofexile-app.exe'" | Where-Object {
+      $_.ExecutablePath -eq $env:WAYOFEXILE_E2E_EXE -and $_.CommandLine.Contains("--pob-worker") -and $_.CommandLine.Contains("wayofexile-pob-worker-${app.pid}-")
+    })`;
+}
+
 function workerQuery(app) {
   return `
-    $worker = @(Get-CimInstance Win32_Process -Filter "ParentProcessId = ${app.pid} AND Name = 'wayofexile-app.exe'" | Where-Object {
-      $_.ExecutablePath -eq $env:WAYOFEXILE_E2E_EXE -and $_.CommandLine.Contains("--pob-worker") -and $_.CommandLine.Contains("wayofexile-pob-worker-${app.pid}-")
-    })
+    $worker = ${workersOf(app)}
     if ($worker.Count -ne 1) { throw "Expected one PoB2 worker owned by this app" }
   `;
 }
 
-function workerWrites(app, exe) {
-  const result = spawnSync("pwsh", ["-NoProfile", "-NonInteractive", "-Command", workerQuery(app) + "$worker[0].WriteOperationCount"], {
+function workerOutput(exe, script, what) {
+  const result = spawnSync("pwsh", ["-NoProfile", "-NonInteractive", "-Command", script], {
     env: { ...process.env, WAYOFEXILE_E2E_EXE: exe }, windowsHide: true, encoding: "utf8",
   });
-  if (result.status !== 0 || !result.stdout.trim()) throw new Error(result.stderr || "No worker counters");
-  return Number(result.stdout);
+  if (result.status !== 0) throw new Error(result.stderr || what);
+  return result.stdout.trim();
+}
+
+function workerWrites(app, exe) {
+  const writes = workerOutput(exe, workerQuery(app) + "$worker[0].WriteOperationCount", "No worker counters");
+  if (!writes) throw new Error("No worker counters");
+  return Number(writes);
+}
+
+function workerPids(app, exe) {
+  return workerOutput(exe, `${workersOf(app)} | ForEach-Object { $_.ProcessId }`, "No worker list")
+    .split(/\s+/)
+    .filter(Boolean)
+    .map(Number);
 }
 
 async function interruptComparison(app, exe) {
@@ -5013,7 +5030,7 @@ async function main() {
       for (const lane of APP_LANES) {
         if (!values.only || values.only === "app" || values.only === lane) {
           if (lane === "advisor") {
-            lanes.push(advisorLane(ctx, check, workerWrites));
+            lanes.push(advisorLane(ctx, check, workerWrites, workerPids));
             continue;
           }
           lanes.push(lane === "act2" ? catchUpAppLane(ctx) : lane === "pob" ? pobAppLane(ctx) : appLane(ctx, lane));
