@@ -1058,6 +1058,55 @@ export async function appShellChecks({ root, appExe, shots, check, expectEqual, 
     }
   });
 
+  await check("shell: a log-only name needs a click before sync even after later levels", async () => {
+    const dir = path.join(root, "shell-first-name");
+    const home = path.join(dir, "home");
+    const at = Date.now() - MINUTE;
+    const fx = writeFixture(dir, () => {
+      const log = logWriter();
+      log.raw(at, "***** LOG FILE OPENING *****");
+      areaLines(log, at + 1000, "HideoutFelled", 1);
+      areaLines(log, at + 3000, "MapBackwash", 75);
+      log.at(at + 5000, ": Buddy (Witch) is now level 88");
+      areaLines(log, at + 7000, "MapRustbowl", 75);
+      log.at(at + 9000, ": Buddy (Witch) is now level 89");
+      return log.text();
+    });
+    const server = await mockSyncServer();
+    fs.mkdirSync(home, { recursive: true });
+    fs.writeFileSync(path.join(home, "settings.json"), JSON.stringify({
+      gameDir: fx.game, docsDir: fx.docs, pobDir: fx.pob, dataDir: fx.out,
+      watch: true, clipboardGrade: false, autoSelectBuild: false, upload: { enabled: true, server: server.base },
+    }));
+    let win;
+    try {
+      win = await launchWithViewport({ exe: appExe, home });
+      await win.until('document.getElementById("char-btn-name").textContent.includes("Buddy") && !document.getElementById("char-state").hidden', "assumed name in the rail");
+      const refused = await win.evaluate('window.__TAURI__.core.invoke("upload_sync_now").then(() => null, String)');
+      expectTrue("first proof blocks manual sync", refused?.includes("Confirm this character"));
+      await sleep(1200);
+      expectEqual("first proof blocks automatic sync", server.payloads.length, 0);
+      const log = logWriter();
+      log.raw(at + 20000, "***** LOG FILE OPENING *****");
+      areaLines(log, at + 21000, "MapBackwash", 75);
+      log.at(at + 23000, ": Buddy (Witch) is now level 90");
+      fs.appendFileSync(fx.clientTxt, log.text());
+      await win.evaluate('window.__TAURI__.core.invoke("ingest_now")');
+      const stillBlocked = await win.evaluate('window.__TAURI__.core.invoke("upload_sync_now").then(() => null, String)');
+      expectTrue("another level still blocks manual sync", stillBlocked?.includes("Confirm this character"));
+      await sleep(1200);
+      expectEqual("another level still blocks automatic sync", server.payloads.length, 0);
+      await win.evaluate('document.getElementById("char-btn").click()');
+      await win.evaluate(`document.querySelector('#chars-list .pw-build[data-active="true"] .pw-build-actions button').click()`);
+      await win.until('window.__TAURI__.core.invoke("upload_status").then(s => s.totalUploads > 0)', "one click allows sync", 10_000);
+      const sent = server.payloads[0].parsed.character;
+      expectEqual("first synced level", [sent.name, sent.level], ["Buddy", 90]);
+    } finally {
+      if (win) await win.close().catch(() => null);
+      await new Promise(resolve => server.server.close(resolve));
+    }
+  });
+
   const staleDir = path.join(root, "app-shell-stale");
   const staleFx = writeFixture(staleDir, (now) => {
     const log = logWriter();

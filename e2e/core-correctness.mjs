@@ -212,7 +212,7 @@ export async function coreCorrectnessChecks({ root, cli, check, runCli, expectEq
     const switchProg = readJson(switchProgPath);
     switchProg.pickedCharacters = ["MainExile"];
     switchProg.characterPicks = [{ tsMs: base + tzOffsetMs, name: "MainExile" }];
-    switchProg.characters.AltExile = { name: "AltExile", tickedStepIds: ["skill-1"], level: 50, lastSeenMs: base - 5000 };
+    switchProg.characters.AltExile = { name: "AltExile", tickedStepIds: ["skill-1"], level: 60, lastSeenMs: base - 5000 };
     fs.writeFileSync(switchProgPath, JSON.stringify(switchProg, null, 2));
 
     const altSession = logWriter();
@@ -643,10 +643,12 @@ export async function coreCorrectnessChecks({ root, cli, check, runCli, expectEq
       areaLines(log, base + 1000, "MapRustbowl", 75);
       log.at(base + 2000, ": MainExile (Ranger) is now level 80");
       areaLines(log, base + 2500, "MapBackwash", 76);
-      log.at(base + 2700, ": MainExile (Ranger) is now level 80");
+      log.at(base + 2700, ": MainExile (Ranger) is now level 81");
       log.at(base + 3000, "Successfully allocated passive skill id: attributes1, name: Attribute");
       return log.text();
     });
+    fs.mkdirSync(fx.out, { recursive: true });
+    fs.writeFileSync(path.join(fx.out, "progress.json"), JSON.stringify({ pickedCharacters: ["MainExile"] }));
     expectEqual("id0 scan 1", (await runCli(cli, ["scan", "--game", fx.game, "--docs", fx.docs, "--pob", fx.pob, "--out", fx.out])).code, 0);
     const batch2 = logWriter();
     areaLines(batch2, base + 10_000, "MapRustbowl", 75);

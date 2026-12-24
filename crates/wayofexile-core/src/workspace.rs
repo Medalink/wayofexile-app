@@ -17,7 +17,7 @@ use crate::import::{self, ImportSource, ImportedMaxrollBuild};
 use crate::model::{
     ActiveBuild, AppSnapshot, BuildFormat, BuildSummary, CharacterConfidence, CharacterPick,
     CharacterProfile, CharacterSummary, DeathCause, DiscoveredPaths, FriendProfile, FriendWebStats,
-    GuildMemberSummary, GuildSummary, HealthInfo, ItemGrade, LinkedCharacter, LogEvent,
+    GateHolder, GuildMemberSummary, GuildSummary, HealthInfo, ItemGrade, LinkedCharacter, LogEvent,
     LogEventKind, LootFilterRef, LootFilterReport, OverlayConfig, PassiveChanges, PassiveDelta,
     PobCalcSummary, ProgressState, RunState, Settings, SettingsPatch, SnapshotOffer, StepKind,
     UnmatchedLine, UpdaterStatus, VendorRegex, VettingEntry, VettingReport,
@@ -590,13 +590,20 @@ impl Workspace {
             );
             let _ = self.run_vetting_cleanup(redaction_names, all_events, false);
             let latest = sessions.last();
-            let confirmed = latest
+            if let Some(selected) = progress.selected_character_session_ms
+                && latest.is_some_and(|s| s.has_explicit_start && s.start_ts_ms > selected)
+            {
+                progress.selected_character_session_ms = None;
+                dirty = true;
+            }
+            let identified = latest
                 .filter(|s| {
-                    s.confidence == CharacterConfidence::Confirmed && s.view_override.is_none()
+                    (s.confidence == CharacterConfidence::Confirmed || s.provisional)
+                        && s.view_override.is_none()
                 })
                 .and_then(|s| s.owner.as_deref())
                 .filter(|name| !reducer::is_hidden_character(&progress, name));
-            let newly_named = confirmed.is_some_and(|name| {
+            let newly_named = identified.is_some_and(|name| {
                 added_events.iter().any(|e| match &e.kind {
                     LogEventKind::LevelUp { name: who, .. }
                     | LogEventKind::CharacterWhois { name: who, .. }
@@ -613,22 +620,33 @@ impl Workspace {
                     .choices_from_gate
                     .as_ref()
                     .is_some_and(|gate| reducer::is_other_player_name(other_players, &gate.name))
-                    && let Some(gate) = progress.choices_from_gate.take()
                 {
-                    return_gate_choices(&mut progress, gate);
+                    release_gate_choices(&mut progress, None);
                     dirty = true;
                 }
-                if let Some(name) = confirmed {
+                if let Some(name) = identified {
                     let provisional = latest.is_some_and(|s| s.provisional);
-                    if !provisional
-                        && progress.choices_from_gate.as_ref().is_some_and(|gate| {
-                            !reducer::is_hidden_character(&progress, &gate.name)
-                        })
+                    if progress
+                        .choices_from_gate
+                        .as_ref()
+                        .is_some_and(|gate| reducer::is_hidden_character(&progress, &gate.name))
                     {
-                        progress.choices_from_gate = None;
+                        release_gate_choices(&mut progress, Some(name));
                         dirty = true;
-                    } else {
-                        dirty |= pass_gate_choices(&mut progress, name, provisional);
+                    }
+                    let holder = provisional.then(|| GateHolder {
+                        name: name.to_owned(),
+                    });
+                    let keep_choices = progress.choices_from_gate.as_ref().is_some_and(|gate| {
+                        gate.name != name
+                            && progress
+                                .characters
+                                .get(&gate.name)
+                                .is_some_and(CharacterProfile::has_saved_choices)
+                    });
+                    if progress.choices_from_gate != holder && !keep_choices {
+                        progress.choices_from_gate = holder;
+                        dirty = true;
                     }
                     let inherit = owns_first_choices(&progress, name);
                     let discovered =
@@ -636,9 +654,6 @@ impl Workspace {
                     dirty |= merge_discovered_characters(&mut progress, other_players, &discovered);
                     if inherit {
                         sync_active_profile(&mut progress, name);
-                        if provisional {
-                            progress.choices_from_gate = progress.characters.get(name).cloned();
-                        }
                         dirty = true;
                     }
                 }
@@ -650,15 +665,15 @@ impl Workspace {
                         || reducer::is_hidden_character(&progress, pin)
                 });
                 if excluded
-                    || confirmed.is_some()
+                    || identified.is_some()
                         && (newly_named || progress.pinned_character.is_some())
-                        && progress.pinned_character.as_deref() != confirmed
+                        && progress.pinned_character.as_deref() != identified
                 {
                     align_profile(&mut progress, shown);
                     dirty = true;
                 }
             }
-            if settings.auto_select_build && confirmed.is_some() && !progress.waiting_for_character
+            if settings.auto_select_build && identified.is_some() && !progress.waiting_for_character
             {
                 let reduced_after = &reducer::reduce_full_with_sessions(
                     all_events,
@@ -972,6 +987,9 @@ impl Workspace {
         if character_loaded && let Some(causes) = self.load_death_causes()?.get(&char_key) {
             reducer::apply_death_causes(&mut run, causes);
         }
+        if !character_loaded && progress.pinned_character.is_some() {
+            align_profile(&mut progress, None);
+        }
         if character_loaded {
             run.snapshot_offer = self.detect_snapshot_offer(&char_key, &settings, &progress);
         }
@@ -1135,7 +1153,14 @@ impl Workspace {
                 _ => continue,
             };
             if !reducer::is_other_player_name(other_players, name)
-                && !characters.iter().any(|c| c.name.eq_ignore_ascii_case(name))
+                && active_character
+                    .as_ref()
+                    .is_none_or(|n| !n.eq_ignore_ascii_case(name))
+                && (reducer::is_hidden_character(&progress, name)
+                    || !progress
+                        .characters
+                        .get(name)
+                        .is_some_and(CharacterProfile::has_saved_choices))
                 && !character_candidates
                     .iter()
                     .any(|n: &String| n.eq_ignore_ascii_case(name))
@@ -1917,7 +1942,7 @@ impl Workspace {
             .hidden_characters
             .retain(|hidden| !hidden.eq_ignore_ascii_case(name));
         let new_profile = !progress.characters.contains_key(name);
-        pass_gate_choices(&mut progress, name, false);
+        release_gate_choices(&mut progress, Some(name));
         progress.picked_characters.insert(name.to_owned());
         progress.waiting_for_character = false;
         let pick_ts = self.log_now_ms().max(1);
@@ -2326,7 +2351,7 @@ impl Workspace {
             );
             progress.hidden_characters.remove(&name);
             let session_mark = run.latest_session_ts_ms.max(1);
-            pass_gate_choices(&mut progress, &name, false);
+            release_gate_choices(&mut progress, Some(&name));
             activate_character_profile(&mut progress, &name, Some(session_mark));
             name
         } else {
@@ -2366,7 +2391,7 @@ impl Workspace {
             progress.poeninja_links.remove(&target_key);
         }
         if char_key != "_default" {
-            pass_gate_choices(&mut progress, &target_key, false);
+            release_gate_choices(&mut progress, Some(&target_key));
         }
         progress
             .linked_characters
@@ -3308,6 +3333,11 @@ fn prepare_profile_edit(progress: &mut ProgressState, journal: &SharedJournal, c
         align_profile(progress, Some(char_key));
         if assumed && let Some(profile) = progress.characters.get_mut(char_key) {
             profile.detected_in_journal_ms = journal.events.first().map(|e| e.ts_ms);
+            progress
+                .choices_from_gate
+                .get_or_insert_with(|| GateHolder {
+                    name: char_key.to_owned(),
+                });
         }
     }
 }
@@ -3344,54 +3374,55 @@ fn owns_first_choices(progress: &ProgressState, name: &str) -> bool {
             || progress.manual_level_override.is_some())
 }
 
-fn pass_gate_choices(progress: &mut ProgressState, name: &str, provisional: bool) -> bool {
-    if provisional
-        && progress
-            .choices_from_gate
-            .as_ref()
-            .is_some_and(|gate| gate.name.eq_ignore_ascii_case(name))
-    {
-        return false;
-    }
-    let Some(gate) = progress.choices_from_gate.take() else {
-        return false;
+fn release_gate_choices(progress: &mut ProgressState, target: Option<&str>) {
+    let Some(GateHolder { name: holder }) = progress.choices_from_gate.clone() else {
+        return;
     };
-    if gate.name.eq_ignore_ascii_case(name)
-        || owns_first_choices(progress, name)
-        || progress
-            .characters
-            .get(name)
-            .is_some_and(CharacterProfile::has_saved_choices)
-    {
-        return true;
+    let remove = target.is_none() || reducer::is_hidden_character(progress, &holder);
+    let same = target.is_some_and(|name| name.eq_ignore_ascii_case(&holder));
+    if remove || same {
+        progress.choices_from_gate = None;
     }
-    return_gate_choices(progress, gate);
-    true
-}
-
-fn return_gate_choices(progress: &mut ProgressState, gate: CharacterProfile) {
-    if progress.pinned_character.as_deref() == Some(&gate.name) {
+    if same
+        || !remove
+            && progress
+                .pinned_character
+                .as_ref()
+                .is_some_and(|pin| pin != &holder)
+    {
+        return;
+    }
+    if target.is_some_and(|name| {
+        owns_first_choices(progress, name)
+            || progress
+                .characters
+                .get(name)
+                .is_some_and(CharacterProfile::has_saved_choices)
+    }) {
+        return;
+    }
+    if progress.pinned_character.is_some() {
         align_profile(progress, None);
     }
-    if let Some(holder) = progress.characters.get_mut(&gate.name) {
-        if holder.selected_build_id == gate.selected_build_id {
-            holder.selected_build_id = None;
-            holder
+    if let Some(profile) = progress.characters.get_mut(&holder) {
+        if !remove {
+            progress
+                .selected_build_id
+                .clone_from(&profile.selected_build_id);
+            progress
                 .ticked_step_ids
-                .retain(|id| !gate.ticked_step_ids.contains(id));
+                .clone_from(&profile.ticked_step_ids);
+            return;
         }
-        if holder.atlas_counts == gate.atlas_counts {
-            holder.atlas_counts.clear();
-        }
-        if holder.atlas_overrides == gate.atlas_overrides {
-            holder.atlas_overrides.clear();
-        }
-        if holder.manual_level_set_ms == gate.manual_level_set_ms {
-            holder.manual_level_override = None;
-            holder.manual_level_set_ms = None;
-        }
+        let choices = profile.clone();
+        profile.selected_build_id = None;
+        profile.ticked_step_ids.clear();
+        profile.atlas_counts.clear();
+        profile.atlas_overrides.clear();
+        profile.manual_level_override = None;
+        profile.manual_level_set_ms = None;
+        load_profile_choices(progress, choices);
     }
-    load_profile_choices(progress, gate);
 }
 
 fn load_profile_choices(progress: &mut ProgressState, profile: CharacterProfile) {

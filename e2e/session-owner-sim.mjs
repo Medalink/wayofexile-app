@@ -201,6 +201,7 @@ function makeWorkspaceDirs(root) {
 }
 
 const stories = [
+  "weekMainAlt", "weekThree", "weekHardcore", "weekParty", "weekInstall", "weekAbandon", "weekEarlyMaps", "weekEarlyParty", "weekOneOff", "weekReturn",
   "silentSwitch", "otherWhois", "quietMaps", "closedPick", "latePick", "twoNamed",
   "newLeague", "riverParty", "replace", "cut", "gap", "released", "alias",
   "hiddenPick", "staleParty", "parallelAtlas", "points", "solo", "duo", "gate",
@@ -313,7 +314,161 @@ function play(seed, group) {
     log.at(-1).pick = { tsMs: time + delay * 1000 - offset, name: who.name };
     log.at(-1).view = truth(who);
   }
-  if (["bonusReturn", "sideQuest", "helpActOne", "trialRoute", "townShopping"].includes(group)) {
+  if (group.startsWith("week")) {
+    roster.length = 0;
+    const unlisted = group === "weekEarlyParty" || group === "weekOneOff";
+    const early = group === "weekEarlyMaps" || unlisted;
+    const three = group === "weekThree";
+    const hardcore = group === "weekHardcore";
+    const returning = group === "weekReturn";
+    const fresh = group === "weekInstall" || returning;
+    const other = hero("Alder", 38);
+    if (early) {
+      a.level = progress.characters.Valen.level = unlisted ? randInt(rng, 44, 58) : randInt(rng, 49, 59);
+      guest.level = 65;
+      delete progress.characters.Kira;
+    } else if (three) {
+      a.level = progress.characters.Valen.level = 10;
+      b.level = progress.characters.Kira.level = 24;
+      progress.characters.Alder = profile(other);
+    } else if (fresh) {
+      progress.characters = {};
+      progress.pinnedCharacter = null;
+      progress.tickedStepIds = [];
+    } else if (hardcore || group === "weekAbandon") {
+      delete progress.characters.Kira;
+    }
+    let current = a;
+    const length = randInt(rng, 10, 30);
+    for (let i = 0; i < length; i++) {
+      const stage = i % 4;
+      const place = (id, level) => line("area", { areaId: id, level, seed: randInt(rng, 1, 1e7) });
+      const next = who => {
+        if (log.length) log.at(-1).end = true;
+        if (!roster.includes(who)) roster.push(who);
+        player = who;
+        map = null;
+        named.clear();
+        time += randInt(rng, 2, 8) * HOUR;
+        line("session_start", {}, 0);
+        line("patch", { version: "0.5.5h" }, 1);
+        line("focus", { focused: true }, 1);
+        line("filter", { id: "Amber" }, 2);
+        area(CHARACTER_SELECT, 18);
+      };
+      let expected;
+      if (returning) {
+        const alt = stage === 1;
+        next(alt ? b : a);
+        if (alt) {
+          place("G3_town", 44);
+          place("G3_2_1", 35);
+          level();
+          place("G3_3", 36);
+          if (i === 1) choose(b);
+          place("G3_5", 37);
+          if (i === 1) level();
+        } else {
+          place("HideoutFelled", 65);
+          place("MapRustbowl", 75);
+          if (!i || i === 2) level();
+          else if (!stage) die();
+          place("MapBackwash", 76);
+          if (!i) level();
+          place("HideoutFelled", 65);
+        }
+        expected = player.name;
+      } else if (early) {
+        next(a);
+        if (i === 0) {
+          place("G4_1_1", 52);
+          level();
+        } else {
+          place("HideoutFelled", 65);
+          place("MapLowA", 65);
+          if (unlisted) {
+            const member = group === "weekOneOff" ? hero("Guest" + i, 65) : guest;
+            if (stage !== 0) die(member);
+            if (stage === 1) {
+              level(member);
+              member.level++;
+            }
+            if (stage === 3) die();
+          } else if (stage === 1) {
+            if (i > 1) level();
+            die();
+          }
+          if (stage === 2) place("MapBackwash", 65);
+          place("HideoutFelled", 65);
+        }
+        expected = a.name;
+      } else if (three) {
+        const [who, id, lvl] = [[a, "G1_12", 11], [other, "G3_5", 36], [b, "G2_4_1", 22], [other, "G3_town", 44]][stage];
+        next(who);
+        place(id, lvl);
+        if (!stage) die();
+        expected = who.name;
+      } else if (hardcore) {
+        if (stage === 1) current = hero("Sapling" + i, 1);
+        next(current);
+        place(stage === 1 || stage === 2 ? FIRST_AREA : i === 0 ? "MapRustbowl" : "G1_3", i === 0 ? 75 : 1);
+        if (stage === 2) {
+          level();
+          area("G1_2");
+          level();
+        } else if (!stage) die();
+        expected = stage === 1 ? null : current.name;
+      } else if (fresh && i < 4) {
+        next(i === 2 ? n : a);
+        if (i === 2) {
+          area(FIRST_AREA);
+          level();
+          area("G1_2");
+          level();
+          expected = n.name;
+        } else {
+          nextMap();
+          if (i === 1) {
+            level();
+            area(pick(rng, MAP_AREAS.filter(([id]) => id !== areaId))[0]);
+            level();
+          } else if (i === 3) level();
+          expected = i ? a.name : null;
+        }
+      } else if (group === "weekAbandon") {
+        next(stage === 1 ? hero("Sprout" + i, 1) : a);
+        if (stage === 1) {
+          area(FIRST_AREA);
+          if (i % 8 === 1) {
+            level();
+            expected = player.name;
+          } else expected = null;
+        } else {
+          place(["MapRustbowl", "", "HideoutFelled", "G_Endgame_Town"][stage], 65);
+          if (!stage) die();
+          expected = a.name;
+        }
+      } else {
+        const who = group === "weekMainAlt" && stage === 1 ? b : a;
+        next(who);
+        if (who === b) place("G3_2_1", 35);
+        else if (stage === 3) place("HideoutFelled", 65);
+        else nextMap();
+        if (group === "weekParty") {
+          line("presence", { name: guest.name, joined: true });
+          level(guest);
+          die(guest);
+          line("presence", { name: guest.name, joined: false });
+        }
+        if (stage < 2) die();
+        expected = who.name;
+      }
+      passive(i % CHAR_PASSIVES.length);
+      line("closing");
+      log.at(-1).expectOwner = expected;
+      if (returning && player === a) log.at(-1).provisional = a.name;
+    }
+  } else if (["bonusReturn", "sideQuest", "helpActOne", "trialRoute", "townShopping"].includes(group)) {
     start(a, "MapRustbowl");
     die();
     start(a, "HideoutFelled", true);
@@ -380,7 +535,7 @@ function play(seed, group) {
     level();
     area("MapBackwash");
     level();
-    log.at(-1).named = true;
+    log.at(-1).provisional = a.name;
   } else if (group.startsWith("party")) {
     guest.level = 87;
     if (group === "partyStored" || group === "partyPin") progress.characters.Moss = { name: guest.name, level: 87 };
@@ -458,7 +613,7 @@ function play(seed, group) {
     area("MapSteamingSprings");
     level();
     log.at(-1).unclearHistory = amount;
-    log.at(-1).named = true;
+    log.at(-1).provisional = a.name;
   } else if (group === "restore") {
     progress.hiddenCharacters = [b.name];
     start(b, "G3_2_1");
@@ -732,7 +887,10 @@ async function feed(cli, scenario, dir, mode, stats, failures) {
       if (mode === "line") {
         if (step.text.includes('area "G1_1"')) newStart = true;
         if (step.text.includes('area "Map') || step.text.includes('area "G3_')) newStart = false;
-        if (known && !newStart) {
+        if (step.provisional && (snap.activeCharacter !== step.provisional || snap.run.characterConfidence !== "assumed")) failures.add(i + " provisional identity");
+        const noMapOwner = scenario.group === "hiddenPick" && progress.characters.Kira.level < 60 && snap.run.areaId?.startsWith("Map");
+        if (noMapOwner && snap.run.mapsCompleted) failures.add(i + " low character has a map");
+        if (known && !newStart && !noMapOwner) {
           eligible = true;
           if (!snap.characterLoaded) {
             unexpected = true;
@@ -787,7 +945,9 @@ async function feed(cli, scenario, dir, mode, stats, failures) {
         snap = await ipc.call("app_state");
       }
       if (step.ticks && JSON.stringify(snap.progress.tickedStepIds) !== JSON.stringify(step.ticks)) failures.add("wrong profile edits");
-      if (step.pick) {
+      if (step.pick && scenario.group === "weekReturn") {
+        snap = await selectAt(ipc, progressPath, step.pick);
+      } else if (step.pick) {
         const saved = JSON.parse(fs.readFileSync(progressPath, "utf8"));
         if (step.firstPick) (saved.characterPicks ??= []).push(step.firstPick);
         (saved.characterPicks ??= []).push(step.pick);
@@ -816,12 +976,129 @@ async function feed(cli, scenario, dir, mode, stats, failures) {
   }
 }
 
+async function selectAt(ipc, file, { name, tsMs }) {
+  await ipc.call("select_character", { name });
+  const saved = JSON.parse(fs.readFileSync(file, "utf8"));
+  saved.characterPicks.at(-1).tsMs = saved.selectedCharacterSessionMs = tsMs;
+  for (const profile of Object.values(saved.characters)) {
+    if (profile.lastSeenMs > tsMs) profile.lastSeenMs = tsMs;
+  }
+  fs.writeFileSync(file, JSON.stringify(saved));
+  return ipc.call("app_state");
+}
+
+async function* weekSessions(ipc, dir, log) {
+  let lines = "";
+  for (const step of log) {
+    lines += step.text;
+    if (!step.end && !step.pick) continue;
+    fs.appendFileSync(dir.clientTxt, lines);
+    lines = "";
+    let snap = await ipc.call("ingest_now");
+    if (step.pick) snap = await selectAt(ipc, path.join(dir.out, "progress.json"), step.pick);
+    if (step.end) yield [step, snap];
+  }
+}
+
+async function compareWeek(cli, scenario, root, stats, failures) {
+  const dir = makeWorkspaceDirs(root);
+  fs.writeFileSync(path.join(dir.out, "progress.json"), JSON.stringify(scenario.progress));
+  const snapshots = [];
+  const ipc = new IpcClient(cli, dir.out);
+  try {
+    for await (const [step, snap] of weekSessions(ipc, dir, scenario.log)) {
+      stats.sessions++;
+      if (step.provisional && snap.run.characterConfidence !== "assumed") failures.add("main lost provisional status");
+      if (snap.activeCharacter !== step.expectOwner) failures.add("session " + stats.sessions + " expected " + step.expectOwner + " saw " + snap.activeCharacter);
+      if (step.expectOwner && (scenario.group !== "weekInstall" || snapshots.length >= 2)) {
+        stats.knownSessions++;
+        if (!snap.characterLoaded) stats.knownGates++;
+      }
+      if (step.expectOwner === null && snap.progress.tickedStepIds.length) failures.add("picker shows old ticks");
+      if (["weekParty", "weekEarlyParty", "weekOneOff"].includes(scenario.group) && snap.run.deathLog.length !== step.truth.deaths) failures.add("party death");
+      snapshots.push(normalizeSnapshotForCompare(snap));
+    }
+  } finally {
+    await ipc.close();
+  }
+  let count = 0;
+  for (const [i, step] of scenario.log.entries()) {
+    if (!step.end) continue;
+    fs.rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+    const cold = await feed(cli, { ...scenario, log: scenario.log.slice(0, i + 1) }, makeWorkspaceDirs(root), "batch", stats, failures);
+    const diff = differences(snapshots[count++], cold);
+    if (diff.length) failures.add("session " + count + " vs full " + diff.slice(0, 3).join(", "));
+  }
+}
+
 function statsRow() {
   const category = () => ({ count: 0, wrong: 0, seconds: 0, fields: {} });
   return { knownGates: 0, knownSessions: 0, total: 0, failed: 0, named: 0, confirmedNamed: 0, uncertainAtlasErrors: 0, sessions: 0, questions: 0, questionsInArea: 0, partySessions: 0, partyQuestions: 0, confirmed: category(), assumed: category(), none: category() };
 }
 
-async function runPool({ cli, seeds, jobs, onlyGroup, tmpRoot }) {
+async function weekTotals(cli, scenario, root) {
+  const dir = makeWorkspaceDirs(root);
+  const file = path.join(dir.out, "progress.json");
+  fs.writeFileSync(file, JSON.stringify(scenario.progress));
+  const ipc = new IpcClient(cli, dir.out);
+  try {
+    let final;
+    const owners = [];
+    for await (const [step, snap] of weekSessions(ipc, dir, scenario.log)) {
+      final = snap;
+      owners.push({ expected: step.expectOwner, shown: snap.activeCharacter });
+    }
+    const saved = fs.readFileSync(file);
+    const totals = [];
+    for (const { name } of scenario.totals) {
+      fs.writeFileSync(file, saved);
+      const view = final.activeCharacter === name ? final : await ipc.call("select_character", { name });
+      if (view.activeCharacter !== name) throw new Error("Cannot inspect " + name);
+      totals.push(measure(view));
+    }
+    return { totals, owners };
+  } finally {
+    await ipc.close();
+  }
+}
+
+async function compareBeta(cli, beta, scenario, root, stats, failures) {
+  const before = await weekTotals(beta, scenario, path.join(root, "before"));
+  const after = await weekTotals(cli, scenario, path.join(root, "after"));
+  stats.compared ??= { characters: 0, sessions: 0, owners: [0, 0], seconds: [0, 0], maps: [0, 0], deaths: [0, 0], passives: [0, 0] };
+  for (const [i, { expected, shown }] of after.owners.entries()) {
+    stats.compared.sessions++;
+    const old = before.owners[i].shown;
+    if (old !== expected) stats.compared.owners[0]++;
+    if (shown !== expected) stats.compared.owners[1]++;
+    if (shown !== expected && old === expected) {
+      failures.add("session " + (i + 1) + " expected " + expected + " saw " + shown);
+      (stats.exceptions ??= []).push([scenario.seed, i + 1, "owner", old, shown]);
+    }
+  }
+  for (const [i, played] of scenario.totals.entries()) {
+    stats.compared.characters++;
+    const error = result => ({
+      seconds: Math.abs(result.secs - played.secs),
+      maps: Math.abs(result.maps.length - played.maps.length),
+      deaths: Math.abs(result.deaths - played.deaths),
+      passives: result.passives.filter(id => !played.passives.includes(id)).length
+        + played.passives.filter(id => !result.passives.includes(id)).length,
+    });
+    const old = error(before.totals[i]), current = error(after.totals[i]);
+    for (const field of Object.keys(old)) {
+      stats.compared[field][0] += old[field];
+      stats.compared[field][1] += current[field];
+      if (current[field] > old[field]) {
+        failures.add(played.name + " " + field + " error " + old[field] + " -> " + current[field]);
+        (stats.exceptions ??= []).push([scenario.seed, played.name, field, old[field], current[field]]);
+      }
+    }
+  }
+}
+
+async function runPool({ cli, seeds, jobs, onlyGroup, tmpRoot, beta }) {
+  const groups = beta ? stories.filter(name => name.startsWith("week")) : stories;
   if (onlyGroup && !stories.includes(onlyGroup)) throw new Error("Unknown group " + onlyGroup);
   const byGroup = new Map();
   const distinct = new Set();
@@ -829,7 +1106,7 @@ async function runPool({ cli, seeds, jobs, onlyGroup, tmpRoot }) {
   async function worker() {
     while (cursor < seeds.length) {
       const seed = seeds[cursor++];
-      const group = onlyGroup ?? stories[seed % stories.length];
+      const group = onlyGroup ?? groups[seed % groups.length];
       const scenario = play(seed, group);
       distinct.add(createHash("sha256").update(scenario.log.map(x => x.text).join("")).digest("hex"));
       const root = path.join(tmpRoot, String(seed));
@@ -838,7 +1115,16 @@ async function runPool({ cli, seeds, jobs, onlyGroup, tmpRoot }) {
       const stats = byGroup.get(group);
       stats.total++;
       let reference;
-      for (const mode of ["batch", "line", "halves"]) {
+      if (group.startsWith("week")) {
+        try {
+          if (beta) await compareBeta(cli, beta, scenario, root, stats, failures);
+          else await compareWeek(cli, scenario, root, stats, failures);
+        } catch (err) {
+          failures.add(err.message);
+        } finally {
+          fs.rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+        }
+      } else for (const mode of ["batch", "line", "halves"]) {
         const dir = makeWorkspaceDirs(root);
         try {
           const out = await feed(cli, scenario, dir, mode, stats, failures);
@@ -901,8 +1187,9 @@ export async function cFindings2Checks({ root, cli, check, expectEqual, expectTr
   const skill = (id) => ["passive_alloc", { id, name: "Attribute" }];
   const opening = ["session_start"];
   const areaLevels = { G1_town: 15, G1_12: 11, G2_13: 22, MapBackwash: 65, MapRustbowl: 75, HideoutFelled: 1, CharacterSelect: 1 };
-  const case43 = (label, progress, run) => check("C-FINDINGS-5 " + label, async () => {
-    const dir = mk("fit-" + label.split(" ")[0]);
+  let fixture = 0;
+  const withLog = (suite) => (label, progress, run) => check(suite + " " + label, async () => {
+    const dir = mk("fit-" + ++fixture);
     writeFixture(path.dirname(dir.out), () => "");
     const saved = path.join(dir.out, "progress.json");
     fs.writeFileSync(saved, JSON.stringify(progress));
@@ -924,12 +1211,406 @@ export async function cFindings2Checks({ root, cli, check, expectEqual, expectTr
       await ipc.call("set_manual_level", { level: 90 });
       return build.id;
     };
+    const pickAt = name => selectAt(ipc, saved, { name, tsMs: Math.floor(at / 1000) * 1000 + 1000 - new Date(at).getTimezoneOffset() * MINUTE });
+    const replay = async () => {
+      const full = mk("fit-" + ++fixture);
+      writeFixture(path.dirname(full.out), () => "");
+      fs.copyFileSync(saved, path.join(full.out, "progress.json"));
+      fs.copyFileSync(dir.clientTxt, full.clientTxt);
+      const cold = new IpcClient(cli, full.out);
+      try {
+        return await cold.call("ingest_now");
+      } finally {
+        await cold.close();
+      }
+    };
     try {
-      await run({ feed, pick, edits, ipc, jump: ms => { at += ms; }, disk: () => JSON.parse(fs.readFileSync(saved, "utf8")) });
+      await run({ feed, pick, pickAt, replay, edits, ipc, jump: ms => { at += ms; }, disk: () => JSON.parse(fs.readFileSync(saved, "utf8")) });
     } finally {
       await ipc.close();
     }
   });
+  const case44 = withLog("C-FINDINGS-6");
+  const savedAlt = "AltExile";
+  const named = (name, level, saved = true) => ({ name, level, tickedStepIds: saved ? ["skill-0"] : [] });
+  const stored = (...profiles) => ({
+    pinnedCharacter: profiles[0].name, tickedStepIds: profiles[0].tickedStepIds,
+    characters: Object.fromEntries(profiles.map(p => [p.name, p])),
+  });
+  const closing = ["closing"];
+  const town = "G_Endgame_Town";
+  const home = "HideoutFelled";
+  const bank = FIRST_AREA;
+  const enter = (areaId, level) => ["area", { areaId, level }];
+  for (const started of [false, true]) await case44("everyday 0 " + (started ? "levelled" : "unnamed"), stored(named("Dorvane", 90)), async ({ feed }) => {
+    await feed(opening, mapA, slain("Dorvane"), closing, opening, mapB, closing);
+    await feed(opening, CHARACTER_SELECT, bank, ...(started ? [xp("Fenwisp", 2)] : []), closing);
+    const hideout = await feed(opening, CHARACTER_SELECT, enter(home, 65), skill("attributes24"), closing);
+    expectEqual("hideout after abandoned start", [hideout.activeCharacter, hideout.run.allocatedPassiveIds], ["Dorvane", ["attributes24"]]);
+    await feed(opening, home, ["chat", { channel: "@", sender: "Brakkel", text: "trade" }], ["presence", { name: "Brakkel", joined: true }], ["presence", { name: "Brakkel", joined: false }], ["passive_unalloc", { id: "attributes23", name: "Attribute" }], skill("attributes25"), closing);
+    const end = await feed(opening, enter(town, 65), closing);
+    expectEqual("endgame town stays on main", [end.activeCharacter, end.run.allocatedPassiveIds], ["Dorvane", ["attributes24", "attributes25"]]);
+  });
+  await case44("everyday 1 friend", stored(named("Marrowind", 52, false)), async ({ feed }) => {
+    await feed(opening, "G4_1_1", xp("Marrowind", 53), opening, "G4_1_1", xp("Marrowind", 54));
+    const s = await feed(opening, CHARACTER_SELECT, "G1_town", "G1_2", xp("Ozrick", 3), "G1_3", xp("Ozrick", 4), slain("Ozrick"), "G1_town", closing);
+    expectEqual("provisional is not uploadable", [s.activeCharacter, s.run.characterConfidence], ["Ozrick", "assumed"]);
+  });
+  await case44("everyday 2 mid-season", {}, async ({ feed }) => {
+    const s = await feed(opening, mapA, mapB, skill("attributes28"), opening, "MapSteamingSprings", xp("Tessmoor", 84), mapA, xp("Tessmoor", 85), skill("attributes29"), opening, mapB, slain("Orlinde"), opening, bank, xp("Pimlet", 2), "G1_town", "G1_2", xp("Pimlet", 3), opening, mapA, opening, "G1_4", xp("Pimlet", 4), opening, mapB, ["presence", { name: "Tessmoor", joined: true }], xp("Tessmoor", 86));
+    expectEqual("no maps for level four", [s.run.mapsCompleted, s.activeCharacter], [0, null]);
+    const mainSession = await feed(opening, mapA, slain("Orlinde"));
+    expectEqual("offer the death name", [mainSession.characterLoaded, mainSession.characterCandidates[0]], [false, "Orlinde"]);
+  });
+  await case44("everyday 3 closest level", stored(named("Arvenne", 10), named("Bosklin", 24), named("Cindra", 38)), async ({ feed }) => {
+    await feed(opening, "G1_4", slain("Arvenne"));
+    const s = await feed(opening, CHARACTER_SELECT, enter("G3_town", 44), enter("G3_5", 36), enter("G3_town", 44), closing);
+    expectEqual("quiet Act 3", s.activeCharacter, "Cindra");
+    expectEqual("quiet Act 2", (await feed(opening, enter("G2_4_1", 22))).activeCharacter, "Bosklin");
+  });
+  await case44("everyday 4 assumed death", stored(named("Marrowind", 22, false)), async ({ feed }) => {
+    await feed(opening, enter("G2_5_1", 23), xp("Marrowind", 23), opening, home, opening, home, opening, home);
+    const s = await feed(opening, CHARACTER_SELECT, enter("G2_town", 32), enter("G2_5_1", 23), slain("Marrowind"), enter("G2_town", 32), enter("G2_5_1", 23), ["reward", { name: "Marrowind", bonus: "+10% to Cold Resistance"}], closing);
+    expectEqual("shown name keeps its death", [s.activeCharacter, s.run.characterConfidence, s.run.deathLog.length], ["Marrowind", "assumed", 1]);
+  });
+  await case44("everyday 5 repeat riverbank", stored(named("Halvardson", 42)), async ({ feed }) => {
+    await feed(opening, "G3_3", slain("Halvardson"), CHARACTER_SELECT, bank, skill("attributes1"), closing);
+    const s = await feed(opening, CHARACTER_SELECT, bank, xp("Halvardotter", 2), "G1_town", "G1_2", xp("Halvardotter", 3));
+    expectEqual("first bank was not orphaned", [s.activeCharacter, s.run.allocatedPassiveIds], ["Halvardotter", ["attributes1"]]);
+  });
+  await case44("everyday 6 gate choices", stored(named("Halvard", 50)), async ({ feed }) => {
+    const s = await feed(opening, "G3_3", slain("Halvard"), opening, CHARACTER_SELECT, bank, xp("Halvardson", 2), "G1_2", xp("Halvardson", 3), slain("Halvardson"), opening, CHARACTER_SELECT, bank);
+    expectEqual("picker hides previous ticks", [s.characterLoaded, s.progress.tickedStepIds], [false, []]);
+  });
+  const altSession = ["G3_town", enter("G3_2_1", 35), xp(savedAlt, 36), skill("melee11"), enter("G3_3", 36), xp(savedAlt, 37), slain(savedAlt)];
+  const mainSession = [opening, mapA, xp(main, 91), mapB, xp(main, 92)];
+  await case44("1 main keeps choices and time", {}, async ({ feed, edits, ipc, pick, disk, jump }) => {
+    jump(24 * HOUR - 20 * MINUTE);
+    await feed(opening, home, mapA, skill("attributes1"), mapB, home);
+    const id = await edits("skill-0", "item-0");
+    await feed(...mainSession);
+    await ipc.call("tick_step", { stepId: "skill-1", on: true });
+    await feed(CHARACTER_SELECT, ...altSession);
+    const firstPick = await pick(savedAlt);
+    expectEqual("picked alt owns named events", [firstPick.activeCharacter, firstPick.run.allocatedPassiveIds, firstPick.run.deathLog.length], [savedAlt, ["melee11"], 1]);
+    const p = disk().characters;
+    expectEqual("both profiles retain current choices", [p[main]?.selectedBuildId, p[savedAlt]?.selectedBuildId, p[main]?.tickedStepIds, p[savedAlt]?.tickedStepIds], [id, id, ["skill-0", "item-0", "skill-1"], ["skill-0", "item-0", "skill-1"]]);
+    const s = await pick(main);
+    expectEqual("first evening stayed on main", s.run.allocatedPassiveIds, ["attributes1"]);
+  });
+  const laterAlt = [opening, "G3_town", enter("G3_3", 36), skill("melee12"), xp(savedAlt, 38), enter("G3_4", 37), xp(savedAlt, 39), slain(savedAlt)];
+  await case44("2 beta profile", stored(named(main, 93), { ...named(savedAlt, 37), detectedInJournalMs: Date.now(), tickedStepIds: ["skill-4"] }), async ({ feed }) => {
+    const s = await feed(opening, mapA, mapB, ...mainSession, CHARACTER_SELECT, ...altSession, opening, mapA, xp(main, 93), ...laterAlt);
+    expectEqual("saved alt has both sessions", [s.activeCharacter, s.run.level, s.run.deathLog.length, s.run.allocatedPassiveIds], [savedAlt, 39, 2, ["melee11", "melee12"]]);
+  });
+  await case44("3 edit before party evidence", {}, async ({ feed, edits, ipc }) => {
+    const id = await edits("skill-0", "item-0");
+    await feed(opening, mapB, xp(buddy, 88), mapA, xp(buddy, 89));
+    await ipc.call("tick_step", { stepId: "skill-1", on: true });
+    await ipc.call("tick_step", { stepId: "item-0", on: false });
+    await ipc.call("set_manual_level", { level: 91 });
+    const s = await feed(["presence", { name: buddy, joined: true }]);
+    expectEqual("latest choices return", [s.progress.selectedBuildId, s.progress.tickedStepIds, s.progress.manualLevelOverride], [id, ["skill-0", "skill-1"], 91]);
+  });
+  await case44("4 stored alt offered first", stored(named(main, 93), named(savedAlt, 37, false)), async ({ feed }) => {
+    const s = await feed(opening, home, mapA, xp(main, 94), home, ...laterAlt);
+    expectEqual("stored alt offered", s.characterCandidates[0], savedAlt);
+  });
+  await case44("4 click named stretch", known(90), async ({ feed, pick, jump }) => {
+    jump(24 * HOUR - 9 * MINUTE);
+    await feed(CHARACTER_SELECT, ...altSession);
+    const s = await pick(savedAlt);
+    expectEqual("claim named stretch", [s.activeCharacter, s.run.level, s.run.allocatedPassiveIds, s.run.deathLog.length], [savedAlt, 37, ["melee11"], 1]);
+  });
+  await case44("5 provisional across sessions", {}, async ({ feed }) => {
+    const s = await feed(opening, home, mapB, xp(buddy, 88), mapA, xp(buddy, 89));
+    expectEqual("upload stays closed", s.run.characterConfidence, "assumed");
+    const next = await feed(opening, mapB, xp(buddy, 90));
+    expectEqual("same name next session stays assumed", next.run.characterConfidence, "assumed");
+  });
+
+  await case44("intervening name blocks proof", {}, async ({ feed }) => {
+    await feed(opening, mapA, xp(main, 83), mapB, xp(main, 84));
+    const s = await feed(opening, mapA, slain(buddy), slain(main), xp(main, 85), mapB, xp(main, 86));
+    expectEqual("other death blocks proof for the session", s.run.characterConfidence, "assumed");
+    const again = await feed(opening, mapB, xp(main, 87));
+    expectEqual("later uninterrupted level stays assumed", again.run.characterConfidence, "assumed");
+  });
+  await case44("edit first log-only name", {}, async ({ feed, ipc }) => {
+    await feed(opening, mapB, xp(main, 88), mapA, xp(main, 89));
+    const edited = await ipc.call("tick_step", { stepId: "skill-0", on: true });
+    expectEqual("tick alone cannot confirm proof", edited.run.characterConfidence, "assumed");
+    expectEqual("save only the holder", edited.progress.choicesFromGate, { name: main });
+  });
+  await case44("first levels across sessions", {}, async ({ feed }) => {
+    const s = await feed(opening, mapA, xp(main, 83), opening, mapB, xp(main, 84));
+    expectEqual("uninterrupted levels in separate sessions", s.run.characterConfidence, "assumed");
+  });
+  await case44("low nameless map", known(36), async ({ feed, pick }) => {
+    const s = await feed(opening, mapA, closing);
+    expectEqual("map stays unassigned", s.activeCharacter, null);
+    expectEqual("no quiet map for level 36", (await pick(main)).run.mapRuns.length, 0);
+  });
+  await case44("maps then riverbank without character select", known(73, 89), async ({ feed, pick }) => {
+    await feed(opening, home, xp(main, 73));
+    const s = await feed(opening, home, mapA, home, mapB, home, bank, xp(alt, 2), "G1_2", xp(alt, 3), slain(alt), closing);
+    expectEqual("riverbank keeps the new character", [s.activeCharacter, s.run.level, s.run.deathLog.length, s.run.mapRuns.length], [alt, 3, 1, 0]);
+    const prior = await pick(main);
+    expectEqual("maps remain on the earlier character", [prior.run.mapRuns.length, prior.run.deathLog.length], [2, 0]);
+  });
+  await case44("five quiet maps stay with the last player", known(89, 73), async ({ feed, pick }) => {
+    await feed(opening, "MapSteamingSprings", xp(main, 89));
+    const quiet = await feed(opening, home, ...[mapA, mapB, "MapSteamingSprings", mapA, mapB].map(id => enter(id, 75)), closing);
+    expectEqual("quiet maps between confirmed sessions", [quiet.activeCharacter, quiet.run.characterConfidence], [main, "assumed"]);
+    const s = await feed(opening, mapA, slain(main));
+    expectEqual("five unclear maps on level 89", [s.run.mapRuns.length, s.run.unclearHistory.maps], [7, 5]);
+    expectEqual("no maps on closer level 73", (await pick(alt)).run.mapRuns.length, 0);
+  });
+  await case44("endgame town keeps the most recent eligible character", known(89, 73), async ({ feed }) => {
+    await feed(opening, mapA, xp(main, 89));
+    const s = await feed(opening, enter(town, 65), closing);
+    expectEqual("town after level 89", [s.activeCharacter, s.run.characterConfidence], [main, "assumed"]);
+  });
+
+  const case42 = withLog("C-FINDINGS-4");
+  await case42("play 0 two clicks in a map", known(90, 40), async ({ feed, pick, jump }) => {
+    jump(24 * HOUR - 6 * MINUTE);
+    await feed(opening, mapB, slain(main));
+    await pick(alt);
+    const back = await pick(main);
+    expectEqual("last click wins", [back.activeCharacter, back.run.characterConfidence], [main, "confirmed"]);
+    jump(10 * MINUTE);
+    const s = await feed(skill("attributes2"), mapA);
+    expectEqual("later play belongs to main", [s.activeCharacter, s.run.allocatedPassiveIds], [main, ["attributes2"]]);
+  });
+  for (const state of ["unknown", "stored", "hidden", "first"]) {
+    const p = state === "first" ? {} : known(90);
+    if (state === "stored") p.characters[buddy] = named(buddy, 87, false);
+    if (state === "hidden") p.hiddenCharacters = [buddy];
+    await case42("play 1 party without join " + state, p, async ({ feed, pick, jump }) => {
+      jump(24 * HOUR - 16 * MINUTE);
+      await feed(opening, mapA, closing);
+      const s = await feed(opening, home, mapB, slain(buddy), skill("attributes3"), xp(buddy, 88), "MapSteamingSprings", slain(buddy), mapA, mapB);
+      if (state !== "first") expectEqual("quiet party evening", [s.activeCharacter, s.run.characterConfidence, s.run.allocatedPassiveIds], [main, "assumed", ["attributes3"]]);
+      else expectTrue("unproven friend", s.run.characterConfidence !== "confirmed");
+      await pick(main);
+      jump(4 * MINUTE);
+      const later = await feed(slain(buddy));
+      expectEqual("party death after a pick", [later.activeCharacter, later.run.deathLog.length], [main, 0]);
+    });
+  }
+  for (const bankStart of [true, false]) await case42("upload 0 choices before " + (bankStart ? "a start" : "two deaths"), {}, async ({ feed, edits, pick }) => {
+    await feed(opening, bankStart ? bank : mapA);
+    const id = await edits("skill-0", "item-0");
+    if (bankStart) await feed(xp(main, 2), "G1_2", xp(main, 3));
+    else await feed(slain(main), "MapSteamingSprings", slain(main));
+    const s = await pick(main);
+    expectEqual("keep pre-name build and ticks", [s.progress.selectedBuildId, s.progress.tickedStepIds], [id, ["skill-0", "item-0"]]);
+  });
+
+  const case45 = withLog("C-FINDINGS-7");
+  const startup = [opening, ["patch", { version: "0.5.5h" }], ["focus", { focused: true }], CHARACTER_SELECT];
+  const sen = "Sennerit";
+  const low = seed => ["area", { areaId: "MapLowA", level: 65, seed }];
+  const mercenary = level => ["level_up", { name: sen, className: "Mercenary", level }];
+  const actFour = [...startup, enter("G4_1_1", 52), mercenary(58), skill("attributes1"), enter("G4_1_2", 53), closing];
+  await case45("0 first five map sessions", stored(named(sen, 57)), async ({ feed }) => {
+    await feed(...actFour);
+    const first = await feed(...startup, home, low(1), skill("attributes2"), mercenary(59), slain(sen), low(2), home, closing);
+    const quiet = await feed(...startup, home, low(3), skill("attributes3"), low(4), home, closing);
+    await feed(...startup, home, low(5), mercenary(60), skill("attributes4"), home, closing);
+    const end = await feed(...startup, home, low(6), skill("attributes5"), home, closing);
+    expectEqual("named and quiet maps at 59", [first.activeCharacter, first.run.characterConfidence, quiet.activeCharacter, quiet.run.characterConfidence], [sen, "confirmed", sen, "assumed"]);
+    expectEqual("all maps, death and passives", [end.run.mapRuns.length, end.run.deathLog.length, end.run.allocatedPassiveIds], [6, 1, [1, 2, 3, 4, 5].map(i => "attributes" + i)]);
+  });
+  await case45("0 live click at 59", stored(named(sen, 57)), async ({ feed, pick, jump }) => {
+    jump(24 * HOUR - 20 * MINUTE);
+    await feed(...actFour, ...startup, home, enter(mapA, 65), skill("attributes2"), mercenary(59), slain(sen), enter(mapB, 65));
+    const s = await pick(sen);
+    expectEqual("live character owns both maps", [s.run.characterConfidence, s.run.level, s.run.mapRuns.length, s.run.deathLog.length], ["confirmed", 59, 2, 1]);
+  });
+  await case45("0 known death beats a higher level", known(90, 36), async ({ feed }) => {
+    const s = await feed(opening, mapA, slain(alt));
+    expectEqual("named player owns the map", [s.activeCharacter, s.run.deathLog.length, s.run.mapRuns.length], [alt, 1, 1]);
+  });
+  await case45("0 nameless fallback and unknown name", known(45, 44), async ({ feed }) => {
+    const quiet = await feed(...startup, mapA, closing);
+    expectEqual("level 45 is enough for quiet play", [quiet.activeCharacter, quiet.run.characterConfidence], [main, "assumed"]);
+    const stranger = await feed(...startup, mapB, slain(buddy));
+    expectEqual("offer the unknown name", [stranger.activeCharacter, stranger.characterCandidates[0]], [main, buddy]);
+  });
+  await case45("0 explicit pick in a nameless map below 45", known(44), async ({ feed, pick, jump }) => {
+    jump(24 * HOUR - 10 * MINUTE);
+    const before = await feed(...startup, mapA, skill("attributes2"));
+    expectEqual("no automatic fallback below 45", before.activeCharacter, null);
+    const chosen = await pick(main);
+    expectEqual("the player can claim the map", [chosen.activeCharacter, chosen.run.characterConfidence, chosen.run.mapRuns.length, chosen.run.allocatedPassiveIds], [main, "confirmed", 1, ["attributes2"]]);
+  });
+  await case45("1 a friend levels again", {}, async ({ feed }) => {
+    const friend = level => ["level_up", { name: "Brakkel", className: "Warrior", level }];
+    await feed(...startup, home, mapB, friend(88), skill("attributes1"), mapA, friend(89), home, closing);
+    await feed(...startup, home, "MapSteamingSprings", skill("attributes2"), home, closing);
+    const third = await feed(...startup, home, mapB, friend(90), skill("attributes3"), home, closing);
+    const last = await feed(...startup, home, mapB, xp("Dorvane", 91), slain("Dorvane"), home, closing);
+    expectEqual("repeated levels cannot open uploads", [third.run.characterConfidence, last.characterCandidates[0]], ["assumed", "Dorvane"]);
+  });
+  await case45("2 process lines before select", stored(named("Dorvane", 90), named("Pelliko", 35)), async ({ feed }) => {
+    await feed(...startup, mapA, slain("Dorvane"), closing);
+    const s = await feed(...startup, home, closing);
+    expectEqual("both openings follow the chosen owner", [s.activeCharacter, s.run.stats.totalActiveSecs, s.run.unclearHistory.seconds], ["Dorvane", 660, 300]);
+  });
+  await case45("3 a copy leaves manual level and Atlas on the main", {}, async ({ feed, edits, ipc, jump, pick, disk }) => {
+    jump(24 * HOUR - 20 * MINUTE);
+    await feed(opening, home, mapA, skill("attributes1"), mapB, home);
+    const id = await edits("skill-0", "item-0");
+    await ipc.call("set_atlas", { treeId: "Generic", delta: 6 });
+    await feed(opening, mapA, xp("Dorvane", 91), mapB, xp("Dorvane", 92));
+    await ipc.call("tick_step", { stepId: "skill-1", on: true });
+    await feed(CHARACTER_SELECT, "G3_town", enter("G3_2_1", 35), xp("Pelliko", 36), skill("melee11"), enter("G3_3", 36), xp("Pelliko", 37), slain("Pelliko"));
+    const s = await pick("Pelliko");
+    const { Dorvane: a, Pelliko: b } = disk().characters;
+    expectEqual("only build and ticks copied", [s.run.level, b.selectedBuildId, b.tickedStepIds, b.manualLevelOverride ?? null, b.atlasOverrides?.Generic ?? null], [37, id, ["skill-0", "item-0", "skill-1"], null, null]);
+    expectEqual("main keeps both corrections", [a.manualLevelOverride, a.atlasOverrides.Generic], [90, 6]);
+  });
+
+  const case46 = withLog("C-FINDINGS-8");
+  const brakkel = "Brakkel";
+  const warrior = level => ["level_up", { name: brakkel, className: "Warrior", level }];
+  const seen = joined => ["presence", { name: brakkel, joined }];
+  const map65 = id => enter(id, 65);
+  const springs = "MapSteamingSprings";
+  for (const variant of ["unlisted", "joined", "left", "one-off", "pick friend"]) {
+    await case46("0 party below 60 " + variant, stored(named(sen, 57)), async ({ feed, jump, pick }) => {
+      jump(24 * HOUR - 44 * MINUTE);
+      await feed(...startup, enter("G4_1_1", 52), mercenary(58), skill("attributes1"), closing);
+      const party = await feed(...startup, home, map65(mapA), skill("attributes2"), ...(variant === "joined" ? [seen(true)] : []),
+        slain(brakkel), map65(mapB), warrior(66), home, closing);
+      const quiet = await feed(...startup, home, map65(mapA), skill("attributes3"), ...(variant === "left" ? [seen(false)] : []), home, closing);
+      expectTrue("party session retained", quiet.run.allocatedPassiveIds.includes("attributes2"));
+      if (variant !== "left") expectEqual("owner and suggestion", [party.activeCharacter, party.run.characterConfidence, party.characterCandidates.includes(brakkel)], [sen, "assumed", variant !== "joined"]);
+      const running = await feed(...startup, home, map65(mapA), skill("attributes4"), slain(brakkel), map65(mapB));
+      if (variant === "pick friend") {
+        expectEqual("explicit friend pick", (await pick(brakkel)).run.characterConfidence, "confirmed");
+        jump(12 * MINUTE);
+        const returned = await feed(seen(true));
+        expectEqual("join excludes the picked friend", [returned.activeCharacter, returned.run.deathLog.length], [sen, 0]);
+        return;
+      }
+      expectEqual("no gate before the pick", running.activeCharacter, sen);
+      if (variant === "one-off") {
+        await feed(mercenary(59), closing);
+        const next = await feed(...startup, home, map65(springs), slain("Quillon"), skill("attributes5"));
+        expectEqual("one-off name", [next.activeCharacter, next.run.allocatedPassiveIds.length, next.run.deathLog.length], [sen, 5, 0]);
+        return;
+      }
+      await pick(sen);
+      jump(12 * MINUTE);
+      await feed(skill("attributes5"), slain(brakkel), closing);
+      const next = await feed(...startup, home, map65(springs), warrior(67), skill("armour6"));
+      expectEqual("all six passives, no party death", [next.activeCharacter, next.run.characterConfidence, next.run.allocatedPassiveIds.length, next.run.deathLog.length], [sen, "assumed", 6, 0]);
+    });
+  }
+  for (const proof of ["pick", "death", "level"]) {
+    await case46("0 level 44 map by " + proof, stored(named(sen, 44)), async ({ feed, jump, pick }) => {
+      jump(24 * HOUR - 11 * MINUTE);
+      await feed(...startup, home, mapA, skill("attributes1"));
+      if (proof === "pick") await pick(sen);
+      else await feed(proof === "death" ? slain(sen) : mercenary(44));
+      jump(8 * MINUTE);
+      const s = await feed(closing, ...startup, home, mapB, skill("attributes2"));
+      expectEqual("next quiet map", [s.activeCharacter, s.run.characterConfidence, s.run.allocatedPassiveIds.length], [sen, "assumed", 2]);
+    });
+  }
+  await case46("0 proven mapper does not raise the bar", stored(named(sen, 44), named(main, 57)), async ({ feed }) => {
+    await feed(...startup, home, mapA, slain(sen), closing);
+    await feed(...startup, enter("G4_1_1", 52), xp(main, 58), closing);
+    const s = await feed(...startup, home, mapB, slain(brakkel));
+    expectEqual("most recent eligible player", s.activeCharacter, main);
+  });
+  for (const choices of [false, true]) {
+    await case46("1 pick the main after a provisional friend " + choices, {}, async ({ feed, jump, pick, edits }) => {
+      jump(24 * HOUR - 23 * MINUTE);
+      if (choices) await edits("skill-0");
+      const first = await feed(...startup, home, enter(mapB, 76), warrior(88), skill("attributes1"), mapA, warrior(89), home, closing);
+      expectEqual("first proof", [first.activeCharacter, first.run.characterConfidence], [brakkel, "assumed"]);
+      await feed(...startup, home, mapA, skill("attributes2"));
+      await pick("Dorvane");
+      jump(6 * MINUTE);
+      await feed(skill("attributes3"), closing);
+      const third = await feed(...startup, home, enter(springs, 77), warrior(90), skill("armour6"), home, closing);
+      const quiet = await feed(...startup, home, enter(springs, 77), skill("warcries3"));
+      expectEqual("friend stays provisional after levelling", [third.activeCharacter, third.run.characterConfidence], [brakkel, "assumed"]);
+      expectEqual("quiet session stays assumed", [quiet.activeCharacter, quiet.run.characterConfidence], [brakkel, "assumed"]);
+    });
+  }
+  for (const choices of [false, true]) {
+    for (const confirm of [false, true]) {
+      await case46("3 return to main " + (choices ? "with edits " : "without edits ") + (confirm ? "picked" : "unpicked"), {}, async ({ feed, edits, jump, pickAt, replay }) => {
+        jump(-4 * 24 * HOUR);
+        const player = "Dorvane", second = "Pelliko";
+        const level = (name, level) => ["level_up", { name, level, className: name === player ? "Ranger" : "Witch" }];
+        const open = [opening, CHARACTER_SELECT];
+        const map = [...open, home, mapA];
+        const backwash = enter(mapB, 76);
+        const initial = await feed(...map, level(player, 91), skill("attributes1"), backwash, level(player, 92), home, closing);
+        expectEqual("main inferred", [initial.activeCharacter, initial.run.characterConfidence], [player, "assumed"]);
+        const build = choices && await edits("skill-0", "item-0");
+        jump(20 * HOUR);
+        await feed(...open, enter("G3_town", 44), enter("G3_2_1", 35), level(second, 36), skill("melee11"), enter("G3_3", 36));
+        await pickAt(second);
+        const alt = await feed(enter("G3_5", 37), level(second, 37), closing);
+        expectEqual("picked alt owns its lines", [alt.activeCharacter, alt.run.characterConfidence, alt.run.allocatedPassiveIds], [second, "confirmed", ["melee11"]]);
+        expectEqual("alt owns the opening in Act 3", alt.run.stats.totalActiveSecs, 540);
+        jump(20 * HOUR);
+        const named = await feed(...map, level(player, 93), skill("attributes2"), backwash);
+        expectEqual("main returns without a click", [named.activeCharacter, named.run.characterConfidence], [player, "assumed"]);
+        if (confirm) expectEqual("click confirms main", (await pickAt(player)).run.characterConfidence, "confirmed");
+        await feed(home, closing);
+        jump(20 * HOUR);
+        const quiet = await feed(...map, skill("attributes3"), backwash, home, closing);
+        expectEqual("quiet maps stay on main", [quiet.activeCharacter, quiet.run.characterConfidence], [player, "assumed"]);
+        jump(20 * HOUR);
+        const died = await feed(...map, slain(player), backwash, closing);
+        for (const [mode, s] of [["incremental", died], ["full", await replay()]]) {
+          expectEqual(mode + " main owns its maps and death", [s.activeCharacter, s.run.characterConfidence, s.run.deathLog.length, s.run.allocatedPassiveIds, s.run.mapRuns.length],
+            [player, confirm ? "confirmed" : "assumed", 1, ["attributes1", "attributes2", "attributes3"], 8]);
+          if (choices) expectEqual(mode + " saved build and ticks", [s.progress.selectedBuildId, s.progress.tickedStepIds], [build, ["skill-0", "item-0"]]);
+        }
+      });
+    }
+  }
+  await case46("3 another Riverbank start cannot confirm the main", {}, async ({ feed, edits }) => {
+    await feed(...startup, mapA, xp(main, 91), mapB, xp(main, 92), closing);
+    await edits("skill-0");
+    await feed(...startup, bank, xp(fresh, 2), "G1_2", xp(fresh, 3), closing);
+    const s = await feed(...startup, mapA, slain(main));
+    expectEqual("main stays assumed", [s.activeCharacter, s.run.characterConfidence, s.run.deathLog.length], [main, "assumed", 1]);
+  });
+  for (const mode of ["offered", "typed", "other name"]) {
+    await case46("2 earlier maps " + mode, {}, async ({ feed, jump, pick }) => {
+      jump(24 * HOUR - 45 * MINUTE);
+      const pim = level => xp("Pimlet", level);
+      await feed(...startup, bank, pim(2), skill("melee11"), "G1_town", "G1_2", pim(3), "G1_3", pim(4), closing);
+      const quiet = await feed(...startup, home, mapA, skill("attributes1"), ...(mode === "other name" ? [slain(brakkel)] : []), enter(mapB, 76), home, closing);
+      expectEqual("low alt never owns these maps", quiet.activeCharacter, null);
+      if (mode === "typed") await feed(...startup, home, mapA, skill("attributes2"), home, closing);
+      await feed(...startup, home, mapA, skill("attributes3"), ...(mode === "typed" ? [] : [slain("Orlinde")]), enter(mapB, 76),
+        ...(mode === "typed" ? [] : [["level_up", { name: "Orlinde", className: "Sorceress", level: 93 }]]));
+      await pick("Orlinde");
+      jump(21 * MINUTE);
+      const s = await feed(skill("armour6"));
+      const prior = mode === "typed" ? ["attributes1", "attributes2"] : mode === "offered" ? ["attributes1"] : [];
+      expectEqual("credit unowned history and prefix", [s.activeCharacter, s.run.allocatedPassiveIds, s.run.deathLog.length], ["Orlinde", [...prior, "attributes3", "armour6"], mode === "typed" ? 0 : 1]);
+      expectTrue("unclear map history", s.run.unclearHistory.passives >= prior.length + 1);
+    });
+  }
+  await case46("2 own line recovers quiet maps", known(44), async ({ feed }) => {
+    await feed(...startup, home, mapA, skill("attributes1"), closing);
+    const s = await feed(...startup, home, mapB, slain(main));
+    expectEqual("first own map line is proof", [s.run.unclearHistory.passives, s.run.mapRuns.length], [1, 2]);
+  });
+
+  const case43 = withLog("C-FINDINGS-5");
   await case43("0a missed bonus", known(45), async ({ feed }) => {
     const snap = await feed(opening, CHARACTER_SELECT, "G3_town", "G1_town", "G1_12", ["reward", { name: main, bonus: "+30 to Spirit" }], skill("attributes1"), "G1_town");
     expectEqual("bonus area owner", [snap.activeCharacter, snap.run.allocatedPassiveIds], [main, ["attributes1"]]);
@@ -991,8 +1672,8 @@ export async function cFindings2Checks({ root, cli, check, expectEqual, expectTr
     }
     if (mode === "removed") await ipc.call("remove_character", { name: buddy });
     const s = mode === "pick" ? await pick(main) : await feed(opening, mapA, xp(main, 91), mapB, xp(main, 92));
-    expectEqual("gate choices travel with first history", [s.progress.selectedBuildId, s.progress.tickedStepIds, s.progress.manualLevelOverride, s.run.unclearHistory.passives], [id, ["skill-0", "item-0"], 90, 3]);
-    expectTrue("no duplicate choices", !disk().characters[buddy]?.selectedBuildId);
+    expectEqual("gate choices travel with first history", [s.progress.selectedBuildId, s.progress.tickedStepIds, s.progress.manualLevelOverride, s.run.unclearHistory.passives], [id, ["skill-0", "item-0"], mode === "pick" ? null : 90, mode === "pick" ? 0 : 3]);
+    expectEqual("only an explicit pick leaves the holder intact", Boolean(disk().characters[buddy]?.selectedBuildId), mode === "pick");
   });
   await case43("4-chain new start ends provisional ownership", {}, async ({ feed, pick, edits, disk }) => {
     await evening(feed, 1);
@@ -1024,7 +1705,7 @@ export async function cFindings2Checks({ root, cli, check, expectEqual, expectTr
         [now - 160000, "level_up", { name: "Ember", level: 81, className: "Witch" }],
       ]);
       const start = await ipc.call("ingest_now");
-      expectEqual("two levels in different areas prove Ember", start.run.characterConfidence, "confirmed");
+      expectEqual("first proof is provisional", start.run.characterConfidence, "assumed");
       await ipc.call("select_character", { name: "Gale" });
       const later = Date.now() + 5000;
       writeLines(dir, [[later, "death", { name: "Ember" }]]);
@@ -1064,7 +1745,7 @@ export async function cFindings2Checks({ root, cli, check, expectEqual, expectTr
           if (i) writeLines(dir, [[base + 3000, "area", { areaId, level: 76 }]]);
           writeLines(dir, [[base + (2 + 2 * i) * 1000, "level_up", { name: "Valen", className: "Witch", level: 90 + i }]]);
           const snap = await ipc.call("ingest_now");
-          if (i) expectEqual("confirmed", snap.run.characterConfidence, "confirmed");
+          if (i) expectEqual("first proof stays assumed", snap.run.characterConfidence, "assumed");
           for (const [k, value] of Object.entries(expected)) expectEqual(k, snap.progress[k], value);
         }
       } finally {
@@ -1519,6 +2200,7 @@ async function main() {
       seed: { type: "string", default: "1" },
       jobs: { type: "string", default: String(Math.min(8, os.cpus().length)) },
       cli: { type: "string" },
+      beta: { type: "string" },
       group: { type: "string" },
       cases: { type: "boolean", default: false },
       "no-shrink": { type: "boolean", default: false },
@@ -1556,15 +2238,18 @@ async function main() {
       await cFindings2Checks({ root: tmpRoot, cli, check, expectEqual, expectTrue });
     }
     const seeds = runs > 0 ? Array.from({ length: runs }, (_, i) => baseSeed + i) : [];
-    const res = await runPool({ cli, seeds, jobs, onlyGroup: values.group, tmpRoot });
+    const res = await runPool({ cli, seeds, jobs, onlyGroup: values.group, tmpRoot, beta: values.beta });
     const elapsed = Math.round(performance.now() - started);
     console.log("sim", res.total, "logs", res.distinct, "distinct", res.failed, "failed", elapsed, "ms");
     for (const [name, row] of [...res.byGroup].sort()) console.log(name, JSON.stringify(row));
+    process.exitCode = (res.failed || caseFailed) ? 1 : 0;
+    if (values.beta) return;
+    const weeks = [...res.byGroup].filter(([name]) => name.startsWith("week")).map(([, row]) => row);
+    console.log("weeks", weeks.reduce((n, row) => n + row.total, 0), "sessions compared", weeks.reduce((n, row) => n + row.sessions, 0));
     const rows = [...res.byGroup.values()];
     const sum = key => rows.reduce((total, row) => total + row[key], 0);
     console.log("gates with known character outside a new start", sum("knownGates"), "of", sum("knownSessions"));
     if (sum("partySessions")) console.log("interruptions per 100 party sessions", (100 * sum("partyQuestions") / sum("partySessions")).toFixed(2));
-    process.exitCode = (res.failed || caseFailed) ? 1 : 0;
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

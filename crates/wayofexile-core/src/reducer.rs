@@ -12,7 +12,7 @@ use crate::model::{
 };
 use crate::session_owner::{
     self, CHARACTER_SELECT_AREA, FIRST_CAMPAIGN_AREA, PAST_ACT_ONE_LEVEL, ResolveInput,
-    STALE_TAIL_MS, SessionOwner, area_matches, is_campaign_area_id, is_session_boundary,
+    STALE_TAIL_MS, SessionOwner, area_matches, is_campaign_area_id,
 };
 
 const MAX_RECENT_LINES: usize = 60;
@@ -662,8 +662,12 @@ impl<'a> Machine<'a> {
             self.apply(event);
         }
         if let Some(until) = session.until_ms.or_else(|| {
-            events.get(session.end_idx)
-                .filter(|e| matches!(&e.kind, LogEventKind::AreaEntered { area_id, .. } if area_id == CHARACTER_SELECT_AREA))
+            events
+                .get(session.end_idx)
+                .filter(|e| {
+                    matches!(&e.kind, LogEventKind::AreaEntered { area_id, .. }
+                    if matches!(area_id.as_str(), CHARACTER_SELECT_AREA | FIRST_CAMPAIGN_AREA))
+                })
                 .map(|e| e.ts_ms)
         }) {
             self.advance(until);
@@ -698,12 +702,7 @@ impl<'a> Machine<'a> {
 
     fn apply(&mut self, event: &LogEvent) {
         self.any_event = true;
-        if is_session_boundary(event) {
-            self.prev_ts = Some(event.ts_ms);
-            self.last_ts = self.last_ts.max(event.ts_ms);
-        } else {
-            self.advance(event.ts_ms);
-        }
+        self.advance(event.ts_ms);
         let (recent_kind, recent_text) = describe(&event.kind);
         let mut show_recent = !matches!(
             event.kind,
@@ -1554,9 +1553,18 @@ pub fn resolve_sessions_for_progress(
             continue;
         }
         let key = name.to_ascii_lowercase();
-        if profile
-            .detected_in_journal_ms
-            .is_some_and(|at| events.first().is_some_and(|first| first.ts_ms <= at))
+        if progress
+            .choices_from_gate
+            .as_ref()
+            .is_some_and(|gate| gate.name == *name)
+            || profile
+                .detected_in_journal_ms
+                .is_some_and(|at| events.first().is_some_and(|first| first.ts_ms <= at))
+                && (!profile.has_saved_choices()
+                    || progress
+                        .character_picks
+                        .iter()
+                        .any(|p| p.name.eq_ignore_ascii_case(name)))
         {
             continue;
         }
@@ -2529,7 +2537,7 @@ pub fn discovered_characters(
 ) -> Vec<CharacterProfile> {
     let mut found: BTreeMap<String, CharacterProfile> = BTreeMap::new();
     for session in sessions {
-        if session.confidence != CharacterConfidence::Confirmed {
+        if session.confidence != CharacterConfidence::Confirmed && !session.provisional {
             continue;
         }
         let Some(owner) = &session.owner else {

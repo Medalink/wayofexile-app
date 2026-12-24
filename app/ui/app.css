@@ -843,7 +843,7 @@ html[data-surface="overlay"], html[data-surface="overlay"] body { background: tr
   inset-block: 0;
   box-sizing: border-box;
   background: repeating-linear-gradient(-45deg, rgba(255, 51, 102, 0.45) 0 4px, rgba(255, 51, 102, 0.25) 4px 8px);
-  border-inline-start: 2px solid #ff5c85;
+  box-shadow: inset 2px 0 #ff5c85;
   pointer-events: none;
 }
 .pw-xprisk-band[data-mode="slice"]::after {
@@ -851,7 +851,7 @@ html[data-surface="overlay"], html[data-surface="overlay"] body { background: tr
   position: absolute;
   inset-block: 0;
   inset-inline-end: 0;
-  inline-size: 2px;
+  inline-size: min(2px, 100%);
   background: repeating-linear-gradient(to bottom, rgba(255, 224, 224, 0.78) 0 2px, transparent 2px 4px);
 }
 .pw-xprisk-band[data-mode="caliper"] {

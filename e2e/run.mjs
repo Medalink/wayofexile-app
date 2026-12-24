@@ -2826,6 +2826,7 @@ async function appLane(ctx, lane) {
       await view("journey");
       const baseMs = Date.now() + 10_000;
       const mapLog = logWriter();
+      mapLog.at(baseMs - 1000, `: ${CHARACTER} (${CLASS}) is now level 60`);
       mapLog.at(baseMs, `Generating level 75 area "MapRustbowl" with seed 771122`);
       mapLog.at(baseMs + 30_000, `Generating level 65 area "ExpeditionSubArea_Cavern" with seed 990011`);
       mapLog.at(baseMs + 45_000, `Generating level 75 area "MapRustbowl" with seed 771122`);
@@ -2838,11 +2839,11 @@ async function appLane(ctx, lane) {
       expectTrue("active map row is T14 Backwash", (await app.evaluate(text("#jx-maps-list li:first-child"))).includes("T14") && (await app.evaluate(text("#jx-maps-list li:first-child"))).includes("Backwash"));
       const rustRow = await app.evaluate(text("#jx-maps-list li:nth-child(2)"));
       expectTrue(`completed Rustbowl shows T11, 2 portals, 1 death, 1m 30s (saw ${rustRow})`, rustRow.includes("T11") && rustRow.includes("Rustbowl") && rustRow.includes("2 portals") && rustRow.includes("1 death") && rustRow.includes("1m 30s"));
-      expectTrue(`completed Rustbowl shows -7.65K XP (saw ${rustRow})`, rustRow.includes("-7.65K XP"));
+      expectTrue(`completed Rustbowl shows -1.44M XP (saw ${rustRow})`, rustRow.includes("-1.44M XP"));
       expectEqual("Journey hero XP lost badge is visible", await app.evaluate(`document.getElementById("jx-xp-lost").hidden`), false);
-      expectEqual("Journey hero XP lost badge shows -7.65K XP", await app.evaluate(text("#jx-xp-lost")), "-7.65K XP");
+      expectEqual("Journey hero XP lost badge shows -1.44M XP", await app.evaluate(text("#jx-xp-lost")), "-1.44M XP");
       expectTrue("Journey hero XP lost badge tooltip marks estimate", (await app.evaluate(`document.getElementById("jx-xp-lost").title`)).includes("Est."));
-      expectEqual("bottom Pace popover shows -7.65K (-10%)", await app.evaluate(text("#sb-pace-xplost")), "-7.65K (-10%)");
+      expectEqual("bottom Pace popover shows -1.44M (-10%)", await app.evaluate(text("#sb-pace-xplost")), "-1.44M (-10%)");
       expectEqual("Atlas section opens on map entry", await app.evaluate(`document.getElementById("jx-atlas").hidden`), false);
       await app.evaluate(`document.getElementById("jx-maps").scrollIntoView({ block: "center" })`);
       await shot("journey-maps");
@@ -2862,22 +2863,22 @@ async function appLane(ctx, lane) {
           clientHeight: cell.clientHeight,
         };
       })()`);
-      expectTrue(`timeline Time cell for level 15 shows death XP loss (saw ${JSON.stringify(timeCell)})`, timeCell && timeCell.level === "15" && timeCell.text.includes("-7.65K"));
+      expectTrue(`timeline Time cell for level 60 shows death XP loss (saw ${JSON.stringify(timeCell)})`, timeCell && timeCell.level === "60" && timeCell.text.includes("-1.44M"));
       expectTrue(`timeline Time cell tooltip marks estimate (saw ${JSON.stringify(timeCell)})`, timeCell && timeCell.title.includes("Est."));
       expectTrue(`timeline Time cell does not overflow horizontally (saw ${JSON.stringify(timeCell)})`, timeCell && timeCell.scrollWidth <= timeCell.clientWidth + 1);
       expectTrue(`timeline Time cell does not overflow vertically (saw ${JSON.stringify(timeCell)})`, timeCell && timeCell.scrollHeight <= timeCell.clientHeight + 1);
       await app.evaluate(`document.querySelector('#jx-tape [data-lane="time"] .jx-when[data-kind="now"]')?.scrollIntoView({ block: "end", inline: "center" })`);
       await shot("journey-timeline-xplost");
       await view("stats");
-      await app.until(`${text("#rs-maps-table")}.includes("Rustbowl") && ${text("#rs-kpis")}.includes("-7.65K XP")`, "Stats endgame view shows map runs, XP lost, XP at risk, and deadliest area", 8000);
+      await app.until(`${text("#rs-maps-table")}.includes("Rustbowl") && ${text("#rs-kpis")}.includes("-1.44M XP")`, "Stats endgame view shows map runs, XP lost, XP at risk, and deadliest area", 8000);
       expectTrue("Stats endgame deadliest zone shows Rustbowl", (await app.evaluate(text("#rs-kpis"))).includes("Rustbowl"));
       await shot("stats-endgame");
       await view("overlay");
       await setOverlayVisible(true);
-      const mapOverlay = await readyOverlay(app, 15);
+      const mapOverlay = await readyOverlay(app, 60);
       try {
         await mapOverlay.until(`document.querySelector('#hud [data-widget="xp"] .pw-xp-lost') !== null`, "overlay XP widget shows .pw-xp-lost after map death", 8000);
-        expectEqual("overlay XP widget shows -7.65K lost", await mapOverlay.evaluate(text('#hud [data-widget="xp"] .pw-xp-lost')), "· -7.65K lost");
+        expectEqual("overlay XP widget shows -1.44M lost", await mapOverlay.evaluate(text('#hud [data-widget="xp"] .pw-xp-lost')), "· -1.44M lost");
         await mapOverlay.until(`!document.querySelector('#hud [data-widget="xprisk"]').hidden`, "xprisk overlay shows outside edit mode during endgame map", 8000);
         const riskInfo = await mapOverlay.evaluate(`(() => {
           const root = document.querySelector('#hud [data-widget="xprisk"]');
@@ -2902,7 +2903,7 @@ async function appLane(ctx, lane) {
         expectEqual("xprisk live band uses slice mode with border-box", [riskInfo.mode, riskInfo.boxSizing], ["slice", "border-box"]);
         expectTrue(`xprisk band borders stay inside computed width (${riskInfo.bandRectWidth} vs ${(riskInfo.trackWidth * riskInfo.width / 100).toFixed(2)})`, Math.abs(riskInfo.bandRectWidth - (riskInfo.trackWidth * riskInfo.width / 100)) <= 1);
         expectTrue(`xprisk right edge marks estimate with quiet dashed line (saw ${riskInfo.afterBg})`, riskInfo.afterBg.includes("repeating-linear-gradient"));
-        expectTrue(`xprisk overlay does not claim full -7.65K XP when bar is under 10% (saw ${riskInfo.tag})`, !riskInfo.tag.includes("-7.65K XP"));
+        expectTrue(`xprisk overlay does not claim full -1.44M XP when bar is under 10% (saw ${riskInfo.tag})`, !riskInfo.tag.includes("-1.44M XP"));
         expectEqual("xprisk overlay stays outside screen centre during endgame map", await mapOverlay.evaluate(WIDGETS_IN_SCREEN_CENTRE), []);
         if (ctx.shots) await mapOverlay.screenshot(path.join(ctx.shots, "overlay-xprisk.png"));
         expectEqual("map death overlay problems", mapOverlay.problems, []);

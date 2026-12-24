@@ -3895,9 +3895,14 @@ function characterStatus() {
 
 function renderCharacters() {
   const hidden = new Set(snap.progress.hiddenCharacters.map(name => name.toLowerCase()));
-  const chars = [...snap.characters, ...snap.characterCandidates.map(name => ({
-    name, active: name === snap.activeCharacter, candidate: true, restore: hidden.has(name.toLowerCase()),
-  }))];
+  const roster = new Map(snap.characters.map(c => [c.name.toLowerCase(), c]));
+  const chars = snap.characterCandidates.map(name => {
+    const key = name.toLowerCase();
+    const entry = roster.get(key);
+    roster.delete(key);
+    return entry ?? { name, active: name === snap.activeCharacter, candidate: true, restore: hidden.has(key) };
+  });
+  chars.push(...roster.values());
   const loaded = Boolean(snap.characterLoaded);
   const waitingInOverview = !loaded;
   const holdStale = !loaded && snap.characters.length > 0;
