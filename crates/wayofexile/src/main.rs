@@ -5,6 +5,7 @@ use std::process::ExitCode;
 
 mod ipc;
 
+use wayofexile_core::advice::{AdviceLoadOptions, AdviceObjective, AdviceSection, PriceSnapshot};
 use wayofexile_core::discover::find_pob_runtime;
 use wayofexile_core::model::{PobCalcOptions, SettingsPatch};
 use wayofexile_core::{Error, Workspace, pob_calc, pob_worker};
@@ -19,6 +20,7 @@ const USAGE: &str = "usage:
   wayofexile export-vetting --out <dir>
   wayofexile pob-worker --runtime <dir> [--scratch <dir>]
   wayofexile pob-calc --xml <path> [--runtime <dir>] [--weapon-set <1|2|3>] [--skill-group <n>] [--boss <none|boss|pinnacle>] [--compare <item-txt-path>] [--json]
+  wayofexile pob-advise --xml <path> --section <passives|refunds|swaps|anoints|runes|supports> [--objective <damage|survival|balanced>] [--focus <1,8>] [--prices <file>] [--runtime <dir>] [--weapon-set <1|2|3>] [--boss <none|boss|pinnacle>] [--json]
   wayofexile ipc --out <dir>   (JSON lines on stdin/stdout for the browser dev host)
   wayofexile ipc --list";
 
@@ -94,6 +96,7 @@ fn run(args: &[String]) -> CliResult {
         "export-vetting" => export_vetting(rest),
         "pob-worker" => pob_worker_cmd(rest),
         "pob-calc" => pob_calc_cmd(rest),
+        "pob-advise" => pob_advise_cmd(rest),
         "ipc" => ipc::run(rest),
         other => Err(CliError::Usage(format!("unknown command {other}"))),
     }
@@ -400,17 +403,7 @@ fn pob_calc_cmd(args: &[String]) -> CliResult {
     let raw_build = std::fs::read_to_string(&xml_path)?;
     let xml = pob_calc::decode_build_input(&raw_build)?;
     let weapon_set = match flags.get("--weapon-set") {
-        Some(raw) => {
-            let parsed: u8 = raw
-                .parse()
-                .map_err(|_| CliError::Usage("--weapon-set must be 1, 2, or 3".to_owned()))?;
-            if !(1..=3).contains(&parsed) {
-                return Err(CliError::Usage(
-                    "--weapon-set must be 1, 2, or 3".to_owned(),
-                ));
-            }
-            Some(parsed)
-        }
+        Some(raw) => Some(parse_weapon_set(raw)?),
         None => None,
     };
     let skill_group = match flags.get("--skill-group") {
@@ -425,17 +418,7 @@ fn pob_calc_cmd(args: &[String]) -> CliResult {
         None => None,
     };
     let boss_mode = match flags.get("--boss") {
-        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
-            "none" | "" => "None".to_owned(),
-            "boss" => "Boss".to_owned(),
-            "pinnacle" => "Pinnacle".to_owned(),
-            "uber" => "Uber".to_owned(),
-            _ => {
-                return Err(CliError::Usage(
-                    "--boss must be none, boss, pinnacle, or uber".to_owned(),
-                ));
-            }
-        },
+        Some(raw) => parse_boss_mode(raw)?,
         None => String::new(),
     };
     let compare_text = match flags.get("--compare") {
@@ -463,5 +446,216 @@ fn pob_calc_cmd(args: &[String]) -> CliResult {
         }))
     } else {
         emit(&format_pob_calc_text(&output))
+    }
+}
+
+fn parse_weapon_set(raw: &str) -> Result<u8, CliError> {
+    let parsed: u8 = raw
+        .parse()
+        .map_err(|_| CliError::Usage("--weapon-set must be 1, 2, or 3".to_owned()))?;
+    if !(1..=3).contains(&parsed) {
+        return Err(CliError::Usage(
+            "--weapon-set must be 1, 2, or 3".to_owned(),
+        ));
+    }
+    Ok(parsed)
+}
+
+fn parse_boss_mode(raw: &str) -> Result<String, CliError> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "none" | "" => Ok("None".to_owned()),
+        "boss" => Ok("Boss".to_owned()),
+        "pinnacle" => Ok("Pinnacle".to_owned()),
+        "uber" => Ok("Uber".to_owned()),
+        _ => Err(CliError::Usage(
+            "--boss must be none, boss, pinnacle, or uber".to_owned(),
+        )),
+    }
+}
+
+fn parse_focus_skills(raw: &str) -> Result<Vec<usize>, CliError> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let idx = trimmed
+            .parse::<usize>()
+            .ok()
+            .filter(|val| *val >= 1)
+            .ok_or_else(|| {
+                CliError::Usage("--focus must be comma-separated positive integers".to_owned())
+            })?;
+        out.push(idx);
+    }
+    Ok(out)
+}
+
+fn format_pob_advise_text(output: &pob_worker::PobAdviceOutput) -> String {
+    let resp = &output.response;
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "PoB2 {} (tree {})  section={}  objective={}  focus={:?}",
+        resp.runtime_version,
+        if resp.tree_version.is_empty() {
+            "?"
+        } else {
+            &resp.tree_version
+        },
+        resp.section,
+        resp.objective.map_or("balanced", AdviceObjective::as_str),
+        resp.focus_skills,
+    ));
+    lines.push(format!(
+        "Timing: boot={}ms load={}ms advise={}ms maxChunk={}ms chunks={} calcs={}",
+        output.boot_ms,
+        output.load_ms,
+        output.total_ms,
+        output.max_chunk_ms,
+        output.chunks,
+        output.total_calcs,
+    ));
+    lines.push(format!(
+        "Baseline: {} {}  |  EHP: {}  |  Weakest max hit: {} ({})  |  Points avail: {}",
+        resp.baseline.dps_metric_label,
+        format_pob_num(resp.baseline.dps),
+        format_pob_num(resp.baseline.ehp),
+        resp.baseline.weakest,
+        format_pob_num(
+            wayofexile_core::advice::DamageType::parse(&resp.baseline.weakest).map_or(
+                resp.baseline.max_hits.physical,
+                |k| resp.baseline.max_hits.get(k)
+            )
+        ),
+        resp.points_available,
+    ));
+    if resp.rows.is_empty() {
+        lines.push("  (no qualifying rows)".to_owned());
+    } else {
+        for row in resp.rows.iter().take(20) {
+            let price = match (row.price_ex, row.price_note.as_deref()) {
+                (Some(ex), Some(note)) => format!(" [{ex:.1} ex, {note}]"),
+                (Some(ex), None) => format!(" [{ex:.1} ex]"),
+                (None, Some(note)) => format!(" [{note}]"),
+                (None, None) => String::new(),
+            };
+            lines.push(format!(
+                "  {:<36} DPS {:+6.2}%  EHP {:+6.2}%  WkHit {:+6.2}%  pts={}{price}",
+                row.title, row.dps_pct, row.ehp_pct, row.weakest_hit_pct, row.points,
+            ));
+        }
+    }
+    lines.join("\n")
+}
+
+fn pob_advise_cmd(args: &[String]) -> CliResult {
+    let mut json_out = false;
+    let mut slow = false;
+    let mut value_args = Vec::new();
+    for arg in args {
+        if arg == "--json" {
+            json_out = true;
+        } else if arg == "--slow" {
+            slow = true;
+        } else {
+            value_args.push(arg.clone());
+        }
+    }
+    let flags = parse_flags(
+        &value_args,
+        &[
+            "--xml",
+            "--section",
+            "--objective",
+            "--focus",
+            "--prices",
+            "--runtime",
+            "--weapon-set",
+            "--boss",
+        ],
+    )?;
+    let xml_path = absolute(&required(&flags, "--xml")?);
+    let section: AdviceSection = required(&flags, "--section")?
+        .parse()
+        .map_err(|err: Error| CliError::Usage(err.to_string()))?;
+    let objective: AdviceObjective = match flags.get("--objective") {
+        Some(raw) => raw
+            .parse()
+            .map_err(|err: Error| CliError::Usage(err.to_string()))?,
+        None => AdviceObjective::Balanced,
+    };
+    let focus_skills = match flags.get("--focus") {
+        Some(raw) => parse_focus_skills(raw)?,
+        None => Vec::new(),
+    };
+    let prices = match flags.get("--prices") {
+        Some(path) => match std::fs::read_to_string(absolute(path))
+            .map_err(|err| err.to_string())
+            .and_then(|text| {
+                serde_json::from_str::<PriceSnapshot>(&text).map_err(|err| err.to_string())
+            }) {
+            Ok(snapshot) => Some(snapshot),
+            Err(err) => {
+                report(&format!("Ignoring prices from {path}: {err}"));
+                None
+            }
+        },
+        None => None,
+    };
+    let runtime = match flags.get("--runtime") {
+        Some(dir) => absolute(dir),
+        None => find_pob_runtime(None).ok_or_else(|| {
+            CliError::Runtime("no PoB2 runtime found; pass --runtime <dir>".to_owned())
+        })?,
+    };
+    let weapon_set = match flags.get("--weapon-set") {
+        Some(raw) => Some(parse_weapon_set(raw)?),
+        None => None,
+    };
+    let boss_mode = match flags.get("--boss") {
+        Some(raw) => parse_boss_mode(raw)?,
+        None => String::new(),
+    };
+    let raw_build = std::fs::read_to_string(&xml_path)?;
+    let xml = pob_calc::decode_build_input(&raw_build)?;
+    let options = PobCalcOptions {
+        skill_group: None,
+        weapon_set,
+        boss_mode,
+    };
+    let advice_options = AdviceLoadOptions {
+        slow,
+        focus_skills,
+        ..AdviceLoadOptions::default()
+    };
+    let source = xml_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("cli");
+    let output = pob_worker::advise_once(
+        &runtime,
+        &pob_worker::PobAdviceRequest {
+            xml: &xml,
+            source,
+            options: &options,
+            advice_options: &advice_options,
+            section,
+            objective,
+            prices: prices.as_ref(),
+        },
+    )?;
+    if json_out {
+        emit_json(&serde_json::json!({
+            "bootMs": output.boot_ms,
+            "loadMs": output.load_ms,
+            "totalMs": output.total_ms,
+            "maxChunkMs": output.max_chunk_ms,
+            "chunks": output.chunks,
+            "totalCalcs": output.total_calcs,
+            "advice": output.response,
+        }))
+    } else {
+        emit(&format_pob_advise_text(&output))
     }
 }

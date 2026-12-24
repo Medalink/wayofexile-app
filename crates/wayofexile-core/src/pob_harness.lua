@@ -209,6 +209,7 @@ if launch and launch.promptMsg then
 end
 if launch then
 	launch.devMode = true
+	launch.main.disableDevAutoSave = true
 end
 runCallback("OnFrame")
 if launch and launch.promptMsg then
@@ -476,7 +477,7 @@ local function woex_build_summary(b, source)
 	local minionDps = woex_num(minionOut.CombinedDPS)
 	local combined = woex_combined_dps(out)
 	local fullDps = woex_num(out.FullDPS)
-	local dpsMetricLabel = fullDps > 0 and "Full DPS" or "Combined DPS"
+	local dpsMetricLabel = fullDps > 0 and "Full DPS" or (#_G.__woex_advisor.focus_names() > 0 and "Full DPS (unavailable)" or "Combined DPS")
 	local fireCap, missingFire = woex_resist_cap(out, "Fire")
 	local coldCap, missingCold = woex_resist_cap(out, "Cold")
 	local lightCap, missingLight = woex_resist_cap(out, "Lightning")
@@ -564,7 +565,15 @@ function __woex_load_build(reqJson)
 	if launch then
 		launch.promptMsg = nil
 	end
+	if _G.__woex_advisor and _G.__woex_advisor.begin_load then
+		_G.__woex_advisor.begin_load()
+	end
 	local ok, err = pcall(function()
+		for version in req.xml:gmatch('<Spec%s+[^>]-treeVersion%s*=%s*["\']([^"\']+)') do
+			if not treeVersions[version] then
+				error("PoB2 " .. tostring(launch.versionNumber) .. " does not know tree version " .. version .. ". Update PoB2.", 0)
+			end
+		end
 		launch.main:SetMode("BUILD", false, "WayOfExile", req.xml, true)
 		runCallback("OnFrame")
 		if launch and launch.promptMsg then
@@ -578,7 +587,17 @@ function __woex_load_build(reqJson)
 		if not b.targetVersion then
 			error("PoB2 build requires version conversion")
 		end
+		if not b.calcsTab or not b.calcsTab.miscCalculator then
+			error("PoB2 " .. tostring(launch.versionNumber) .. " could not initialize this build. Check the tree version or update PoB2.", 0)
+		end
 		local changed = false
+		if type(req.level) == "number" and req.level >= 1 and req.level <= 100 then
+			b.characterLevelAutoMode = false
+			b.characterLevel = req.level
+			b.controls.characterLevel:SetText(req.level)
+			b.configTab:BuildModList()
+			changed = true
+		end
 		if req.weaponSet and b.itemsTab and b.itemsTab.activeItemSet then
 			local maxSets = b.itemsTab.GetWeaponSetCount and b.itemsTab:GetWeaponSetCount() or 2
 			local targetSet = math.max(1, math.min(maxSets, tonumber(req.weaponSet) or 1))
@@ -620,16 +639,67 @@ function __woex_load_build(reqJson)
 			if launch and launch.promptMsg then
 				error(StripEscapes(launch.promptMsg))
 			end
+			changed = false
+		end
+		if _G.__woex_advisor and _G.__woex_advisor.apply_load_options then
+			if _G.__woex_advisor.apply_load_options(b, req) then
+				b.buildFlag = true
+				changed = true
+			end
+		end
+		if changed or b.buildFlag then
+			b.buildFlag = true
+			for _ = 1, 3 do
+				runCallback("OnFrame")
+				if not b.buildFlag then
+					break
+				end
+			end
+			if launch and launch.promptMsg then
+				error(StripEscapes(launch.promptMsg))
+			end
 		end
 	end)
 	if not ok then
+		if _G.__woex_advisor and _G.__woex_advisor.reset_cache then
+			_G.__woex_advisor.reset_cache()
+		end
 		return dkjson.encode({ ok = false, error = tostring(err) })
 	end
+	if _G.__woex_advisor and _G.__woex_advisor.mark_loaded then
+		_G.__woex_advisor.mark_loaded(req.buildToken)
+	end
 	local b = launch.main.modes["BUILD"]
+	local meta = _G.__woex_advisor and _G.__woex_advisor.get_meta and _G.__woex_advisor.get_meta(b) or nil
+	if meta then
+		local out = b.calcsTab.mainOutput
+		meta.allocatedNodes = setmetatable({}, { __jsontype = "object" })
+		for id, node in pairs(b.spec.allocNodes) do
+			meta.allocatedNodes[tostring(id)] = node.allocMode or 0
+		end
+		meta.warnings = {}
+		for _, line in ipairs(b.controls.warnings.lines) do
+			table.insert(meta.warnings, StripEscapes(line))
+		end
+		meta.requirements = { Str = out.ReqStr or 0, Dex = out.ReqDex or 0, Int = out.ReqInt or 0 }
+		for key, val in pairs(out) do
+			if key:find("RequirementsOn", 1, true) then meta.requirements[key] = val end
+		end
+		for _, req in ipairs(b.calcsTab.mainEnv.requirementsTable) do
+			if req.source == "Support Gems" then
+				for _, attr in ipairs({ "Str", "Dex", "Int" }) do
+					meta.requirements[attr .. "Supports"] = req[attr] or 0
+				end
+			end
+		end
+		meta.manaUnreserved = woex_num(out.ManaUnreserved)
+		meta.lifeUnreserved = woex_num(out.LifeUnreserved)
+	end
 	return dkjson.encode({
 		ok = true,
 		runtimeVersion = tostring((launch and launch.versionNumber) or "?"),
 		calc = woex_build_summary(b, req.source),
+		adviceMeta = meta,
 	})
 end
 
@@ -680,10 +750,38 @@ local function woex_candidate_slots(b, item)
 	end
 	local ordered = b.itemsTab.orderedSlots or {}
 	if item.type == "Jewel" then
+		local limitKey
+		local ignoreLimits = b.configTab and b.configTab.input and b.configTab.input.ignoreJewelLimits
+		local atLimit = false
+		if item.limit and item.limit > 0 and not ignoreLimits then
+			limitKey = (item.base and item.base.subType == "Timeless") and "Historic" or item.title
+			local count = 0
+			for _, slot in ipairs(ordered) do
+				local slotName = slot.slotName
+				if slotName and slotName:match("^Jewel") and slot.selItemId and slot.selItemId ~= 0 then
+					local cur = b.itemsTab.items and b.itemsTab.items[slot.selItemId]
+					if cur and cur.type == "Jewel" then
+						local curKey = (cur.base and cur.base.subType == "Timeless") and "Historic" or cur.title
+						if curKey == limitKey then
+							count = count + 1
+						end
+					end
+				end
+			end
+			atLimit = count >= item.limit
+		end
 		for _, slot in ipairs(ordered) do
 			local slotName = slot.slotName
-			if slotName and slotName:match("^Jewel") and slot.selItemId and slot.selItemId ~= 0 then
-				add_if_valid(slotName)
+			if slotName and slotName:match("^Jewel") then
+				if atLimit then
+					local cur = slot.selItemId and slot.selItemId ~= 0 and b.itemsTab.items and b.itemsTab.items[slot.selItemId]
+					local curKey = cur and cur.type == "Jewel" and ((cur.base and cur.base.subType == "Timeless") and "Historic" or cur.title) or nil
+					if curKey == limitKey then
+						add_if_valid(slotName)
+					end
+				else
+					add_if_valid(slotName)
+				end
 			end
 		end
 		return slots
@@ -730,7 +828,8 @@ function __woex_compare_item(reqJson)
 		if #slots == 0 then
 			error("no compatible equipment slot found for item type " .. tostring(item.type or "unknown"))
 		end
-		local useFull = woex_num(baseOut.FullDPS) > 0
+		local focusNames = _G.__woex_advisor.focus_names()
+		local useFull = #focusNames > 0 or woex_num(baseOut.FullDPS) > 0
 		local dpsMetricLabel = useFull and "Full DPS" or "Combined DPS"
 		local function metricDps(out)
 			if useFull then
@@ -770,6 +869,7 @@ function __woex_compare_item(reqJson)
 		local lightCap, missingLight = woex_resist_cap(bestOut, "Lightning")
 		return {
 			slot = tostring(bestSlot),
+			focusNames = focusNames,
 			dpsMetricLabel = dpsMetricLabel,
 			dpsDelta = dpsDelta,
 			dpsDeltaPct = dpsPct,
@@ -804,3 +904,15 @@ function __woex_compare_item(reqJson)
 	end
 	return dkjson.encode({ ok = true, delta = result })
 end
+
+_G.__woex_on_frame = function()
+	runCallback("OnFrame")
+end
+
+_G.__woex_helpers = {
+	num = woex_num,
+	combined_dps = woex_combined_dps,
+	effective_weapon_set = woex_effective_weapon_set,
+	skill_label = woex_skill_label,
+	slot_is_shown = woex_slot_is_shown,
+}

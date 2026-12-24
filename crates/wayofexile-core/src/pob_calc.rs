@@ -2,6 +2,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::advice::{
+    AdviceLoadMeta, AdviceLoadOptions, AdviceResponse, AdviceSection, ConditionValue,
+    PassiveDeltaInput,
+};
 use crate::builds::resolve_gem_art_key;
 use crate::error::{Error, Result};
 use crate::game_data::GameData;
@@ -21,6 +25,7 @@ const RESIST_EPSILON: f64 = 0.05;
 pub struct RawItemDelta {
     pub slot: String,
     pub dps_metric_label: String,
+    pub focus_names: Vec<String>,
     pub dps_delta: f64,
     pub dps_delta_pct: f64,
     pub ehp_delta: f64,
@@ -55,6 +60,8 @@ pub enum WorkerRequest {
     Ping,
     Load {
         xml: String,
+        #[serde(default, alias = "characterLevel")]
+        level: Option<u32>,
         #[serde(default)]
         source: String,
         #[serde(default, alias = "weaponSet")]
@@ -63,12 +70,49 @@ pub enum WorkerRequest {
         skill_group: Option<usize>,
         #[serde(default, alias = "bossMode")]
         boss_mode: String,
+        #[serde(default, alias = "adviceMode")]
+        advice_mode: bool,
+        #[serde(default)]
+        slow: bool,
+        #[serde(default, alias = "focusSkills")]
+        focus_skills: Vec<usize>,
+        #[serde(default)]
+        conditions: std::collections::BTreeMap<String, ConditionValue>,
+        #[serde(default, alias = "passiveDelta")]
+        passive_delta: PassiveDeltaInput,
     },
     CompareItem {
         #[serde(alias = "rawText")]
         raw_text: String,
     },
+    Advise {
+        section: AdviceSection,
+        #[serde(default)]
+        cursor: usize,
+        #[serde(default, alias = "buildToken")]
+        build_token: Option<String>,
+    },
     Quit,
+}
+
+impl WorkerRequest {
+    pub fn advice_options(
+        advice_mode: bool,
+        level: Option<u32>,
+        slow: bool,
+        focus_skills: Vec<usize>,
+        conditions: std::collections::BTreeMap<String, ConditionValue>,
+        passive_delta: PassiveDeltaInput,
+    ) -> AdviceLoadOptions {
+        AdviceLoadOptions {
+            level,
+            advice_mode,
+            slow,
+            focus_skills,
+            conditions,
+            passive_delta,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -84,6 +128,10 @@ pub struct WorkerResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compare: Option<PobItemImpact>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub advice_meta: Option<AdviceLoadMeta>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub advice: Option<AdviceResponse>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub boot_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub elapsed_ms: Option<u64>,
@@ -97,6 +145,8 @@ impl WorkerResponse {
             runtime_version: None,
             calc: None,
             compare: None,
+            advice_meta: None,
+            advice: None,
             boot_ms: None,
             elapsed_ms: None,
         }
@@ -431,6 +481,13 @@ pub fn classify_item_impact(base: &PobCalcSummary, raw: RawItemDelta) -> PobItem
     let int_delta = finite(raw.int_delta);
 
     let mut tips = Vec::new();
+    if !raw.focus_names.is_empty() {
+        tips.push(format!(
+            "{} for {}",
+            dps_metric_label,
+            raw.focus_names.join(", ")
+        ));
+    }
     if dps_delta.abs() >= 1.0 {
         tips.push(format!(
             "{dps_delta_pct:+.1}% {dps_metric_label} ({})",

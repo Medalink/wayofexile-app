@@ -1,3 +1,4 @@
+pub mod advice;
 pub mod builds;
 pub mod discover;
 pub mod error;

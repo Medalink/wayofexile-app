@@ -1,7 +1,22 @@
 use std::path::Path;
 
+use crate::advice::{
+    AdviceLoadMeta, AdviceLoadOptions, AdviceObjective, AdviceResponse, AdviceSection,
+    PriceSnapshot,
+};
 use crate::error::Result;
 use crate::model::{PobCalcOptions, PobCalcSummary, PobItemImpact};
+
+#[derive(Debug, Clone)]
+pub struct PobAdviceRequest<'a> {
+    pub xml: &'a str,
+    pub source: &'a str,
+    pub options: &'a PobCalcOptions,
+    pub advice_options: &'a AdviceLoadOptions,
+    pub section: AdviceSection,
+    pub objective: AdviceObjective,
+    pub prices: Option<&'a PriceSnapshot>,
+}
 
 #[derive(Debug, Clone)]
 pub struct PobCalcOutput {
@@ -11,6 +26,18 @@ pub struct PobCalcOutput {
     pub compare_ms: Option<u64>,
     pub calc: PobCalcSummary,
     pub compare: Option<PobItemImpact>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PobAdviceOutput {
+    pub boot_ms: u64,
+    pub load_ms: u64,
+    pub total_ms: u64,
+    pub max_chunk_ms: u64,
+    pub chunks: usize,
+    pub total_calcs: usize,
+    pub response: AdviceResponse,
+    pub meta: AdviceLoadMeta,
 }
 
 #[cfg(windows)]
@@ -30,6 +57,10 @@ mod platform {
     use flate2::write::{GzEncoder, ZlibEncoder};
     use serde::Deserialize;
 
+    use crate::advice::{
+        AdviceLoadMeta, AdviceLoadOptions, AdviceResponse, AdviceSection, DeathTypeCounts,
+        partition_and_rank_rows, sanitize_baseline,
+    };
     use crate::error::{Error, Result};
     use crate::model::{PobCalcOptions, PobCalcSummary, PobItemImpact};
     use crate::pob_calc::{
@@ -37,7 +68,7 @@ mod platform {
         sanitize_summary,
     };
 
-    use super::PobCalcOutput;
+    use super::{PobAdviceOutput, PobAdviceRequest, PobCalcOutput};
 
     const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x0000_0008;
     const LUA_GLOBALSINDEX: c_int = -10002;
@@ -45,6 +76,7 @@ mod platform {
     const LUA_TSTRING: c_int = 4;
     const MAX_INFLATE_BYTES: usize = 16 * 1024 * 1024;
     const HARNESS_LUA: &str = include_str!("pob_harness.lua");
+    const ADVISOR_LUA: &str = include_str!("pob_advisor.lua");
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -536,6 +568,8 @@ mod platform {
         count
     }
 
+    static LOAD_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
     pub struct PobEngine {
         _scratch: ScratchDir,
         state: *mut c_void,
@@ -544,6 +578,7 @@ mod platform {
         runtime_version: String,
         boot_ms: u64,
         last_calc: Option<PobCalcSummary>,
+        build_token: Option<String>,
     }
 
     impl Drop for PobEngine {
@@ -577,6 +612,18 @@ mod platform {
         runtime_version: String,
         #[serde(default)]
         calc: Option<PobCalcSummary>,
+        #[serde(default)]
+        advice_meta: Option<AdviceLoadMeta>,
+        #[serde(default)]
+        error: Option<String>,
+    }
+
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct AdviseReply {
+        ok: bool,
+        #[serde(default)]
+        advice: Option<AdviceResponse>,
         #[serde(default)]
         error: Option<String>,
     }
@@ -647,6 +694,7 @@ mod platform {
                 runtime_version: "?".to_owned(),
                 boot_ms: 0,
                 last_calc: None,
+                build_token: None,
             };
             engine.register_global(c"__woex_inflate", lua_inflate);
             engine.register_global(c"__woex_deflate", lua_deflate);
@@ -656,6 +704,7 @@ mod platform {
             engine.register_global(c"__woex_make_dir", lua_make_dir);
             engine.register_global(c"__woex_list_dir", lua_list_dir);
             engine.exec_chunk(HARNESS_LUA, c"=pob_harness.lua")?;
+            engine.exec_chunk(ADVISOR_LUA, c"=pob_advisor.lua")?;
             let ping_json = engine.call_json_fn(c"__woex_ping", None)?;
             let ping: PingReply = serde_json::from_str(&ping_json)
                 .map_err(|err| Error::json("parsing PoB2 ping reply", err))?;
@@ -753,14 +802,24 @@ mod platform {
             xml: &str,
             source: &str,
             options: &PobCalcOptions,
-        ) -> Result<PobCalcSummary> {
+            advice_options: &AdviceLoadOptions,
+        ) -> Result<(PobCalcSummary, Option<AdviceLoadMeta>)> {
+            self.last_calc = None;
+            self.build_token = None;
             let boss_mode = normalize_boss_mode(&options.boss_mode);
             let req = serde_json::json!({
                 "xml": xml,
+                "level": advice_options.level,
+                "buildToken": format!("{}-{}-{}", std::process::id(), crate::pob_calc::now_ms(), LOAD_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)),
                 "source": source,
                 "weaponSet": options.weapon_set,
                 "skillGroup": options.skill_group,
                 "bossMode": boss_mode,
+                "adviceMode": advice_options.advice_mode,
+                "slow": advice_options.slow,
+                "focusSkills": advice_options.focus_skills,
+                "conditions": advice_options.conditions,
+                "passiveDelta": advice_options.passive_delta,
             });
             let req_json = serde_json::to_string(&req)
                 .map_err(|err| Error::json("encoding load request", err))?;
@@ -781,8 +840,47 @@ mod platform {
                 .calc
                 .ok_or_else(|| Error::message("PoB2 load reply missing calc summary"))?;
             let summary = sanitize_summary(raw_summary);
+            self.build_token = reply
+                .advice_meta
+                .as_ref()
+                .map(|m| m.build_token.clone())
+                .filter(|t| !t.is_empty());
             self.last_calc = Some(summary.clone());
-            Ok(summary)
+            Ok((summary, reply.advice_meta))
+        }
+
+        pub fn advise(
+            &self,
+            section: AdviceSection,
+            cursor: usize,
+            build_token: Option<&str>,
+        ) -> Result<AdviceResponse> {
+            if self.last_calc.is_none() {
+                return Err(Error::message("no PoB2 build is loaded"));
+            }
+            let token = build_token.unwrap_or("");
+            let req = serde_json::json!({
+                "section": section.as_str(),
+                "cursor": cursor,
+                "buildToken": token,
+            });
+            let req_json = serde_json::to_string(&req)
+                .map_err(|err| Error::json("encoding advise request", err))?;
+            let resp_json = self.call_json_fn(c"__woex_advise", Some(&req_json))?;
+            let reply: AdviseReply = serde_json::from_str(&resp_json)
+                .map_err(|err| Error::json("parsing PoB2 advise reply", err))?;
+            if !reply.ok {
+                return Err(Error::message(
+                    reply
+                        .error
+                        .unwrap_or_else(|| "PoB2 advise failed".to_owned()),
+                ));
+            }
+            let mut advice = reply
+                .advice
+                .ok_or_else(|| Error::message("PoB2 advise reply missing advice payload"))?;
+            advice.baseline = sanitize_baseline(advice.baseline);
+            Ok(advice)
         }
 
         pub fn compare_item(&self, raw_text: &str) -> Result<PobItemImpact> {
@@ -840,6 +938,8 @@ mod platform {
                             runtime_version: Some(engine.runtime_version.clone()),
                             calc: None,
                             compare: None,
+                            advice_meta: None,
+                            advice: None,
                             boot_ms: Some(engine.boot_ms),
                             elapsed_ms: Some(
                                 u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -849,23 +949,39 @@ mod platform {
                 }
                 WorkerRequest::Load {
                     xml,
+                    level,
                     source,
                     weapon_set,
                     skill_group,
                     boss_mode,
+                    advice_mode,
+                    slow,
+                    focus_skills,
+                    conditions,
+                    passive_delta,
                 } => {
                     let options = PobCalcOptions {
                         skill_group,
                         weapon_set,
                         boss_mode,
                     };
-                    let resp = match engine.load_build(&xml, &source, &options) {
-                        Ok(calc) => WorkerResponse {
+                    let advice_options = WorkerRequest::advice_options(
+                        advice_mode,
+                        level,
+                        slow,
+                        focus_skills,
+                        conditions,
+                        passive_delta,
+                    );
+                    let resp = match engine.load_build(&xml, &source, &options, &advice_options) {
+                        Ok((calc, advice_meta)) => WorkerResponse {
                             ok: true,
                             error: None,
                             runtime_version: Some(engine.runtime_version.clone()),
                             calc: Some(calc),
                             compare: None,
+                            advice_meta,
+                            advice: None,
                             boot_ms: Some(engine.boot_ms),
                             elapsed_ms: Some(
                                 u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -874,6 +990,10 @@ mod platform {
                         Err(err) => WorkerResponse::err(err.to_string()),
                     };
                     write_response(&mut stdout, &resp)?;
+                    if !resp.ok {
+                        drop(engine);
+                        engine = PobEngine::start(runtime_dir, scratch_dir)?;
+                    }
                 }
                 WorkerRequest::CompareItem { raw_text } => {
                     let resp = match engine.compare_item(&raw_text) {
@@ -883,6 +1003,31 @@ mod platform {
                             runtime_version: Some(engine.runtime_version.clone()),
                             calc: None,
                             compare: Some(compare),
+                            advice_meta: None,
+                            advice: None,
+                            boot_ms: Some(engine.boot_ms),
+                            elapsed_ms: Some(
+                                u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+                            ),
+                        },
+                        Err(err) => WorkerResponse::err(err.to_string()),
+                    };
+                    write_response(&mut stdout, &resp)?;
+                }
+                WorkerRequest::Advise {
+                    section,
+                    cursor,
+                    build_token,
+                } => {
+                    let resp = match engine.advise(section, cursor, build_token.as_deref()) {
+                        Ok(advice) => WorkerResponse {
+                            ok: true,
+                            error: None,
+                            runtime_version: Some(engine.runtime_version.clone()),
+                            calc: None,
+                            compare: None,
+                            advice_meta: None,
+                            advice: Some(advice),
                             boot_ms: Some(engine.boot_ms),
                             elapsed_ms: Some(
                                 u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -901,6 +1046,8 @@ mod platform {
                             runtime_version: Some(engine.runtime_version.clone()),
                             calc: None,
                             compare: None,
+                            advice_meta: None,
+                            advice: None,
                             boot_ms: Some(engine.boot_ms),
                             elapsed_ms: Some(0),
                         },
@@ -931,7 +1078,7 @@ mod platform {
     ) -> Result<PobCalcOutput> {
         let mut engine = PobEngine::start(runtime_dir, None)?;
         let calc_start = Instant::now();
-        let calc = engine.load_build(xml, source, options)?;
+        let (calc, _) = engine.load_build(xml, source, options, &AdviceLoadOptions::default())?;
         let calc_ms = u64::try_from(calc_start.elapsed().as_millis()).unwrap_or(u64::MAX);
         let (compare, compare_ms) = if let Some(item_text) = compare_item_text {
             let cmp_start = Instant::now();
@@ -950,6 +1097,88 @@ mod platform {
             compare,
         })
     }
+
+    pub fn advise_once(
+        runtime_dir: &Path,
+        request: &PobAdviceRequest<'_>,
+    ) -> Result<PobAdviceOutput> {
+        let mut engine = PobEngine::start(runtime_dir, None)?;
+        let load_start = Instant::now();
+        let mut load_opts = request.advice_options.clone();
+        load_opts.advice_mode = true;
+        let (_, maybe_meta) =
+            engine.load_build(request.xml, request.source, request.options, &load_opts)?;
+        let load_ms = u64::try_from(load_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let meta = maybe_meta.unwrap_or_default();
+        let build_token = meta.build_token.clone();
+        let advise_start = Instant::now();
+        let mut cursor = 0_usize;
+        let mut all_rows = Vec::new();
+        let mut chunks = 0_usize;
+        let mut total_calcs = 0_usize;
+        let mut total_dropped_legality = 0_usize;
+        let mut section_note: Option<String> = None;
+        let mut max_chunk_ms = 0_u64;
+        let mut final_resp: AdviceResponse = loop {
+            let chunk_start = Instant::now();
+            let mut resp = engine.advise(request.section, cursor, Some(&build_token))?;
+            let chunk_ms = u64::try_from(chunk_start.elapsed().as_millis())
+                .unwrap_or(u64::MAX)
+                .max(resp.elapsed_ms);
+            max_chunk_ms = max_chunk_ms.max(chunk_ms);
+            chunks += 1;
+            total_calcs += resp.calcs;
+            total_dropped_legality += resp.dropped_legality;
+            if section_note.is_none() && resp.section_note.is_some() {
+                section_note = resp.section_note.take();
+            }
+            all_rows.append(&mut resp.rows);
+            let done = resp.done;
+            let next = resp.next_cursor;
+            if done {
+                break resp;
+            }
+            let Some(next_cursor) = next else {
+                break resp;
+            };
+            if next_cursor <= cursor {
+                return Err(Error::message(format!(
+                    "advisor cursor did not advance for section {} (cursor={cursor})",
+                    request.section
+                )));
+            }
+            cursor = next_cursor;
+        };
+        let total_ms = u64::try_from(advise_start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let (ranked, conditional_rows, unmeasured_rows) = partition_and_rank_rows(
+            request.section,
+            all_rows,
+            request.objective,
+            &final_resp.baseline,
+            &DeathTypeCounts::default(),
+            request.prices,
+        );
+        final_resp.rows = ranked;
+        final_resp.conditional_rows = conditional_rows;
+        final_resp.unmeasured_rows = unmeasured_rows;
+        final_resp.section_note = section_note;
+        final_resp.dropped_legality = total_dropped_legality;
+        final_resp.objective = Some(request.objective);
+        final_resp.next_cursor = None;
+        final_resp.done = true;
+        final_resp.calcs = total_calcs;
+        final_resp.elapsed_ms = total_ms;
+        Ok(PobAdviceOutput {
+            boot_ms: engine.boot_ms,
+            load_ms,
+            total_ms,
+            max_chunk_ms,
+            chunks,
+            total_calcs,
+            response: final_resp,
+            meta,
+        })
+    }
 }
 
 #[cfg(not(windows))]
@@ -959,7 +1188,7 @@ mod platform {
     use crate::error::{Error, Result};
     use crate::model::PobCalcOptions;
 
-    use super::PobCalcOutput;
+    use super::{PobAdviceOutput, PobAdviceRequest, PobCalcOutput};
 
     pub fn run_worker_stdio(_runtime_dir: &Path, _scratch_dir: Option<&Path>) -> Result<()> {
         Err(Error::message(
@@ -978,6 +1207,15 @@ mod platform {
             "PoB2 LuaJIT runtime loading is only supported on Windows.",
         ))
     }
+
+    pub fn advise_once(
+        _runtime_dir: &Path,
+        _request: &PobAdviceRequest<'_>,
+    ) -> Result<PobAdviceOutput> {
+        Err(Error::message(
+            "PoB2 LuaJIT runtime loading is only supported on Windows.",
+        ))
+    }
 }
 
 pub fn run_worker_stdio(runtime_dir: &Path, scratch_dir: Option<&Path>) -> Result<()> {
@@ -992,4 +1230,8 @@ pub fn calc_once(
     compare_item_text: Option<&str>,
 ) -> Result<PobCalcOutput> {
     platform::calc_once(runtime_dir, xml, source, options, compare_item_text)
+}
+
+pub fn advise_once(runtime_dir: &Path, request: &PobAdviceRequest<'_>) -> Result<PobAdviceOutput> {
+    platform::advise_once(runtime_dir, request)
 }

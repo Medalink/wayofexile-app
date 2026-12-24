@@ -7,6 +7,8 @@ import { parseArgs } from "node:util";
 import zlib from "node:zlib";
 import { EXIT_WINDOW_ON_ACTIVE_DESKTOP, STARTUP_MS, js, launch, noteSlowWait } from "./cdp.mjs";
 import { devhostSmoke } from "./devhost.mjs";
+import { adviceProof } from "./advice-proof.mjs";
+import { pobAdvisorChecks } from "./pob-advisor.mjs";
 import { CHARACTER, CLASS, BUILD_NAME, POB_NAME, CHAT_MARKERS, SERVER_IP, NOTICE, AREAS, SCENES, MINUTE, stamp, logWriter, areaLines, clientLog, appendedLog, buildPlannerJson, pobXml, writeFixture, cleanEnv } from "./fixture.mjs";
 
 const REPO = path.resolve(import.meta.dirname, "..");
@@ -4644,6 +4646,10 @@ async function main() {
     const outcomes = await Promise.allSettled(lanes);
     for (const outcome of outcomes) {
       if (outcome.status === "rejected") throw outcome.reason;
+    }
+    if (runCliLane) {
+      await pobAdvisorChecks({ ctx, check, runCli, expectEqual, expectTrue });
+      await check("cli: apply advisor rows to XML and reload in PoB2", () => adviceProof({ cli: ctx.cli }));
     }
     if (runAppLane) {
       await check("app: no copy of the app under test is left once all app lanes close", () => {
