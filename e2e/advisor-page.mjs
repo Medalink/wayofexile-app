@@ -4,7 +4,7 @@ import path from "node:path";
 import http from "node:http";
 import { launch, js, STARTUP_MS, waitFile } from "./cdp.mjs";
 import { mockSyncServer } from "./app-shell.mjs";
-import { areaLines, logWriter } from "./fixture.mjs";
+import { areaLines, buildPlannerJson, logWriter } from "./fixture.mjs";
 import { proofBuilds, TEST_RING } from "./pob-advisor.mjs";
 
 const character = "Larkspur";
@@ -200,7 +200,7 @@ async function plainEquipment(exe, home, xml, base) {
   }
 }
 
-export async function advisorLane(ctx, check, workerWrites, workerPids) {
+export async function advisorLane(ctx, check, { workerWrites, workerPids, workerPriority }) {
   const root = path.join(ctx.root, "advisor");
   const requests = [];
   let code = 200;
@@ -683,19 +683,16 @@ Implicits: 0
         );
         assert(!Object.hasOwn((await page()).preferences.conditions, ids[1]));
       });
-      await test("resumes an interrupted run after picking the same character", async () => {
+      await test("keeps the running calculation after picking the same character", async () => {
         const dir = path.join(root, "same-character");
         fixture(dir, server, dual);
         await start(dir);
         await rows();
-        const previous = await app.evaluate(gen);
-        await invoke(app, "select_character", { name: character });
-        await app.until(
-          `${gen}>${previous}&&${status}==="ready"`,
-          "same character restarts interrupted generation",
-          30000,
-        );
         const prior = await app.evaluate(gen);
+        assert.equal(await app.evaluate(status), "loading", "the character is picked during the run");
+        await invoke(app, "select_character", { name: character });
+        await ready();
+        assert.equal(await app.evaluate(gen), prior, "the same character keeps its calculation");
         await click(app, ".ad-row[data-kind=supports]");
         await app.send("Input.dispatchMouseEvent", {
           type: "mouseWheel",
@@ -895,6 +892,184 @@ Implicits: 0
           assert.equal(await app.evaluate(`${selected}.dataset.id`), picked);
           await closeLeavesNoWorker(dir);
         });
+      const finishedPage = async (generation) => {
+        const deadline = performance.now() + 90000;
+        for (;;) {
+          const current = await page();
+          if (current.generation === generation && current.status !== "loading" && current.priceStatus !== "loading")
+            return current;
+          assert(performance.now() < deadline, "calculation " + generation + " did not finish");
+          await new Promise((resolve) => setTimeout(resolve, 250));
+        }
+      };
+      const fullCalculation = async () =>
+        finishedPage((await invoke(app, "pob_advice", { character, retry: true })).generation);
+      await test("re-ranks a goal change during a run, a tagged death, another guide and league without calculating", async () => {
+        const dir = path.join(root, "rerank");
+        fixture(dir, server, dual);
+        await start(dir);
+        await rows();
+        const generation = await app.evaluate(gen);
+        assert.equal(await app.evaluate(status), "loading", "the goal changes during the run");
+        await click(app, '[data-goal="survival"]');
+        await app.until("document.querySelector('[data-goal=survival]').ariaPressed==='true'", "goal applied");
+        assert.equal(await app.evaluate(status), "loading", "the run carries on after the goal change");
+        assert.equal(await app.evaluate(gen), generation);
+        await ready();
+        const goal = await finishedPage(generation);
+        assert.equal(goal.preferences.objective, "survival");
+        const goalFull = await fullCalculation();
+        assert(goalFull.generation > generation);
+        assert.deepEqual(rowsOf(goal.sections), rowsOf(goalFull.sections), "the run ends with the rows of a full calculation for the new goal");
+        const writes = workerWrites(app, ctx.appExe);
+        for (const objective of ["damage", "survival"]) {
+          await click(app, `[data-goal="${objective}"]`);
+          await app.until(`document.querySelector('[data-goal=${objective}]').ariaPressed==='true'`, "goal " + objective);
+          const regoaled = await page();
+          assert.deepEqual([regoaled.generation, regoaled.preferences.objective], [goalFull.generation, objective]);
+        }
+        const log = logWriter();
+        const at = Date.now() - 60000;
+        log.raw(at, "***** LOG FILE OPENING *****");
+        areaLines(log, at + 1000, "MapRustbowl", 75);
+        for (let i = 1; i <= 3; i++) log.at(at + i * 5000, ": " + character + " has been slain.");
+        log.at(at + 20000, "[WINDOW] Lost focus");
+        fs.mkdirSync(path.join(dir, "logs"), { recursive: true });
+        fs.writeFileSync(path.join(dir, "logs", "Client.txt"), log.text());
+        const deaths = (await invoke(app, "ingest_now")).run.deathLog;
+        assert.equal(deaths.length, 3, "the log records three deaths");
+        for (const { tsMs, occurrence } of deaths) await invoke(app, "tag_death", { tsMs, occurrence, cause: "fire" });
+        const tagged = await page();
+        assert.deepEqual([tagged.generation, tagged.target, tagged.taggedTarget], [goalFull.generation, "fire", true]);
+        assert.notDeepEqual(rowsOf(tagged.sections), rowsOf(goalFull.sections), "a fire death re-ranks the rows");
+        const guide = await invoke(app, "import_build_file", {
+          fileName: "advisor-guide.build",
+          bytes: [...Buffer.from("\ufeff" + buildPlannerJson("Advisor Guide").replace(/^\ufeff/, ""))],
+        });
+        assert.equal(guide.snapshot.activeBuild?.id, guide.selected.id);
+        assert.equal((await page()).generation, goalFull.generation, "another guide keeps the rows");
+        const progress = path.join(dir, "progress.json");
+        const moved = read(progress);
+        moved.linkedCharacters[character].league = "Dawn of the Hunt";
+        moved.linkedCharacters[character].fetchedTsMs += 1000;
+        write(progress, moved);
+        await invoke(app, "ingest_now");
+        assert.equal((await page()).generation, goalFull.generation, "another league keeps the rows");
+        await app.until(
+          `window.__TAURI__.core.invoke("pob_advice",{character:${js(character)}}).then(p=>p.priceStatus==="offline")`,
+          "the other league has no prices from this server",
+          15000,
+        );
+        const league = await finishedPage(goalFull.generation);
+        assert.equal(workerWrites(app, ctx.appExe), writes, "re-ranking sends nothing to PoB2");
+        const full = await fullCalculation();
+        assert.deepEqual(rowsOf(league.sections), rowsOf(full.sections), "re-ranked rows match a full calculation");
+        assert.deepEqual([full.target, full.preferences.objective, full.priceStatus], ["fire", "survival", "offline"]);
+        const level = (await invoke(app, "set_manual_level", { level: 90 })).run.level;
+        assert.equal(level, 90);
+        const levelled = await page();
+        assert(levelled.generation > full.generation && levelled.status === "loading", "a new level calculates again");
+        await finishedPage(levelled.generation);
+        assert(workerWrites(app, ctx.appExe) > writes, "the new level reaches PoB2");
+      });
+      await test("opens saved results without PoB2 and compares the next copied item as before", async () => {
+        const dir = path.join(root, "saved");
+        fixture(dir, server, dual);
+        await start(dir);
+        await ready();
+        const finished = await page();
+        const equipment = (await invoke(app, "pob_status")).calc;
+        const verdict = (await gradeRing()).pobImpact;
+        assert(equipment && verdict);
+        await waitFile(() => jsonIn(path.join(dir, "advisor-cache")), "Advisor results saved");
+        await stop();
+        await start(dir);
+        const seen = new Set();
+        const watch = setInterval(() => scratchOf(dir).forEach((name) => seen.add(name)), 25);
+        try {
+          await ready();
+          const reopened = await page();
+          assert.deepEqual(rowsOf(reopened.sections), rowsOf(finished.sections));
+          await app.until('window.__TAURI__.core.invoke("pob_status").then(s => !!s.calc)', "Equipment numbers restored", 10000);
+          assert.deepEqual((await invoke(app, "pob_status")).calc, equipment);
+          await new Promise((resolve) => setTimeout(resolve, 3000));
+        } finally {
+          clearInterval(watch);
+        }
+        assert.deepEqual([...seen], [], "no PoB2 worker while serving saved results");
+        assert.deepEqual(workerPids(app, ctx.appExe), []);
+        assert.deepEqual((await gradeRing()).pobImpact, verdict);
+        assert.equal(workerIn(dir), `wayofexile-pob-worker-${app.pid}-1`, "the copied item starts the first worker");
+        assert.equal(workerPriority(app, ctx.appExe), "BelowNormal", "the game keeps the CPU first");
+        assert.deepEqual((await invoke(app, "pob_status")).calc, equipment);
+        await stop();
+        fixture(dir, server, dual.replace("+25% to Fire Resistance", "+165% to Fire Resistance"));
+        await start(dir);
+        await waitState("loading");
+        await rows();
+        assert.equal(workerIn(dir), `wayofexile-pob-worker-${app.pid}-1`, "new gear calculates again");
+        await ready();
+        await invoke(app, "pob_calc", { options: normalOptions });
+        await fullCalculation();
+        await stop();
+        await start(dir);
+        await ready();
+        await waitFile(() => scratchOf(dir).length, "other Equipment options need PoB2 once", 10000);
+        const defaults = await app.until('window.__TAURI__.core.invoke("pob_status").then(s => s.calc)', "default Equipment numbers", 20000);
+        await waitFile(() => {
+          const files = fs.readdirSync(path.join(dir, "advisor-cache")).map((name) => path.join(dir, "advisor-cache", name));
+          const newest = files.sort((left, right) => fs.statSync(right).mtimeMs - fs.statSync(left).mtimeMs)[0];
+          const { options } = read(newest).equipment;
+          return options.skillGroup == null && options.weaponSet == null;
+        }, "the default Equipment numbers are saved", 10000);
+        await stop();
+        await start(dir);
+        await ready();
+        await app.until('window.__TAURI__.core.invoke("pob_status").then(s => !!s.calc)', "Equipment numbers restored again", 10000);
+        await new Promise((resolve) => setTimeout(resolve, 3000));
+        assert.deepEqual(scratchOf(dir), [], "the next open needs no PoB2 worker");
+        assert.deepEqual((await invoke(app, "pob_status")).calc, defaults);
+      });
+      await test("reads the game log before starting PoB2 when the game has focus at open", async () => {
+        const dir = path.join(root, "game-focused");
+        fixture(dir, server, dual);
+        const settings = path.join(dir, "settings.json");
+        write(settings, { ...read(settings), watch: true });
+        const log = logWriter();
+        const now = Date.now();
+        log.raw(now - 600000, "***** LOG FILE OPENING *****");
+        for (let i = 0; i < 300000; i++) log.at(now - 590000, "Got Instance Details from login server");
+        areaLines(log, now - 30000, "MapRustbowl", 75);
+        log.at(now - 5000, "[WINDOW] Gained focus");
+        fs.mkdirSync(path.join(dir, "logs"), { recursive: true });
+        fs.writeFileSync(path.join(dir, "logs", "Client.txt"), log.text());
+        await start(dir);
+        await rows();
+        const opened = await page();
+        assert(!opened.paused, "the focused main window lets the run start");
+        const logRead = fs.statSync(path.join(dir, "journal.jsonl")).birthtimeMs;
+        const worker = fs.statSync(path.join(dir, "temp", workerIn(dir))).birthtimeMs;
+        console.log("First PoB2 worker after the first log read (ms)", Math.round(worker - logRead));
+        assert(worker >= logRead, "PoB2 starts only after the first log read settles whether to pause");
+        const shift = await app.evaluate(`(async () => {
+          const p = await window.__TAURI__.core.invoke("pob_advice", { character: ${js(character)} });
+          const before = ${selected}.dataset.id;
+          const passives = p.sections.passives;
+          const better = Array.from({ length: 40 }, (_, i) => ({ ...passives.rows[0], id: "passive:better:" + i, score: passives.rows[0].score + 40 - i }));
+          await window.__TAURI__.event.emit("wayofexile:advice", {
+            generation: p.generation, revision: p.revision + 0.5, status: "loading", baseline: p.baseline, target: p.target,
+            sections: { passives: { ...passives, rows: [...better, ...passives.rows] } },
+          });
+          let shown = false;
+          for (let i = 0; i < 30 && !shown; i++) {
+            await new Promise(requestAnimationFrame);
+            shown = !!document.querySelector('[data-id="passive:better:0"]');
+          }
+          return { before, shown, after: ${selected}?.dataset.id };
+        })()`);
+        assert(shift.shown, "better suggestions arrive during the run");
+        assert.equal(shift.after, shift.before, "the highlighted suggestion stays while better ones arrive");
+      });
       requests.length = 0;
 
       await test("loads both weapon sets, draws the selected route and compares during a run", async () => {
@@ -1166,7 +1341,12 @@ Implicits: 0
         await key(app, "Tab");
         await app.until("document.activeElement.matches('[data-goal=damage]')", "Tab to Damage");
         await key(app, "Space");
-        await app.until(`${gen}>${changed}&&!!${selected}`, "objective cancels prior work", 30000);
+        await app.until(
+          `document.querySelector('[data-goal=damage]').ariaPressed==='true'&&!!${selected}`,
+          "objective re-ranks the running calculation",
+          30000,
+        );
+        assert.equal(await app.evaluate(gen), changed, "a new objective keeps the calculation");
         assert.equal(read(prefsFile)[character].objective, "damage");
         await app.until("document.activeElement.matches('[data-goal=damage]')", "objective keeps focus");
         await ready();

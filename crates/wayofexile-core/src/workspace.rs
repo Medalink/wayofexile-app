@@ -1415,7 +1415,7 @@ impl Workspace {
             } else {
                 stem
             };
-            let summary = self.import_inline(text, fallback, None)?;
+            let summary = self.import_inline(trimmed, fallback, None)?;
             return Ok((vec![summary.clone()], summary));
         }
 

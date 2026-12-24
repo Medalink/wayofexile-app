@@ -352,7 +352,12 @@ pub fn trigger_if_on(app: &AppHandle) {
         if runtime.auth_paused {
             return;
         }
-        runtime.next_auto_sync_ms - now_ms()
+        let wait_ms = runtime.next_auto_sync_ms - now_ms();
+        if crate::advisor::starting(app) {
+            wait_ms.max(250)
+        } else {
+            wait_ms
+        }
     };
     if wait_ms > 0 {
         schedule_delayed_trigger(app, wait_ms);

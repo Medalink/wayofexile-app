@@ -591,6 +591,7 @@ export function createAdvisor(artTile, installPob) {
         scroll: selection ? list.scrollTop : 0,
         sideScroll: side.scrollTop,
         question: questionId,
+        focusedBefore: document.activeElement,
         focus: patch.objective
           ? '[data-goal="' + patch.objective + '"]'
           : patch.focusSkills
@@ -700,6 +701,7 @@ export function createAdvisor(artTile, installPob) {
     if (state) dismissed[dismissalKey(row)] = state;
     else delete dismissed[dismissalKey(row)];
     nextIndex = [...list.querySelectorAll(".ad-row")].findIndex((n) => n.dataset.id === row.id);
+    limit = Math.max(limit, nextIndex + 1);
     selection = automatic = null;
     focused = true;
     save({ dismissed });
@@ -774,6 +776,9 @@ export function createAdvisor(artTile, installPob) {
     const other = all.find((o) => o.id !== row.id && overlaps(row, o));
     const key = JSON.stringify([
       page.generation,
+      page.target,
+      page.taggedTarget,
+      prefs.objective,
       row,
       other?.id,
       prefs.dismissed[dismissalKey(row)],
@@ -934,6 +939,7 @@ export function createAdvisor(artTile, installPob) {
             page.priceStatus,
             page.priceHour,
             page.target,
+            page.preferences.objective,
             snap.activeCharacter,
             snap.run.characterConfidence,
             Math.floor(Date.now() / 60000),
@@ -967,7 +973,8 @@ export function createAdvisor(artTile, installPob) {
     if (resume?.focus) {
       const target = top.querySelector(resume.focus);
       if (target) {
-        preserve(target);
+        const movedOn = active !== document.body && active !== resume.focusedBefore;
+        if (!movedOn) preserve(target);
         resume.focus = null;
         resume.controls = true;
       }
@@ -1000,22 +1007,25 @@ export function createAdvisor(artTile, installPob) {
     const ready = main.filter(keep).sort(rank);
     const maybe = conditional.filter(keep).sort(rank);
     const rows = filter === "hidden" ? hidden : filter === "all" ? diversify(ready) : ready;
-    for (const group of [rows, maybe]) {
-      const i = group.findIndex((r) => r.id === selection || r.alternatives?.some((a) => a.id === selection));
+    let shown = limit;
+    const held = selection ?? (status === "ready" ? null : automatic);
+    for (const group of held ? [rows, maybe] : []) {
+      const i = group.findIndex((r) => r.id === held || r.alternatives?.some((a) => a.id === held));
       if (i < 0) continue;
       const row = group[i];
-      if (row.id !== selection) {
+      if (row.id !== held) {
         const { alternatives, ...primary } = row;
         group[i] = {
-          ...alternatives.find((a) => a.id === selection),
-          alternatives: [primary, ...alternatives.filter((a) => a.id !== selection)],
+          ...alternatives.find((a) => a.id === held),
+          alternatives: [primary, ...alternatives.filter((a) => a.id !== held)],
         };
       }
-      limit = Math.max(limit, i + 1);
+      shown = Math.max(shown, i + 1);
+      if (selection || list.scrollTop > 0) limit = shown;
     }
     const grouped = filter === "runes" || filter === "anoints";
     const groups = (items) => {
-      const slice = items.slice(0, limit);
+      const slice = items.slice(0, shown);
       if (!slice.length) return [];
       if (!grouped) return [slice];
       return Object.values(Object.groupBy(slice, (r) => socket(r.id)));
@@ -1125,9 +1135,9 @@ export function createAdvisor(artTile, installPob) {
       button(
         "Show more",
         () => {
-          const next = group[limit].id;
+          const next = group[shown].id;
           const previous = list.scrollTop;
-          limit += 40;
+          limit = shown + 40;
           render();
           const added = list.querySelector('[data-id="' + CSS.escape(next) + '"]');
           if (grouped) added?.scrollIntoView({ block: "nearest" });
@@ -1166,10 +1176,10 @@ export function createAdvisor(artTile, installPob) {
         ["Change", "Damage", "Survival", "Cost"].map((label) => h("span", null, label)),
       ),
       renderGroups(showing, "main"),
-      rows.length > limit ? moreButton(rows, "main") : null,
+      rows.length > shown ? moreButton(rows, "main") : null,
       below.length ? h("h3", null, "Depends on your fights") : null,
       renderGroups(below, "conditional"),
-      maybe.length > limit && filter !== "hidden" ? moreButton(maybe, "conditional") : null,
+      maybe.length > shown && filter !== "hidden" ? moreButton(maybe, "conditional") : null,
     );
     const byId = (id) => list.querySelector('[data-id="' + CSS.escape(id) + '"]');
     list.scrollTop = scroll;

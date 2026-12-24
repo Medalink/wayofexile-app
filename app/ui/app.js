@@ -87,6 +87,7 @@ let gearFormOpen = false;
 let lastGearKey = "";
 let pobStatus = null;
 let pobGeneration = 0;
+let pobRevision = 0;
 let pobBusy = false;
 let pobInstallBusy = false;
 let pobError = "";
@@ -3083,8 +3084,9 @@ function eqSlotButton({ slot, shortLabel, posClass, size = "wide", item = null, 
 function applyPobStatus(next) {
   if (!next) return;
   const nextGen = finite(next.generation) ? next.generation : 0;
-  if (nextGen < pobGeneration) return;
+  if (nextGen < pobGeneration || (nextGen === pobGeneration && next.revision < pobRevision)) return;
   pobGeneration = nextGen;
+  pobRevision = next.revision;
   const prevSource = pobStatus?.calc?.source ?? pobStatus?.source ?? null;
   const nextSource = next.calc?.source ?? next.source ?? null;
   pobStatus = next;

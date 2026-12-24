@@ -63,22 +63,25 @@ pub struct Page {
 }
 
 #[derive(PartialEq, Serialize)]
-struct Key {
+struct Inputs {
     rules: &'static str,
     version: Option<String>,
-    character: String,
-    build: Option<String>,
     xml: String,
-    runtime: std::path::PathBuf,
-    market: Option<Market>,
     options: AdviceLoadOptions,
-    deaths: DeathTypeCounts,
-    objective: AdviceObjective,
+}
+
+#[derive(PartialEq)]
+struct Key {
+    character: String,
+    inputs: Inputs,
 }
 
 #[derive(Default)]
 struct Job {
     key: Option<Key>,
+    deaths: DeathTypeCounts,
+    market: Option<Market>,
+    equipment: Option<pob_engine::Equipment>,
     page: Page,
     prices: Prices,
 }
@@ -93,6 +96,7 @@ struct Cache {
 #[derive(Default)]
 pub struct Advisor {
     cache: Mutex<Cache>,
+    starting: AtomicBool,
     focused: AtomicBool,
     paused: AtomicBool,
     run_now: AtomicU64,
@@ -246,6 +250,10 @@ fn await_background(app: &AppHandle, generation: u64) -> Result<(), String> {
         if pob_engine::current_generation(app) != generation || pob_engine::stopping(app) {
             return Err("Advice cancelled".into());
         }
+        if !crate::watch::settled() {
+            std::thread::sleep(Duration::from_millis(25));
+            continue;
+        }
         if !playing(app, generation) {
             return Ok(());
         }
@@ -253,29 +261,44 @@ fn await_background(app: &AppHandle, generation: u64) -> Result<(), String> {
     }
 }
 
+pub fn starting(app: &AppHandle) -> bool {
+    app.state::<Advisor>().starting.load(Ordering::Acquire)
+}
+
 pub fn start(app: &AppHandle) {
+    app.state::<Advisor>()
+        .starting
+        .store(true, Ordering::Release);
     let handle = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let workspace = handle.state::<Workspace>();
-        let Ok(snapshot) = workspace.load_snapshot() else {
-            return;
-        };
-        let run = &snapshot.run;
-        let endgame = !run.map_runs.is_empty()
-            || run.maps_completed > 0
-            || run.area_part.as_deref() == Some("Maps")
-            || (run.area_part.is_none()
-                && run
-                    .level
-                    .max(snapshot.linked_character.as_ref().map(|c| c.level))
-                    >= Some(65));
-        if endgame
-            && snapshot.linked_character.is_some()
-            && let Some(character) = snapshot.active_character
-        {
-            let _ = open(&handle, character, None, false, false, false);
-        }
+        open_at_start(&handle);
+        handle
+            .state::<Advisor>()
+            .starting
+            .store(false, Ordering::Release);
     });
+}
+
+fn open_at_start(app: &AppHandle) {
+    let workspace = app.state::<Workspace>();
+    let Ok(snapshot) = workspace.load_snapshot() else {
+        return;
+    };
+    let run = &snapshot.run;
+    let endgame = !run.map_runs.is_empty()
+        || run.maps_completed > 0
+        || run.area_part.as_deref() == Some("Maps")
+        || (run.area_part.is_none()
+            && run
+                .level
+                .max(snapshot.linked_character.as_ref().map(|c| c.level))
+                >= Some(65));
+    if endgame
+        && snapshot.linked_character.is_some()
+        && let Some(character) = snapshot.active_character
+    {
+        let _ = open(app, character, None, false, false, false);
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -286,6 +309,7 @@ struct Finished {
     skills: Vec<PobSkillOption>,
     baseline: AdviceBaseline,
     sections: Vec<(AdviceSection, Option<String>, Vec<AdviceRow>)>,
+    equipment: Option<pob_engine::Equipment>,
 }
 
 const SECTIONS: [AdviceSection; 6] = [
@@ -297,7 +321,7 @@ const SECTIONS: [AdviceSection; 6] = [
     AdviceSection::Supports,
 ];
 
-impl Key {
+impl Inputs {
     fn disk_path(&self, workspace: &Workspace) -> Option<std::path::PathBuf> {
         self.version.as_ref()?;
         let key = wayofexile_core::upload::payload_hash(&serde_json::to_string(self).ok()?);
@@ -306,23 +330,24 @@ impl Key {
                 .paths()
                 .data_dir()
                 .join("advisor-cache")
-                .join(format!("v1-{key}.json")),
+                .join(format!("v2-{key}.json")),
         )
     }
 }
 
 impl Job {
     fn restore(&mut self, workspace: &Workspace) -> Option<()> {
-        let key = self.key.as_ref()?;
-        let path = key.disk_path(workspace)?;
+        let inputs = &self.key.as_ref()?.inputs;
+        let path = inputs.disk_path(workspace)?;
         let saved: Finished = store::read_json_opt(&path).ok()??;
-        if key.rules != saved.rules
-            || key.version.as_ref() != Some(&saved.version)
+        if inputs.rules != saved.rules
+            || inputs.version.as_ref() != Some(&saved.version)
             || saved.sections.len() != SECTIONS.len()
         {
             return None;
         }
         self.set_baseline(saved.baseline);
+        self.equipment = saved.equipment;
         self.page.version = saved.version;
         self.page.meta = Some(saved.meta);
         self.page.skills = saved.skills;
@@ -346,7 +371,8 @@ impl Job {
         if self.page.status != "ready" {
             return None;
         }
-        let path = self.key.as_ref()?.disk_path(workspace)?;
+        let inputs = &self.key.as_ref()?.inputs;
+        let path = inputs.disk_path(workspace)?;
         let sections = SECTIONS
             .into_iter()
             .map(|kind| {
@@ -357,12 +383,13 @@ impl Job {
         Some((
             path,
             Finished {
-                rules: self.key.as_ref()?.rules.to_owned(),
+                rules: inputs.rules.to_owned(),
                 version: self.page.version.clone(),
                 sections,
                 skills: self.page.skills.clone(),
                 meta: self.page.meta.clone()?,
                 baseline: self.page.baseline.clone()?,
+                equipment: self.equipment.clone(),
             },
         ))
     }
@@ -371,11 +398,16 @@ impl Job {
 fn persist(app: &AppHandle, generation: u64) {
     let state = app.state::<Advisor>();
     let saved = {
-        let cache = state.cache.lock().unwrap_or_else(PoisonError::into_inner);
-        if cache.active.page.generation != generation {
+        let mut cache = state.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        let job = &mut cache.active;
+        if job.page.generation != generation {
             return;
         }
-        cache.active.finished(&app.state::<Workspace>())
+        job.equipment = job
+            .key
+            .as_ref()
+            .and_then(|key| pob_engine::equipment(app, generation, &key.inputs.xml));
+        job.finished(&app.state::<Workspace>())
     };
     let Some((path, saved)) = saved else { return };
     let Ok(bytes) = serde_json::to_vec(&saved) else {
@@ -393,7 +425,7 @@ fn persist(app: &AppHandle, generation: u64) {
         .filter(|e| {
             let name = e.file_name();
             let name = name.to_string_lossy();
-            name.starts_with("v1-") && name.ends_with(".json")
+            name.starts_with('v') && name.ends_with(".json")
         })
         .collect();
     paths.sort_by_key(|e| std::cmp::Reverse(e.metadata().and_then(|m| m.modified()).ok()));
@@ -466,7 +498,6 @@ fn group_payments(rows: &mut Vec<AdviceRow>) {
 
 impl Job {
     fn rank(&mut self, section: AdviceSection) {
-        let Some(key) = &self.key else { return };
         let Some(baseline) = self.page.baseline.as_ref() else {
             return;
         };
@@ -476,9 +507,9 @@ impl Job {
         (result.rows, result.conditional, _) = partition_and_rank_rows(
             section,
             result.candidates.clone(),
-            key.objective,
+            self.page.preferences.objective,
             baseline,
-            &key.deaths,
+            &self.deaths,
             self.prices.snapshot.as_ref(),
         );
         if section == AdviceSection::Passives {
@@ -504,12 +535,31 @@ impl Job {
     }
 
     fn set_baseline(&mut self, baseline: AdviceBaseline) {
-        if let Some(key) = &self.key {
-            let baseline = sanitize_baseline(baseline);
-            self.page.target = survival_target_type(&baseline, &key.deaths)
+        self.page.baseline = Some(sanitize_baseline(baseline));
+        self.retarget();
+    }
+
+    fn retarget(&mut self) {
+        if let Some(baseline) = &self.page.baseline {
+            self.page.target = survival_target_type(baseline, &self.deaths)
                 .as_str()
                 .to_owned();
-            self.page.baseline = Some(baseline);
+        }
+    }
+
+    fn rerank(&mut self, fresh: Page, deaths: DeathTypeCounts) {
+        let changed =
+            self.page.preferences.objective != fresh.preferences.objective || self.deaths != deaths;
+        self.page.preferences = fresh.preferences;
+        self.page.save_error = fresh.save_error;
+        self.page.managed_runtime = fresh.managed_runtime;
+        self.page.tagged_target = fresh.tagged_target;
+        self.deaths = deaths;
+        if changed {
+            self.retarget();
+            for section in SECTIONS {
+                self.rank(section);
+            }
         }
     }
 
@@ -590,6 +640,7 @@ fn calculate(app: &AppHandle, generation: u64, cached: bool) -> Result<(), Strin
             job.page.version = summary.runtime_version;
         });
         if reused {
+            persist(app, generation);
             return Ok(());
         }
         for (section, shown) in SECTIONS.into_iter().zip(&mut published) {
@@ -634,10 +685,22 @@ fn calculate(app: &AppHandle, generation: u64, cached: bool) -> Result<(), Strin
     }
 }
 
-fn refresh_prices(app: AppHandle, market: Market, generation: u64, retry: bool) {
+fn refresh_prices(app: &AppHandle, job: &mut Job, retry: bool) {
+    let Some(market) = job.market.clone().filter(|_| job.prices.due(retry)) else {
+        return;
+    };
+    if job.prices.snapshot.is_none() {
+        job.page.price_status = "loading";
+    }
+    let app = app.clone();
+    let generation = job.page.generation;
     tauri::async_runtime::spawn(async move {
         let prices = market.refresh(retry).await;
-        update(&app, generation, None, |job| job.update_prices(prices));
+        update(&app, generation, None, |job| {
+            if job.market.as_ref() == Some(&market) {
+                job.update_prices(prices);
+            }
+        });
     });
 }
 
@@ -709,16 +772,13 @@ fn open(
     };
     let market = Market::new(&workspace, &snapshot.settings.upload.server, league);
     let key = Key {
-        rules: wayofexile_core::pob_worker::advice_rules(),
-        version: wayofexile_core::pob_calc::runtime_version(&runtime),
         character,
-        build: snapshot.active_build.map(|b| b.id),
-        xml,
-        runtime,
-        market: market.clone(),
-        options,
-        deaths,
-        objective: page.preferences.objective,
+        inputs: Inputs {
+            rules: wayofexile_core::pob_worker::advice_rules(),
+            version: wayofexile_core::pob_calc::runtime_version(&runtime),
+            xml,
+            options,
+        },
     };
     let job = &mut cache.active;
     let current = job.key.as_ref() == Some(&key);
@@ -728,20 +788,19 @@ fn open(
             state.run_now.store(job.page.generation, Ordering::Release);
         }
         job.page.paused = playing(app, job.page.generation);
-        job.page.preferences = page.preferences;
-        job.page.save_error = page.save_error;
-        job.page.revision += 1;
-        if let Some(market) = market
-            && job.prices.due(retry_prices)
-        {
-            refresh_prices(app.clone(), market, job.page.generation, retry_prices);
+        job.rerank(page, deaths);
+        if job.market != market {
+            job.market.clone_from(&market);
+            job.update_prices(market.as_ref().map(Market::read).unwrap_or_default());
         }
+        refresh_prices(app, job, retry_prices);
+        job.page.revision += 1;
         return Ok(job.page.clone());
     }
     if workspace.active_character_key().map_err(text)? != key.character {
         return Err("The selected character changed. Open Advisor again.".to_owned());
     }
-    let generation = pob_engine::activate_advice(app, key.options.clone());
+    let generation = pob_engine::activate_advice(app, key.inputs.options.clone());
     let previous = std::mem::take(&mut cache.active);
     if previous.page.status == "ready" && !(retry && current) {
         cache.recent.push_front(previous);
@@ -754,13 +813,13 @@ fn open(
     cache.recent.truncate(2);
     let mut cached = saved.is_some() && !retry;
     if let Some(mut saved) = saved.filter(|_| !retry) {
-        saved.page.preferences = page.preferences;
-        saved.page.save_error = page.save_error;
+        saved.rerank(page, deaths);
         cache.active = saved;
     } else {
         page.status = "loading";
         cache.active = Job {
             key: Some(key),
+            deaths,
             page,
             ..Job::default()
         };
@@ -771,24 +830,28 @@ fn open(
     }
     job.page.generation = generation;
     job.page.paused = playing(app, generation);
-    if let Some(market) = market {
-        job.update_prices(market.read());
-        if job.prices.due(retry) {
-            if job.prices.snapshot.is_none() {
-                job.page.price_status = "loading";
-            }
-            refresh_prices(app.clone(), market, generation, retry);
-        }
-    }
-    let handle = app.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        if let Err(err) = calculate(&handle, generation, cached) {
-            update(&handle, generation, None, |job| {
-                job.page.status = "error";
-                job.page.error = Some(err);
+    job.market.clone_from(&market);
+    job.update_prices(market.as_ref().map(Market::read).unwrap_or_default());
+    refresh_prices(app, job, retry);
+    let served = cached
+        && job
+            .key
+            .as_ref()
+            .zip(job.equipment.as_ref())
+            .is_some_and(|(key, equipment)| {
+                pob_engine::restore_equipment(app, generation, &runtime, &key.inputs.xml, equipment)
             });
-        }
-    });
+    if !served {
+        let handle = app.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            if let Err(err) = calculate(&handle, generation, cached) {
+                update(&handle, generation, None, |job| {
+                    job.page.status = "error";
+                    job.page.error = Some(err);
+                });
+            }
+        });
+    }
     Ok(job.page.clone())
 }
 

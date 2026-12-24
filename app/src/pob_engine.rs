@@ -3,15 +3,15 @@ use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, PoisonError, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use reqwest::Client;
 use reqwest::redirect::Policy;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
 use wayofexile_core::advice::{AdviceLoadMeta, AdviceLoadOptions, AdviceResponse, AdviceSection};
 use wayofexile_core::model::{
@@ -42,9 +42,7 @@ const MAX_RUNTIME_DOWNLOAD_BYTES: usize = 220 * 1024 * 1024;
 const MAX_REDIRECTS: usize = 5;
 
 static WORKER_SEQ: AtomicU64 = AtomicU64::new(0);
-
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+static STATUS_REVISION: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Default)]
 struct EngineCache {
@@ -103,7 +101,10 @@ impl WorkerHandle {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
-            cmd.creation_flags(CREATE_NO_WINDOW);
+            use windows_sys::Win32::System::Threading::{
+                BELOW_NORMAL_PRIORITY_CLASS, CREATE_NO_WINDOW,
+            };
+            cmd.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
         }
         let mut child = match cmd.spawn() {
             Ok(child) => child,
@@ -378,6 +379,7 @@ fn stop_idle_worker(app: &AppHandle, seq: u64, wake: &Receiver<()>) {
 pub struct PobEngine {
     cache: Mutex<EngineCache>,
     io: Mutex<Option<WorkerHandle>>,
+    io_requests: AtomicUsize,
     shutting_down: AtomicBool,
 }
 
@@ -386,8 +388,23 @@ impl PobEngine {
         Self {
             cache: Mutex::new(EngineCache::default()),
             io: Mutex::new(None),
+            io_requests: AtomicUsize::new(0),
             shutting_down: AtomicBool::new(false),
         }
+    }
+
+    fn lock_io(&self) -> MutexGuard<'_, Option<WorkerHandle>> {
+        self.io_requests.fetch_add(1, Ordering::AcqRel);
+        let slot = self.io.lock().unwrap_or_else(PoisonError::into_inner);
+        self.io_requests.fetch_sub(1, Ordering::AcqRel);
+        slot
+    }
+
+    fn lock_io_after_requests(&self) -> MutexGuard<'_, Option<WorkerHandle>> {
+        while self.io_requests.load(Ordering::Acquire) > 0 {
+            thread::sleep(Duration::from_millis(1));
+        }
+        self.io.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -448,6 +465,7 @@ fn status_from_workspace(app: &AppHandle) -> PobEngineStatus {
     };
     let engine = app.state::<PobEngine>();
     let cache = engine.cache.lock().unwrap_or_else(PoisonError::into_inner);
+    let revision = STATUS_REVISION.fetch_add(1, Ordering::Relaxed) + 1;
     let matching_runtime = runtime
         .as_ref()
         .is_some_and(|dir| cache.runtime_dir.as_ref() == Some(dir));
@@ -471,6 +489,7 @@ fn status_from_workspace(app: &AppHandle) -> PobEngineStatus {
     };
     PobEngineStatus {
         generation,
+        revision,
         available: runtime.is_some(),
         runtime_dir: runtime.map(|dir| dir.to_string_lossy().into_owned()),
         runtime_version,
@@ -554,7 +573,69 @@ pub fn current_generation(app: &AppHandle) -> u64 {
         .generation
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Equipment {
+    options: PobCalcOptions,
+    version: String,
+    summary: PobCalcSummary,
+}
+
+pub fn equipment(app: &AppHandle, generation: u64, xml: &str) -> Option<Equipment> {
+    let engine = app.state::<PobEngine>();
+    let cache = engine.cache.lock().unwrap_or_else(PoisonError::into_inner);
+    let loaded = xml_key(cache.runtime_dir.as_deref()?, "character", xml);
+    if cache.generation != generation || cache.loaded_xml_key.as_ref() != Some(&loaded) {
+        return None;
+    }
+    Some(Equipment {
+        options: cache.equipment_options(),
+        version: cache.runtime_version.clone()?,
+        summary: cache.last_summary.clone()?,
+    })
+}
+
+pub fn restore_equipment(
+    app: &AppHandle,
+    generation: u64,
+    runtime_dir: &Path,
+    xml: &str,
+    saved: &Equipment,
+) -> bool {
+    let x_key = xml_key(runtime_dir, "character", xml);
+    let installed = wayofexile_core::pob_calc::runtime_version(runtime_dir);
+    {
+        let engine = app.state::<PobEngine>();
+        let mut cache = engine.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        if cache.generation != generation
+            || cache.equipment_options() != saved.options
+            || installed.as_ref() != Some(&saved.version)
+            || cache
+                .runtime_version
+                .as_ref()
+                .is_some_and(|known| known != &saved.version)
+        {
+            return false;
+        }
+        if cache.loaded_xml_key.as_ref() != Some(&x_key) || cache.last_summary.is_none() {
+            cache.runtime_dir = Some(runtime_dir.to_path_buf());
+            cache.runtime_version = installed;
+            cache.loaded_xml_key = Some(x_key);
+            cache.last_summary = Some(saved.summary.clone());
+        }
+    }
+    emit_status(app, &status_from_workspace(app));
+    true
+}
+
 impl EngineCache {
+    fn equipment_options(&self) -> PobCalcOptions {
+        PobCalcOptions {
+            boss_mode: normalize_boss_mode(&self.last_options.boss_mode).to_owned(),
+            ..self.last_options.clone()
+        }
+    }
+
     fn reset(&mut self) {
         self.generation = self.generation.wrapping_add(1);
         self.loaded_xml_key = None;
@@ -583,13 +664,27 @@ pub fn set_equipment_options(app: &AppHandle, mut options: PobCalcOptions) -> Op
 }
 
 fn reset_calculation(app: &AppHandle) {
-    let current_runtime = app.state::<Workspace>().resolved_pob_runtime();
+    let workspace = app.state::<Workspace>();
+    let current_runtime = workspace.resolved_pob_runtime();
+    let current_xml = current_runtime.as_ref().and_then(|dir| {
+        let (source, xml) = workspace.active_pob_xml().ok().flatten()?;
+        Some(xml_key(dir, &source, &xml))
+    });
+    let installed = current_runtime
+        .as_deref()
+        .and_then(wayofexile_core::pob_calc::runtime_version);
     let engine = app.state::<PobEngine>();
-    engine
-        .cache
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .reset();
+    {
+        let mut cache = engine.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        if current_xml.is_some()
+            && cache.loaded_xml_key == current_xml
+            && installed.is_some()
+            && cache.runtime_version == installed
+        {
+            return;
+        }
+        cache.reset();
+    }
     if let Ok(mut io_slot) = engine.io.try_lock() {
         let should_stop = io_slot
             .as_ref()
@@ -667,10 +762,7 @@ fn ensure_loaded_locked(
             && cache.runtime_version.is_some()
             && installed != cache.runtime_version;
         equipment = wayofexile_core::pob_calc::EquipmentLoad {
-            options: PobCalcOptions {
-                boss_mode: normalize_boss_mode(&cache.last_options.boss_mode).to_owned(),
-                ..cache.last_options.clone()
-            },
+            options: cache.equipment_options(),
             needs_summary: runtime_changed
                 || cache.loaded_xml_key.as_ref() != Some(&x_key)
                 || cache.last_summary.is_none(),
@@ -789,7 +881,7 @@ pub fn calculate(app: &AppHandle, required_gen: Option<u64>) -> Result<PobEngine
         return Err("Load a character snapshot or select a PoB2 build first.".to_owned());
     };
     let engine = app.state::<PobEngine>();
-    let mut io_slot = engine.io.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut io_slot = engine.lock_io();
     let chosen_options = {
         let mut cache = engine.cache.lock().unwrap_or_else(PoisonError::into_inner);
         if cache.generation != initial_gen {
@@ -874,7 +966,7 @@ pub fn advice_chunk(
     token: &str,
 ) -> Result<Option<AdviceResponse>, String> {
     let engine = app.state::<PobEngine>();
-    let mut slot = engine.io.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut slot = engine.lock_io_after_requests();
     if current_generation(app) != generation || engine.shutting_down.load(Ordering::Acquire) {
         return Err("Advice cancelled".to_owned());
     }
@@ -919,7 +1011,7 @@ pub fn compare_item(
         return Ok(None);
     };
     let engine = app.state::<PobEngine>();
-    let mut io_slot = engine.io.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut io_slot = engine.lock_io();
     let options = {
         let cache = engine.cache.lock().unwrap_or_else(PoisonError::into_inner);
         if cache.generation != initial_gen || !current() {

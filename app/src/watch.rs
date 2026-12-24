@@ -8,9 +8,14 @@ use wayofexile_core::{Workspace, client_log_path};
 use crate::{build_import, pob_engine, state};
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+static SETTLED: AtomicBool = AtomicBool::new(false);
 
 pub fn is_active() -> bool {
     ACTIVE.load(Ordering::Acquire)
+}
+
+pub fn settled() -> bool {
+    SETTLED.load(Ordering::Acquire)
 }
 
 struct LogMark {
@@ -113,7 +118,7 @@ mod windows_loop {
         CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects,
     };
 
-    use super::{ACTIVE, LogMark, Source, sync};
+    use super::{ACTIVE, LogMark, SETTLED, Source, sync};
 
     const SETTLE: Duration = Duration::from_millis(250);
     const POLL_MS: u32 = 1_500;
@@ -188,6 +193,7 @@ mod windows_loop {
             let was_armed = ACTIVE.swap(armed, Ordering::AcqRel);
             let armed_at = Instant::now();
             sync(app, &mut mark, was_armed != armed);
+            SETTLED.store(true, Ordering::Release);
 
             let polling = armed && client_log_path(&settings).is_some_and(|log| log.is_file());
             let timeout = if polling {
@@ -252,6 +258,7 @@ fn run(app: &AppHandle) {
             });
         let was_armed = ACTIVE.swap(armed, Ordering::AcqRel);
         sync(app, &mut mark, was_armed != armed);
+        SETTLED.store(true, Ordering::Release);
         std::thread::sleep(POLL);
     }
 }

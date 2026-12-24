@@ -4470,6 +4470,10 @@ function workerWrites(app, exe) {
   return Number(writes);
 }
 
+function workerPriority(app, exe) {
+  return workerOutput(exe, workerQuery(app) + "(Get-Process -Id $worker[0].ProcessId).PriorityClass", "No worker priority");
+}
+
 function workerPids(app, exe) {
   return workerOutput(exe, `${workersOf(app)} | ForEach-Object { $_.ProcessId }`, "No worker list")
     .split(/\s+/)
@@ -5030,7 +5034,7 @@ async function main() {
       for (const lane of APP_LANES) {
         if (!values.only || values.only === "app" || values.only === lane) {
           if (lane === "advisor") {
-            lanes.push(advisorLane(ctx, check, workerWrites, workerPids));
+            lanes.push(advisorLane(ctx, check, { workerWrites, workerPids, workerPriority }));
             continue;
           }
           lanes.push(lane === "act2" ? catchUpAppLane(ctx) : lane === "pob" ? pobAppLane(ctx) : appLane(ctx, lane));
