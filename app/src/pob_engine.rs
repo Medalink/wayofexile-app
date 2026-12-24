@@ -488,23 +488,42 @@ pub fn current_generation(app: &AppHandle) -> u64 {
         .generation
 }
 
+impl EngineCache {
+    fn reset(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.loaded_xml_key = None;
+        self.loaded_key = None;
+        self.last_summary = None;
+        self.last_error = None;
+        self.calculating = false;
+        self.advice_options = None;
+        self.advice_summary = None;
+        self.advice_meta = None;
+        self.last_options.skill_group = None;
+        self.last_options.weapon_set = None;
+    }
+}
+
+pub fn set_equipment_options(app: &AppHandle, mut options: PobCalcOptions) -> Option<u64> {
+    let engine = app.state::<PobEngine>();
+    let mut cache = engine.cache.lock().unwrap_or_else(PoisonError::into_inner);
+    options.boss_mode = normalize_boss_mode(&options.boss_mode).to_owned();
+    if cache.last_options == options || engine.shutting_down.load(Ordering::Acquire) {
+        return None;
+    }
+    cache.reset();
+    cache.last_options = options;
+    Some(cache.generation)
+}
+
 fn reset_calculation(app: &AppHandle) {
     let current_runtime = app.state::<Workspace>().resolved_pob_runtime();
     let engine = app.state::<PobEngine>();
-    {
-        let mut cache = engine.cache.lock().unwrap_or_else(PoisonError::into_inner);
-        cache.generation = cache.generation.wrapping_add(1);
-        cache.loaded_xml_key = None;
-        cache.loaded_key = None;
-        cache.last_summary = None;
-        cache.last_error = None;
-        cache.calculating = false;
-        cache.advice_options = None;
-        cache.advice_summary = None;
-        cache.advice_meta = None;
-        cache.last_options.skill_group = None;
-        cache.last_options.weapon_set = None;
-    }
+    engine
+        .cache
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .reset();
     if let Ok(mut io_slot) = engine.io.try_lock() {
         let should_stop = io_slot
             .as_ref()
@@ -531,9 +550,15 @@ pub fn invalidate_and_trigger(app: &AppHandle) {
     trigger_background_calc(app);
 }
 
+pub fn begin_shutdown(app: &AppHandle) {
+    app.state::<PobEngine>()
+        .shutting_down
+        .store(true, Ordering::Release);
+}
+
 pub fn shutdown(app: &AppHandle) {
+    begin_shutdown(app);
     let engine = app.state::<PobEngine>();
-    engine.shutting_down.store(true, Ordering::Release);
     let worker = engine
         .io
         .lock()
@@ -554,7 +579,7 @@ fn ensure_loaded_locked(
     expected_gen: u64,
 ) -> Result<(String, Option<PobCalcSummary>), String> {
     if engine.shutting_down.load(Ordering::Acquire) {
-        return Err("PoB2 engine is shutting down".to_owned());
+        return Err("PoB2 calculation superseded".to_owned());
     }
     let x_key = xml_key(runtime_dir, source, xml);
     let mut f_key = full_key(&x_key, options);
@@ -686,11 +711,7 @@ fn ensure_loaded_locked(
     Ok((version, calc))
 }
 
-fn calculate_with_gen(
-    app: &AppHandle,
-    options: Option<PobCalcOptions>,
-    required_gen: Option<u64>,
-) -> Result<PobEngineStatus, String> {
+pub fn calculate(app: &AppHandle, required_gen: Option<u64>) -> Result<PobEngineStatus, String> {
     let initial_gen = required_gen.unwrap_or_else(|| current_generation(app));
     let workspace = app.state::<Workspace>();
     let runtime_dir = workspace.resolved_pob_runtime().ok_or_else(|| {
@@ -711,7 +732,7 @@ fn calculate_with_gen(
         if cache.advice_options.is_some() {
             PobCalcOptions::default()
         } else {
-            options.unwrap_or_else(|| cache.last_options.clone())
+            cache.last_options.clone()
         }
     };
     let my_gen = initial_gen;
@@ -748,25 +769,6 @@ fn calculate_with_gen(
     }
 }
 
-pub fn calculate(
-    app: &AppHandle,
-    options: Option<PobCalcOptions>,
-) -> Result<PobEngineStatus, String> {
-    if options.is_some()
-        && app
-            .state::<PobEngine>()
-            .cache
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .advice_options
-            .is_some()
-    {
-        crate::commands::clear_grade_and_bump_seq(app);
-        reset_calculation(app);
-    }
-    calculate_with_gen(app, options, None)
-}
-
 pub fn activate_advice(app: &AppHandle, options: AdviceLoadOptions) -> u64 {
     let engine = app.state::<PobEngine>();
     let mut cache = engine.cache.lock().unwrap_or_else(PoisonError::into_inner);
@@ -785,7 +787,7 @@ pub fn load_advice(
     app: &AppHandle,
     generation: u64,
 ) -> Result<(PobCalcSummary, AdviceLoadMeta), String> {
-    calculate_with_gen(app, None, Some(generation))?;
+    calculate(app, Some(generation))?;
     let engine = app.state::<PobEngine>();
     let cache = engine.cache.lock().unwrap_or_else(PoisonError::into_inner);
     if cache.generation == generation
@@ -826,7 +828,11 @@ pub fn advice_chunk(
     })
 }
 
-pub fn compare_item(app: &AppHandle, raw_text: &str) -> Result<Option<PobItemImpact>, String> {
+pub fn compare_item(
+    app: &AppHandle,
+    raw_text: &str,
+    current: impl Fn() -> bool,
+) -> Result<Option<PobItemImpact>, String> {
     let initial_gen = current_generation(app);
     let workspace = app.state::<Workspace>();
     let Some(runtime_dir) = workspace.resolved_pob_runtime() else {
@@ -839,7 +845,7 @@ pub fn compare_item(app: &AppHandle, raw_text: &str) -> Result<Option<PobItemImp
     let mut io_slot = engine.io.lock().unwrap_or_else(PoisonError::into_inner);
     let options = {
         let cache = engine.cache.lock().unwrap_or_else(PoisonError::into_inner);
-        if cache.generation != initial_gen {
+        if cache.generation != initial_gen || !current() {
             return Err("PoB2 calculation superseded".to_owned());
         }
         if cache.advice_options.is_some() {
@@ -857,6 +863,9 @@ pub fn compare_item(app: &AppHandle, raw_text: &str) -> Result<Option<PobItemImp
         &options,
         initial_gen,
     )?;
+    if !current() || stopping(app) || current_generation(app) != initial_gen {
+        return Err("PoB2 calculation superseded".to_owned());
+    }
     let req = serde_json::json!({
         "cmd": "compare_item",
         "rawText": raw_text,
@@ -923,7 +932,7 @@ pub fn trigger_background_calc(app: &AppHandle) {
                     return;
                 }
             }
-            let _ = calculate_with_gen(&handle, None, Some(my_gen));
+            let _ = calculate(&handle, Some(my_gen));
         });
 }
 

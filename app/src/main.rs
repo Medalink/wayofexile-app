@@ -93,7 +93,10 @@ fn on_window_event(window: &tauri::Window, event: &WindowEvent) {
     match event {
         WindowEvent::Focused(focused) => advisor::window_focus(window.app_handle(), *focused),
         WindowEvent::Moved(_) | WindowEvent::Resized(_) => window_state::record(window, false),
-        WindowEvent::CloseRequested { .. } => window_state::record(window, true),
+        WindowEvent::CloseRequested { .. } => {
+            pob_engine::begin_shutdown(window.app_handle());
+            window_state::record(window, true);
+        }
         WindowEvent::Destroyed => {
             window_state::flush_now();
             hotkey::stop();

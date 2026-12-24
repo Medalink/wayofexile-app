@@ -845,15 +845,6 @@ fn save_poeninja_snapshot_inner(
         active_build.as_ref(),
     )
     .map_err(text)?;
-    let had_verdict = if is_auto {
-        workspace
-            .load_snapshot()
-            .ok()
-            .and_then(|snap| snap.last_graded_item)
-            .is_some()
-    } else {
-        false
-    };
     let saved = workspace
         .save_linked_character(char_key, linked, Some(xml), only_if_url_matches)
         .map_err(text)?;
@@ -865,7 +856,7 @@ fn save_poeninja_snapshot_inner(
         crate::pob_engine::invalidate_keep_grade(app);
         let snap = publish(app)?;
         crate::pob_engine::trigger_background_calc(app);
-        crate::commands::recompare_last_item(app, had_verdict);
+        crate::commands::recompare_last_item(app, None);
         Ok(snap)
     } else {
         crate::pob_engine::invalidate_state(app);

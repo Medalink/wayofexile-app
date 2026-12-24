@@ -200,7 +200,7 @@ async function plainEquipment(exe, home, xml, base) {
   }
 }
 
-export async function advisorLane(ctx, check) {
+export async function advisorLane(ctx, check, workerWrites) {
   const root = path.join(ctx.root, "advisor");
   const requests = [];
   let code = 200;
@@ -316,8 +316,8 @@ export async function advisorLane(ctx, check) {
       let plainRing;
       const normalOptions = { skillGroup: 2, weaponSet: 2, bossMode: "None" };
       let normalRing;
-      await test("captures Equipment comparisons before visiting Advisor", async () => {
-        const dir = path.join(root, "comparisons");
+      const startEquipment = async (name) => {
+        const dir = path.join(root, name);
         fixture(dir, server, dual);
         const progress = path.join(dir, "progress.json");
         const p = read(progress);
@@ -330,11 +330,129 @@ export async function advisorLane(ctx, check) {
         await start(dir);
         assert.equal(await app.evaluate("document.body.dataset.view"), "journey");
         await click(app, "[data-nav=gear]");
+        return dir;
+      };
+      await test("captures Equipment comparisons before visiting Advisor", async () => {
+        await startEquipment("comparisons");
         plainRing = await invoke(app, "pob_compare_item", { raw: TEST_RING });
         const normal = await invoke(app, "pob_calc", { options: normalOptions });
         assert.equal(normal.calc.weaponSet, 2);
         normalRing = await invoke(app, "pob_compare_item", { raw: TEST_RING });
         assert.notDeepEqual(normalRing, plainRing);
+      });
+      const gradeRing = () => invoke(app, "grade_item_text", { raw: TEST_RING });
+      await test("publishes the verdict before announcing the item", async () => {
+        await startEquipment("announce");
+        await app.evaluate(`(async () => {
+          window.announcements = [];
+          let last = null;
+          const listen = window.__TAURI__.event.listen;
+          await listen("wayofexile:state", e => { last = e.payload.lastGradedItem; });
+          await listen("wayofexile:item-graded", e => window.announcements.push([last, e.payload]));
+        })()`);
+        const result = await gradeRing();
+        assert(result?.pobImpact);
+        await app.until("window.announcements.length", "grade event");
+        assert.deepEqual(await app.evaluate("window.announcements"), [[result, result]]);
+      });
+      for (const advice of [false, true]) {
+        await test("updates the last item for new Equipment settings " + (advice ? "after Advisor" : "before Advisor"), async () => {
+          await startEquipment(advice ? "after-advice" : "before-advice");
+          assert.deepEqual((await gradeRing()).pobImpact, plainRing);
+          await app.evaluate(`(async () => {
+            window.equipmentChanges = [];
+            await window.__TAURI__.event.listen("wayofexile:state", e => {
+              window.equipmentChanges.push(e.payload.lastGradedItem);
+            });
+          })()`);
+          let options = {};
+          for (const patch of [{ weaponSet: 2 }, { skillGroup: 2 }, { bossMode: "None" }]) {
+            if (advice) await invoke(app, "pob_advice", { character, retry: true });
+            await app.evaluate("window.equipmentChanges.length = 0");
+            options = { ...options, ...patch };
+            const next = await invoke(app, "pob_calc", { options });
+            const group = options.skillGroup ?? 1;
+            assert.equal(next.calc.mainSocketGroup, group);
+            assert.equal(next.calc.weaponSet, group, "each skill in this build uses its own weapon set");
+            if (options.bossMode) assert.equal(next.calc.bossMode, options.bossMode);
+            const expected = await invoke(app, "pob_compare_item", { raw: TEST_RING });
+            if (options.bossMode) assert.deepEqual(expected, normalRing);
+            await app.until("window.equipmentChanges.at(-1)?.pobImpact", "updated verdict");
+            const states = await app.evaluate("window.equipmentChanges");
+            assert.equal(states[0], null, "hide the previous verdict while recalculating");
+            for (const verdict of states.filter(Boolean)) assert.deepEqual(verdict.pobImpact, expected);
+            assert.deepEqual((await invoke(app, "app_state")).lastGradedItem.pobImpact, expected);
+          }
+        });
+      }
+      const restoredVerdict = async (reason) => {
+        await app.until('window.__TAURI__.core.invoke("app_state").then(s => !!s.lastGradedItem?.pobImpact)', reason, 10000);
+        return (await invoke(app, "app_state")).lastGradedItem;
+      };
+      await test("keeps the new Equipment verdict when Advisor interrupts recalculation", async () => {
+        await startEquipment("interrupted");
+        assert((await gradeRing()).pobImpact);
+        const result = await app.evaluate(`(async () => {
+          const { core, event } = window.__TAURI__;
+          const stop = await event.listen("wayofexile:state", ({ payload }) => {
+            if (payload.lastGradedItem) return;
+            stop();
+            document.querySelector("[data-nav=advisor]").click();
+          });
+          return core.invoke("pob_calc", { options: ${js(normalOptions)} }).catch(String);
+        })()`);
+        assert.equal(result, "PoB2 calculation superseded");
+        assert.deepEqual((await restoredVerdict("verdict after Advisor interrupted Equipment")).pobImpact, normalRing);
+      });
+      await test("recalculates an absent verdict with unchanged Equipment options", async () => {
+        const dir = await startEquipment("retry");
+        await invoke(app, "pob_calc", { options: normalOptions });
+        const original = await gradeRing();
+        assert(original?.pobImpact);
+        const file = path.join(dir, "last-item.json");
+        fs.unlinkSync(file);
+        assert.equal((await invoke(app, "app_state")).lastGradedItem, null);
+        await invoke(app, "pob_calc", { options: normalOptions });
+        assert.deepEqual(await restoredVerdict("verdict after Recalculate"), original);
+      });
+      await test("drops queued items before they reach PoB2", async () => {
+        await startEquipment("queue");
+        await invoke(app, "pob_compare_item", { raw: TEST_RING });
+        const before = workerWrites(app, ctx.appExe);
+        const results = await app.evaluate(`(async () => {
+          const invoke = window.__TAURI__.core.invoke;
+          const calc = invoke("pob_calc", { options: ${js(normalOptions)} });
+          const requests = [];
+          for (let i = 0; i < 8; i++) {
+            await new Promise(resolve => setTimeout(resolve, 6));
+            requests.push(invoke("grade_item_text", {
+              raw: ${js(TEST_RING)}.replace("Test Band", "Queued Band " + i)
+            }));
+          }
+          await new Promise(resolve => setTimeout(resolve, 12));
+          requests.push(invoke("grade_item_text", { raw: ${js(TEST_RING)} }));
+          await calc;
+          return Promise.all(requests);
+        })()`);
+        const writes = workerWrites(app, ctx.appExe) - before;
+        console.log("PoB2 worker writes for reload and burst", writes);
+        assert.deepEqual(results.at(-1)?.pobImpact, normalRing);
+        assert.deepEqual((await invoke(app, "app_state")).lastGradedItem, results.at(-1));
+        assert(writes > 0 && writes <= 3, "expected writes for the reload, at most one active item and the last copy, saw " + writes);
+      });
+      await test("closing while comparing keeps the previous verdict", async () => {
+        const dir = await startEquipment("closing");
+        assert((await gradeRing()).pobImpact);
+        const file = path.join(dir, "last-item.json");
+        const previous = read(file);
+        assert.equal(previous.grade.name, "Test Band");
+        await invoke(app, "pob_advice", { character, retry: true });
+        await app.evaluate(`(() => {
+          window.__TAURI__.core.invoke("grade_item_text", { raw: ${js(TEST_RING.replace("Test Band", "Pending Band"))} });
+          return true;
+        })()`);
+        await stop();
+        assert.deepEqual(read(file), previous);
       });
       const verifyComparison = async (expected) => {
         const started = performance.now();
@@ -1119,7 +1237,7 @@ Implicits: 0
         background.at(base + 44000, "[WINDOW] Lost focus");
         fs.appendFileSync(logFile, background.text());
         await invoke(app, "ingest_now");
-        await rows();
+        await ready();
         const result = await page();
         assert.equal(result.target, "fire");
         assert(
@@ -1131,11 +1249,13 @@ Implicits: 0
         assert.equal(result.meta.characterLevel, 93);
         const plain = (await invoke(app, "pob_status")).calc;
         assert.equal(plain.dpsMetricLabel, "Combined DPS");
-        const graphId = result.sections.passives.rows[0].addNodes[0];
+        const single = result.sections.passives.rows.find(row => row.addNodes.length === 1);
+        assert(single, "Advisor recommends a passive reachable in one point");
+        const [graphId] = single.addNodes;
         const snap = await invoke(app, "toggle_passive_node", { graphId, allocated: true });
         assert(snap.passiveChanges.added.includes(graphId));
         await app.until(
-          `${gen}>${result.generation} && document.querySelector(".ad-fresh")?.textContent.includes("live change")`,
+          `${gen}>${result.generation} && document.querySelector(".ad-fresh")?.textContent.includes("live change applied")`,
           "live passive applied",
           30000,
         );

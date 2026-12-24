@@ -1,6 +1,5 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use fleet_updater::Track;
 use serde::Serialize;
@@ -20,7 +19,6 @@ use crate::{clipboard, hotkey, overlay, pob_engine, social, updater, upload, wat
 
 struct LastCompare {
     raw: String,
-    captured_at_ms: i64,
     pending: bool,
 }
 
@@ -36,16 +34,7 @@ struct PobEnrichment {
 }
 
 static GRADE_SEQ: AtomicU64 = AtomicU64::new(0);
-static GRADE_COMMIT_LOCK: Mutex<()> = Mutex::new(());
-static LAST_COMPARE_RAW: Mutex<Option<LastCompare>> = Mutex::new(None);
-
-fn now_epoch_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .ok()
-        .and_then(|elapsed| i64::try_from(elapsed.as_millis()).ok())
-        .unwrap_or(0)
-}
+static LAST_COMPARE: Mutex<Option<LastCompare>> = Mutex::new(None);
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -60,16 +49,6 @@ pub fn emit_grade_status(app: &AppHandle, reason: &'static str, message: Option<
         "wayofexile:grade-status",
         &GradeStatusEvent { reason, message },
     );
-}
-
-fn remember_compare_raw(raw: &str) {
-    *LAST_COMPARE_RAW
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner) = Some(LastCompare {
-        raw: raw.to_owned(),
-        captured_at_ms: now_epoch_ms(),
-        pending: true,
-    });
 }
 
 pub fn format_pob_compare_error(err: &str) -> String {
@@ -89,51 +68,56 @@ fn is_grade_seq_current(seq: u64) -> bool {
     GRADE_SEQ.load(Ordering::Acquire) == seq
 }
 
-pub fn clear_grade_and_bump_seq(app: &AppHandle) {
-    let _guard = GRADE_COMMIT_LOCK
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
-    GRADE_SEQ.fetch_add(1, Ordering::AcqRel);
-    *LAST_COMPARE_RAW
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner) = None;
-    let _ = app.state::<Workspace>().clear_last_graded_item();
+fn last_compare() -> std::sync::MutexGuard<'static, Option<LastCompare>> {
+    LAST_COMPARE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-pub fn recompare_last_item(app: &AppHandle, had_verdict_on_screen: bool) {
-    let last = {
-        let guard = LAST_COMPARE_RAW
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        guard
-            .as_ref()
-            .map(|entry| (entry.raw.clone(), entry.captured_at_ms, entry.pending))
-    };
-    let Some((raw, captured_at_ms, pending)) = last else {
-        return;
-    };
-    if !pending && !had_verdict_on_screen {
-        return;
+pub fn clear_grade_and_bump_seq(app: &AppHandle) {
+    clear_grade(app, None);
+}
+
+fn clear_grade(app: &AppHandle, expected: Option<u64>) -> bool {
+    let mut last = last_compare();
+    if pob_engine::stopping(app) || expected.is_some_and(|seq| !is_grade_seq_current(seq)) {
+        return false;
     }
-    if captured_at_ms <= 0 || !pob_engine::is_ready_for_compare(app) {
-        return;
-    }
+    next_grade_seq();
+    *last = None;
+    let _ = app.state::<Workspace>().clear_last_graded_item();
+    true
+}
+
+pub fn recompare_last_item(app: &AppHandle, expected: Option<u64>) {
+    let (raw, seq) = {
+        let last = last_compare();
+        let Some(entry) = last.as_ref() else {
+            return;
+        };
+        if pob_engine::stopping(app) || expected.is_some_and(|seq| !is_grade_seq_current(seq)) {
+            return;
+        }
+        (entry.raw.clone(), next_grade_seq())
+    };
     let handle = app.clone();
-    let seq = next_grade_seq();
     let _ = std::thread::Builder::new()
         .name("pob-recompare".to_owned())
         .spawn(move || {
-            if !is_grade_seq_current(seq) {
+            if !is_grade_seq_current(seq) || pob_engine::stopping(&handle) {
                 return;
             }
             let workspace = handle.state::<Workspace>();
             let Ok((context, heuristic)) = workspace.grade_item_only(&raw) else {
                 return;
             };
-            let enriched = apply_pob_enrichment(&handle, &raw, heuristic, seq);
-            if let Some(ref grade) = enriched.grade {
-                let _ = commit_grade_if_current(&handle, seq, &context, grade, pending);
-            }
+            let _ = finish_grade(
+                &handle,
+                &raw,
+                PendingGrade {
+                    seq,
+                    context,
+                    heuristic,
+                },
+            );
         });
 }
 
@@ -142,12 +126,10 @@ fn commit_grade_if_current(
     seq: u64,
     context: &str,
     grade: &ItemGrade,
-    emit_toast: bool,
 ) -> Result<bool, String> {
-    let guard = GRADE_COMMIT_LOCK
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+    let guard = last_compare();
     if !is_grade_seq_current(seq)
+        || pob_engine::stopping(app)
         || !app
             .state::<Workspace>()
             .save_last_graded_item(grade, context)
@@ -155,19 +137,27 @@ fn commit_grade_if_current(
     {
         return Ok(false);
     }
-    if let Some(entry) = LAST_COMPARE_RAW
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .as_mut()
-    {
-        entry.pending = false;
-    }
-    if emit_toast {
-        let _ = app.emit("wayofexile:item-graded", grade);
-    }
     drop(guard);
     let snapshot = publish(app)?;
-    Ok(is_grade_seq_current(seq) && snapshot.last_graded_item.is_some())
+    let Some(saved) = snapshot.last_graded_item else {
+        return Ok(false);
+    };
+    let mut last = last_compare();
+    if !is_grade_seq_current(seq)
+        || pob_engine::stopping(app)
+        || saved.name != grade.name
+        || saved.base != grade.base
+        || saved.slot != grade.slot
+    {
+        return Ok(false);
+    }
+    if let Some(entry) = last.as_mut()
+        && entry.pending
+    {
+        entry.pending = false;
+        let _ = app.emit("wayofexile:item-graded", &saved);
+    }
+    Ok(true)
 }
 
 fn publish_after<T>(
@@ -203,7 +193,7 @@ fn apply_pob_enrichment(
     }
     let result = loop {
         let generation = pob_engine::current_generation(app);
-        let result = pob_engine::compare_item(app, raw);
+        let result = pob_engine::compare_item(app, raw, || is_grade_seq_current(seq));
         if result.as_ref().is_err_and(|err| err.contains("superseded"))
             && is_grade_seq_current(seq)
             && !pob_engine::stopping(app)
@@ -246,7 +236,8 @@ fn apply_pob_enrichment(
             failed: false,
         },
         Err(err) => {
-            if err.contains("superseded") {
+            if err.contains("superseded") || pob_engine::stopping(app) || !is_grade_seq_current(seq)
+            {
                 return PobEnrichment {
                     grade,
                     failed: false,
@@ -300,8 +291,14 @@ fn begin_grade(app: &AppHandle, raw: &str) -> Result<Option<PendingGrade>, Strin
         let _ = publish(app);
         return Ok(None);
     }
-    let seq = next_grade_seq();
-    remember_compare_raw(raw);
+    let seq = {
+        let mut last = last_compare();
+        *last = Some(LastCompare {
+            raw: raw.to_owned(),
+            pending: true,
+        });
+        next_grade_seq()
+    };
     let (context, heuristic) = app
         .state::<Workspace>()
         .grade_item_only(raw)
@@ -347,22 +344,21 @@ fn finish_grade(
         context,
         heuristic,
     } = request;
-    if !is_grade_seq_current(seq) {
+    if !is_grade_seq_current(seq) || pob_engine::stopping(app) {
         return Ok(None);
     }
     let pob_ready = pob_engine::is_ready_for_compare(app);
     let enriched = apply_pob_enrichment(app, raw, heuristic, seq);
     match enriched.grade {
         Some(ref g) => {
-            if !commit_grade_if_current(app, seq, &context, g, true)? {
+            if !commit_grade_if_current(app, seq, &context, g)? {
                 emit_grade_status(app, "superseded", None);
                 return Ok(None);
             }
             Ok(enriched.grade)
         }
         None => {
-            if is_grade_seq_current(seq) {
-                clear_grade_and_bump_seq(app);
+            if clear_grade(app, Some(seq)) {
                 if !enriched.failed {
                     let reason = empty_grade_reason(&app.state::<Workspace>(), pob_ready);
                     emit_grade_status(app, reason, None);
@@ -883,12 +879,32 @@ pub fn pob_calc(
     app: AppHandle,
     options: Option<PobCalcOptions>,
 ) -> Result<PobEngineStatus, String> {
-    pob_engine::calculate(&app, options)
+    let guard = last_compare();
+    let generation = options.and_then(|options| pob_engine::set_equipment_options(&app, options));
+    let workspace = app.state::<Workspace>();
+    let retry = if generation.is_some() {
+        let seq = next_grade_seq();
+        workspace.clear_last_graded_item().map_err(text)?;
+        Some(seq)
+    } else if guard.is_some() && !workspace.paths().last_item().is_file() {
+        Some(GRADE_SEQ.load(Ordering::Acquire))
+    } else {
+        None
+    };
+    drop(guard);
+    if generation.is_some() {
+        publish(&app)?;
+    }
+    let status = pob_engine::calculate(&app, generation);
+    if let Some(seq) = retry {
+        recompare_last_item(&app, Some(seq));
+    }
+    status
 }
 
 #[tauri::command(async)]
 pub fn pob_compare_item(app: AppHandle, raw: String) -> Result<Option<PobItemImpact>, String> {
-    pob_engine::compare_item(&app, &raw)
+    pob_engine::compare_item(&app, &raw, || true)
 }
 
 #[tauri::command]

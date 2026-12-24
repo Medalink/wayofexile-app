@@ -1861,9 +1861,9 @@ function mountGrader(slot) {
 function syncGrade(grade, emptyReason = null, emptyMessage = null) {
   if (emptyReason === "superseded") return;
   if (grade) lastGradeStatus = null;
-  const reason = grade ? null : (emptyReason ?? lastGradeStatus?.reason ?? null);
-  const message = grade ? null : (emptyMessage ?? lastGradeStatus?.message ?? null);
-  if (reason === "superseded") return;
+  const status = lastGradeStatus?.reason === "superseded" ? null : lastGradeStatus;
+  const reason = grade ? null : (emptyReason ?? status?.reason ?? null);
+  const message = grade ? null : (emptyMessage ?? status?.message ?? null);
   const sig = JSON.stringify([grade ?? null, reason, message]);
   if (sig === lastGradeSig) return;
   lastGradeSig = sig;

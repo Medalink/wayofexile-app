@@ -214,7 +214,8 @@ function mockPoeNinjaServer() {
       const headers = { "content-type": "text/plain; charset=utf-8" };
       if (state.lastModified) headers["last-modified"] = state.lastModified;
       res.writeHead(200, headers);
-      res.end(state.code);
+      if (state.holdCode) state.holdCode.then(() => res.end(state.code));
+      else res.end(state.code);
       return;
     }
     res.writeHead(404);
@@ -829,34 +830,36 @@ export async function appShellChecks({ root, appExe, shots, check, expectEqual, 
     });
 
     const char2 = "MapRefreshExile";
-    await check("shell 4: unchanged poe.ninja auto-refresh after map preserves verdict", async () => {
+    const refreshAfterMap = async (player, changed) => {
       const switchLog = logWriter();
       const swTs = Date.now() - 2000;
       switchLog.raw(swTs, "***** LOG FILE OPENING *****");
       switchLog.at(swTs + 100, "User agent: PoE poe2_production/tags/0.5.5h");
-      switchLog.at(swTs + 200, `: ${char2} (Stormweaver) is now level 85`);
+      switchLog.at(swTs + 200, `: ${player} (Stormweaver) is now level 85`);
       areaLines(switchLog, swTs + 300, "HideoutTiny", 70);
       fs.appendFileSync(fx.clientTxt, switchLog.text());
       await app.evaluate(`window.__TAURI__.core.invoke("ingest_now")`);
-      await app.evaluate(`window.__TAURI__.core.invoke("select_character", { name: ${js(char2)} })`);
+      await app.evaluate(`window.__TAURI__.core.invoke("select_character", { name: ${js(player)} })`);
       const builds = await app.evaluate(`window.__TAURI__.core.invoke("app_state").then((s) => s.builds)`);
       await app.evaluate(`window.__TAURI__.core.invoke("select_build", { buildId: ${js(builds[0].id)} })`);
-      const linkUrl = `https://poe.ninja/poe2/builds/standard/character/demo-acc/${char2}`;
+      const linkUrl = `https://poe.ninja/poe2/builds/standard/character/demo-acc/${player}`;
       const linkSnap = await app.evaluate(`window.__TAURI__.core.invoke("link_poeninja_character", { url: ${js(linkUrl)} })`);
 
       const progPath = path.join(home, "progress.json");
       const prog = JSON.parse(fs.readFileSync(progPath, "utf8"));
       const backdated = Date.now() - 20 * MINUTE;
-      if (!prog.linkedCharacters?.[char2]) {
-        throw new Error(`linkedCharacters missing ${char2}: pinned=${prog.pinnedCharacter} keys=${Object.keys(prog.linkedCharacters ?? {})} linkActive=${linkSnap?.activeCharacter}`);
+      if (!prog.linkedCharacters?.[player]) {
+        throw new Error(`linkedCharacters missing ${player}: pinned=${prog.pinnedCharacter} keys=${Object.keys(prog.linkedCharacters ?? {})} linkActive=${linkSnap?.activeCharacter}`);
       }
-      prog.linkedCharacters[char2].fetchedTsMs = backdated;
+      prog.linkedCharacters[player].fetchedTsMs = backdated;
       fs.writeFileSync(progPath, JSON.stringify(prog, null, 2));
       const seenBackdated = await app.evaluate(`window.__TAURI__.core.invoke("app_state").then((s) => s.linkedCharacter?.fetchedTsMs)`);
       expectEqual("backdated fetchedTsMs visible to app", seenBackdated, backdated);
 
-      await app.evaluate(`window.__TAURI__.core.invoke("grade_item_text", { raw: ${js(RARE_SCEPTRE_TEXT)} })`);
-      await app.until(`window.__TAURI__.core.invoke("app_state").then((s) => Boolean(s.lastGradedItem))`, "verdict exists before map refresh");
+      if (!changed) {
+        await app.evaluate(`window.__TAURI__.core.invoke("grade_item_text", { raw: ${js(RARE_SCEPTRE_TEXT)} })`);
+        await app.until(`window.__TAURI__.core.invoke("app_state").then((s) => Boolean(s.lastGradedItem))`, "verdict exists before map refresh");
+      }
 
       const cacheDir = path.join(home, "builds", "cache");
       if (fs.existsSync(cacheDir)) {
@@ -872,6 +875,10 @@ export async function appShellChecks({ root, appExe, shots, check, expectEqual, 
       fs.appendFileSync(fx.clientTxt, enterMap.text());
       await app.until(`window.__TAURI__.core.invoke("app_state").then((s) => s.run.areaId === "MapRustbowl")`, "watcher saw MapRustbowl", 8000);
       const afterMap = await app.evaluate(`window.__TAURI__.core.invoke("app_state").then((s) => ({ hasGrade: Boolean(s.lastGradedItem), char: s.activeCharacter, build: s.activeBuild?.id }))`);
+      if (changed) {
+        ninjaSrv.state.code = encodePobShareCode(makePobXml({ level: 88, itemName: "Renewed Spire" }));
+        ninjaSrv.state.holdCode = changed.promise;
+      }
       const enterHideout = logWriter();
       areaLines(enterHideout, t, "HideoutTiny", 70);
       fs.appendFileSync(fx.clientTxt, enterHideout.text());
@@ -887,12 +894,24 @@ export async function appShellChecks({ root, appExe, shots, check, expectEqual, 
         const diag = await app.evaluate(`window.__TAURI__.core.invoke("app_state").then((s) => ({ char: s.activeCharacter, conf: s.run.characterConfidence, level: s.run.level, areaId: s.run.areaId, inTown: s.run.inTown, url: s.linkedPoeninjaUrl, fetchedTsMs: s.linkedCharacter?.fetchedTsMs, mapRuns: s.run.mapRuns.slice(-2) }))`);
         throw new Error(`auto-refresh fetched poe.ninja after map: before=${fetchCountBefore} after=${afterCount} reqs=${JSON.stringify(ninjaSrv.requests)} diag=${JSON.stringify(diag)}`);
       }
+      if (changed) {
+        await app.evaluate(`(() => {
+          window.__TAURI__.core.invoke("grade_item_text", { raw: ${js(RARE_SCEPTRE_TEXT)} });
+          return true;
+        })()`);
+        changed.resolve();
+        await app.until(`window.__TAURI__.core.invoke("app_state").then(s =>
+          s.linkedCharacter?.level === 88 && s.linkedCharacter.fetchedTsMs > ${backdated} && s.lastGradedItem?.name === "Dread Song")`,
+          "new snapshot has the item compared during refresh", 10000);
+        return;
+      }
       await sleep(500);
       const snap = await app.evaluate(`window.__TAURI__.core.invoke("app_state")`);
       if (snap.lastGradedItem === null) {
         throw new Error(`verdict lost after unchanged refresh: afterMap=${JSON.stringify(afterMap)} afterHideout=${JSON.stringify(afterHideout)} afterFetchChar=${snap.activeCharacter} afterFetchBuild=${snap.activeBuild?.id} afterFetchTs=${snap.linkedCharacter?.fetchedTsMs}`);
       }
-    });
+    };
+    await check("shell 4: unchanged poe.ninja auto-refresh after map preserves verdict", () => refreshAfterMap(char2));
 
     await check("shell 4b: Advisor reload preserves completed and in-flight Equipment comparisons", async () => {
       const results = await app.evaluate(`(async () => {
@@ -912,6 +931,16 @@ export async function appShellChecks({ root, appExe, shots, check, expectEqual, 
       expectTrue("a competing reload cannot cancel the item", results.second);
       expectEqual("overlapping comparison was stored", results.saved, results.second);
       expectEqual("Advisor keeps Equipment impact", results.second.pobImpact, results.first.pobImpact);
+    });
+
+    await check("shell 4c: a changed poe.ninja refresh keeps the item compared during the fetch", async () => {
+      const changed = Promise.withResolvers();
+      try {
+        await refreshAfterMap("SecondMapExile", changed);
+      } finally {
+        changed.resolve();
+        delete ninjaSrv.state.holdCode;
+      }
     });
 
     await check("shell 6: deaths table shows date+time, caps at 50 rows, keeps focus and roving tabindex", async () => {

@@ -4366,6 +4366,23 @@ function listWorkerScratchDirs(pids = null) {
   }
 }
 
+function workerQuery(app) {
+  return `
+    $worker = @(Get-CimInstance Win32_Process -Filter "ParentProcessId = ${app.pid} AND Name = 'wayofexile-app.exe'" | Where-Object {
+      $_.ExecutablePath -eq $env:WAYOFEXILE_E2E_EXE -and $_.CommandLine.Contains("--pob-worker") -and $_.CommandLine.Contains("wayofexile-pob-worker-${app.pid}-")
+    })
+    if ($worker.Count -ne 1) { throw "Expected one PoB2 worker owned by this app" }
+  `;
+}
+
+function workerWrites(app, exe) {
+  const result = spawnSync("pwsh", ["-NoProfile", "-NonInteractive", "-Command", workerQuery(app) + "$worker[0].WriteOperationCount"], {
+    env: { ...process.env, WAYOFEXILE_E2E_EXE: exe }, windowsHide: true, encoding: "utf8",
+  });
+  if (result.status !== 0 || !result.stdout.trim()) throw new Error(result.stderr || "No worker counters");
+  return Number(result.stdout);
+}
+
 async function interruptComparison(app, exe) {
   const script = `
     $ErrorActionPreference = "Stop"
@@ -4393,10 +4410,7 @@ async function interruptComparison(app, exe) {
         }
         throw new Exception("Worker never read the comparison");
       }'
-    $worker = @(Get-CimInstance Win32_Process -Filter "ParentProcessId = ${app.pid} AND Name = 'wayofexile-app.exe'" | Where-Object {
-      $_.ExecutablePath -eq $env:WAYOFEXILE_E2E_EXE -and $_.CommandLine.Contains("--pob-worker") -and $_.CommandLine.Contains("wayofexile-pob-worker-${app.pid}-")
-    })
-    if ($worker.Count -ne 1) { throw "Expected one PoB2 worker owned by this app" }
+    ${workerQuery(app)}
     [Comparison.Worker]::Interrupt((Get-Process -Id $worker[0].ProcessId))
   `;
   const child = spawn("pwsh", ["-NoProfile", "-NonInteractive", "-Command", script], {
@@ -4922,7 +4936,7 @@ async function main() {
       for (const lane of APP_LANES) {
         if (!values.only || values.only === "app" || values.only === lane) {
           if (lane === "advisor") {
-            lanes.push(advisorLane(ctx, check));
+            lanes.push(advisorLane(ctx, check, workerWrites));
             continue;
           }
           lanes.push(lane === "act2" ? catchUpAppLane(ctx) : lane === "pob" ? pobAppLane(ctx) : appLane(ctx, lane));
