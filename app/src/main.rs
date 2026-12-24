@@ -5,6 +5,7 @@ mod advisor_prices;
 mod build_import;
 mod clipboard;
 mod commands;
+mod death_card;
 #[cfg(debug_assertions)]
 mod disk_ui;
 mod home;
@@ -155,8 +156,10 @@ fn main() {
             commands::tick_step,
             commands::tick_all_due,
             commands::toggle_campaign_bonus,
+            commands::dismiss_death_card,
             commands::tag_death,
             commands::set_atlas,
+            commands::set_experience,
             commands::set_manual_level,
             commands::set_pinned_character,
             commands::select_character,
@@ -180,6 +183,7 @@ fn main() {
             commands::upload_sync_now,
             commands::upload_link_code,
             commands::upload_unlink,
+            commands::upload_delete_all,
             commands::upload_list_characters,
             commands::upload_delete_character,
             commands::upload_keep_character,

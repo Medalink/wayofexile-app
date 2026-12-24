@@ -92,6 +92,7 @@ fn upload_view(host: &Host) -> UploadStatusView {
         server_error: validate_server(&server).err().map(text),
         server,
         registered: false,
+        auth_rejected: false,
         connected: false,
         linked: false,
         account_name: None,
@@ -251,6 +252,9 @@ commands! {
     Snapshot "set_atlas" (host, args) {
         done(host.ws.set_atlas(&arg!(args, "treeId", String), arg!(args, "delta", i32)))
     }
+    Snapshot "set_experience" (host, args) {
+        done(host.ws.set_experience(&arg!(args, "character", String), arg!(args, "level", u8), arg!(args, "percent", Option<f64>)))
+    }
     Snapshot "set_manual_level" (host, args) {
         done(host.ws.set_manual_level(arg!(args, "level", Option<u8>)))
     }
@@ -310,6 +314,7 @@ commands! {
     Desktop "discover_paths" (_host, _args) { val!(DiscoveredPaths::default()) }
     Desktop "grade_clipboard" (_host, _args) { Ok(Value::Null) }
     Desktop "copy_text" (_host, _args) { Ok(Value::Null) }
+    Desktop "dismiss_death_card" (_host, _args) { Ok(Value::Null) }
     Desktop "set_overlay_cursor_capture" (_host, _args) { Ok(Value::Null) }
     Desktop "update_info" (host, _args) { val!(updater_status(host)) }
     Desktop "update_check" (host, _args) { val!(updater_status(host)) }
@@ -318,6 +323,7 @@ commands! {
     Desktop "upload_check" (_host, _args) { desktop_only("Website sync") }
     Desktop "upload_sync_now" (_host, _args) { desktop_only("Website sync") }
     Desktop "upload_link_code" (_host, _args) { desktop_only("Website sync") }
+    Desktop "upload_delete_all" (_host, _args) { desktop_only("Website sync") }
     Desktop "upload_unlink" (_host, _args) { desktop_only("Website sync") }
     Desktop "upload_list_characters" (_host, _args) { desktop_only("Website sync") }
     Desktop "upload_delete_character" (_host, _args) { desktop_only("Website sync") }

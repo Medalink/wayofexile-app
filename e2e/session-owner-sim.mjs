@@ -63,7 +63,7 @@ function randInt(rng, lo, hi) {
   return lo + Math.floor(rng() * (hi - lo + 1));
 }
 
-function formatLine(tsMs, seq, kind, payload) {
+export function formatLine(tsMs, seq, kind, payload) {
   const head = `${stamp(tsMs)} ${241000000 + seq * 137} ${(0x3ef232e9 + seq * 137).toString(16)} [INFO Client 4242] `;
   switch (kind) {
     case "session_start":
@@ -112,7 +112,7 @@ function formatLine(tsMs, seq, kind, payload) {
   }
 }
 
-class IpcClient {
+export class IpcClient {
   constructor(cli, outDir) {
     this.child = spawn(cli, ["ipc", "--out", outDir], {
       env: cleanEnv(),
@@ -176,7 +176,7 @@ class IpcClient {
   }
 }
 
-function makeWorkspaceDirs(root) {
+export function makeWorkspaceDirs(root) {
   const dirs = {
     game: path.join(root, "game"),
     docs: path.join(root, "docs"),
@@ -1242,6 +1242,25 @@ export async function cFindings2Checks({ root, cli, check, expectEqual, expectTr
   const home = "HideoutFelled";
   const bank = FIRST_AREA;
   const enter = (areaId, level) => ["area", { areaId, level }];
+  await withLog("XP")("a pick moves an earlier map without moving the readings", known(80, 80), async ({ feed, pickAt, replay, ipc }) => {
+    const set = (character, percent) => ipc.call("set_experience", { character, level: 80, percent });
+    const owner = s => [s.activeCharacter, s.run.level, s.run.experienceReading?.percent ?? null, s.run.mapRuns.map(m => m.areaId)];
+    await feed(opening, mapA, xp(main, 80));
+    await set(main, 12.5);
+    await feed(closing, opening, mapA, xp(alt, 80));
+    await set(alt, 41.3);
+    const quiet = await feed(closing, opening, mapB);
+    expectEqual("last player has the quiet map", owner(quiet), [alt, 80, 41.3, [mapB, mapA]]);
+    await pickAt(main);
+    for (const state of [await feed(home, closing), await replay()]) {
+      expectEqual("only the map moves on click or replay", owner(state), [main, 80, 12.5, [mapB, mapA]]);
+    }
+    const back = await feed(opening, home, slain(alt));
+    expectEqual("the other reading stays on its character", owner(back), [alt, 80, 41.3, [mapA]]);
+    const next = await feed(xp(alt, 81));
+    expectEqual("next level ends only this reading", owner(next), [alt, 81, null, [mapA]]);
+    expectEqual("original level retains its own reading", owner(await pickAt(main)), [main, 80, 12.5, [mapB, mapA]]);
+  });
   for (const started of [false, true]) await case44("everyday 0 " + (started ? "levelled" : "unnamed"), stored(named("Dorvane", 90)), async ({ feed }) => {
     await feed(opening, mapA, slain("Dorvane"), closing, opening, mapB, closing);
     await feed(opening, CHARACTER_SELECT, bank, ...(started ? [xp("Fenwisp", 2)] : []), closing);

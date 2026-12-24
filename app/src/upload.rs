@@ -160,8 +160,28 @@ pub(crate) async fn ensure_registered_creds(
     server: &str,
 ) -> Result<(String, String), String> {
     let _op = op_lock().lock().await;
-    let (_, id, token) = ensure_registered(workspace, server).await?;
+    if require_enabled_server(workspace)?.1 != server {
+        return Err("The sync server changed.".to_owned());
+    }
+    let (_, id, token) = ensure_registered(workspace, server, false).await?;
     Ok((id, token))
+}
+
+pub(crate) async fn save_for_install<T>(
+    workspace: &Workspace,
+    server: &str,
+    install_id: &str,
+    save: impl FnOnce() -> wayofexile_core::Result<T>,
+) -> Result<(), String> {
+    let _op = op_lock().lock().await;
+    let disk = load_state(workspace);
+    if disk.server == server
+        && disk.install_id.as_deref() == Some(install_id)
+        && require_enabled_server(workspace).is_ok_and(|(_, current)| current == server)
+    {
+        save().map_err(state::text)?;
+    }
+    Ok(())
 }
 
 fn load_state(workspace: &Workspace) -> UploadState {
@@ -194,6 +214,8 @@ fn emit_status(app: &AppHandle) -> UploadStatusView {
     view
 }
 
+const REJECTED: &str = "The website rejected this connection (HTTP 401). Click Test connection or Sync now to reconnect.";
+
 pub fn status_view(app: &AppHandle) -> UploadStatusView {
     let workspace = app.state::<Workspace>();
     let cfg = workspace
@@ -218,6 +240,7 @@ pub fn status_view(app: &AppHandle) -> UploadStatusView {
         server,
         server_error,
         registered: disk.install_id.is_some() && disk.token.is_some(),
+        auth_rejected: disk.auth_rejected,
         connected: cfg.enabled && runtime.connected,
         linked: cfg.enabled && disk.linked,
         account_name: cfg.enabled.then(|| disk.account_name.clone()).flatten(),
@@ -225,14 +248,17 @@ pub fn status_view(app: &AppHandle) -> UploadStatusView {
         busy: ACTIVE_OPS.load(Ordering::Acquire) > 0,
         last_sync_ms: disk.last_sync_ms,
         total_uploads: disk.total_uploads,
-        last_error: runtime.last_error.clone(),
+        last_error: runtime
+            .last_error
+            .clone()
+            .or_else(|| (cfg.enabled && disk.auth_rejected).then(|| REJECTED.to_owned())),
         note: runtime.note.clone(),
         party_warning,
         log,
     }
 }
 
-pub fn on_settings_changed(app: &AppHandle) {
+pub fn on_settings_changed(app: &AppHandle, opted_in: bool) {
     let workspace = app.state::<Workspace>();
     let cfg = workspace
         .load_settings()
@@ -271,6 +297,8 @@ pub fn on_settings_changed(app: &AppHandle) {
             }
             drop(_op);
             emit_status(&handle);
+        } else if opted_in && disk.auth_rejected && check_connection(&handle).await.is_err() {
+            return;
         }
         trigger_if_on(&handle);
     });
@@ -450,7 +478,11 @@ async fn request_json<T: DeserializeOwned>(
         .send()
         .await
         .map_err(|err| ApiError::Message(format!("Could not reach sync server: {err}")))?;
-    let status = response.status();
+    check_status(response.status())?;
+    read_json_body(response).await.map_err(ApiError::Message)
+}
+
+fn check_status(status: reqwest::StatusCode) -> Result<(), ApiError> {
     if status.is_redirection() {
         return Err(ApiError::Message(
             "Refused redirect from sync server.".to_owned(),
@@ -470,40 +502,34 @@ async fn request_json<T: DeserializeOwned>(
             status.as_u16()
         )));
     }
-    read_json_body(response).await.map_err(ApiError::Message)
+    Ok(())
 }
 
-async fn request_empty(
-    method: reqwest::Method,
+enum DeleteError {
+    Timeout,
+    Unavailable,
+}
+
+async fn delete_request(
     url: &str,
     creds: (&str, &str),
-) -> Result<(), ApiError> {
-    let client = client_for(url)
-        .ok_or_else(|| ApiError::Message("Could not initialize HTTP client.".to_owned()))?;
-    let response = client
-        .request(method, url)
+) -> Result<reqwest::StatusCode, DeleteError> {
+    client_for(url)
+        .ok_or(DeleteError::Unavailable)?
+        .delete(url)
         .timeout(REQUEST_TIMEOUT)
         .header("x-install-id", creds.0)
         .bearer_auth(creds.1)
         .send()
         .await
-        .map_err(|err| ApiError::Message(format!("Could not reach sync server: {err}")))?;
-    let status = response.status();
-    if status.is_redirection() {
-        return Err(ApiError::Message(
-            "Refused redirect from sync server.".to_owned(),
-        ));
-    }
-    if status.as_u16() == 401 {
-        return Err(ApiError::Unauthorized);
-    }
-    if !status.is_success() {
-        return Err(ApiError::Message(format!(
-            "Sync server returned HTTP {}.",
-            status.as_u16()
-        )));
-    }
-    Ok(())
+        .map(|response| response.status())
+        .map_err(|err| {
+            if err.is_timeout() {
+                DeleteError::Timeout
+            } else {
+                DeleteError::Unavailable
+            }
+        })
 }
 
 fn require_enabled_server(
@@ -520,15 +546,27 @@ fn require_enabled_server(
 async fn ensure_registered(
     workspace: &Workspace,
     server: &str,
+    explicit: bool,
 ) -> Result<(UploadState, String, String), String> {
     let mut disk = load_state(workspace);
     disk.reset_for_server(server);
+    if disk.auth_rejected && !explicit {
+        return Err(REJECTED.to_owned());
+    }
     if let (Some(id), Some(token)) = (disk.install_id.clone(), disk.token.clone())
         && !id.is_empty()
         && !token.is_empty()
     {
         return Ok((disk, id, token));
     }
+    register_install(workspace, server, disk).await
+}
+
+async fn register_install(
+    workspace: &Workspace,
+    server: &str,
+    mut disk: UploadState,
+) -> Result<(UploadState, String, String), String> {
     let register_body = json!({
         "appVersion": wayofexile_core::VERSION,
         "platform": std::env::consts::OS,
@@ -544,6 +582,7 @@ async fn ensure_registered(
     if reply.install_id.trim().is_empty() || reply.token.trim().is_empty() {
         return Err("Sync server returned empty install credentials.".to_owned());
     }
+    disk.clear_credentials();
     disk.server = server.to_owned();
     disk.install_id = Some(reply.install_id.clone());
     disk.token = Some(reply.token.clone());
@@ -559,13 +598,9 @@ fn handle_api_error(
 ) -> (String, bool) {
     match err {
         ApiError::Unauthorized => {
-            disk.clear_credentials();
+            disk.auth_rejected = true;
             save_state_if_current(workspace, server, disk);
-            (
-                "Install credentials were rejected (HTTP 401). Click Test connection or Sync now to re-register."
-                    .to_owned(),
-                true,
-            )
+            (REJECTED.to_owned(), true)
         }
         ApiError::Message(msg) => (msg, false),
     }
@@ -582,6 +617,15 @@ pub async fn check_connection(app: &AppHandle) -> Result<UploadStatusView, Strin
 
 async fn check_connection_inner(app: &AppHandle) -> Result<(), String> {
     let _op = op_lock().lock().await;
+    check_connection_locked(app).await
+}
+
+async fn installation(server: &str, id: &str, token: &str) -> Result<MeReply, ApiError> {
+    let url = format!("{server}/api/v1/installs/me");
+    request_json(reqwest::Method::GET, &url, Some((id, token)), None).await
+}
+
+async fn check_connection_locked(app: &AppHandle) -> Result<(), String> {
     let workspace = app.state::<Workspace>();
     let (_, server) = match require_enabled_server(&workspace) {
         Ok(ok) => ok,
@@ -596,23 +640,27 @@ async fn check_connection_inner(app: &AppHandle) -> Result<(), String> {
         runtime.fail_streak = 0;
         runtime.next_auto_sync_ms = 0;
     }
-    let (mut disk, install_id, token) = match ensure_registered(&workspace, &server).await {
+    let (mut disk, install_id, token) = match ensure_registered(&workspace, &server, true).await {
         Ok(ok) => ok,
         Err(err) => {
             record_error(app, &err, true);
             return Err(err);
         }
     };
-    let url = format!("{server}/api/v1/installs/me");
-    match request_json::<MeReply>(
-        reqwest::Method::GET,
-        &url,
-        Some((&install_id, &token)),
-        None,
-    )
-    .await
-    {
+    match installation(&server, &install_id, &token).await {
+        Err(ApiError::Unauthorized) if disk.auth_rejected => {
+            if let Err(err) = register_install(&workspace, &server, disk).await {
+                record_error(app, &err, true);
+                return Err(err);
+            }
+            let mut runtime = RUNTIME.lock().unwrap_or_else(PoisonError::into_inner);
+            runtime.connected = true;
+            runtime.link_code = None;
+            runtime.last_error = None;
+            Ok(())
+        }
         Ok(me) => {
+            disk.auth_rejected = false;
             disk.linked = me.linked;
             disk.account_name = me.account_name;
             save_state_if_current(&workspace, &server, &disk);
@@ -810,6 +858,7 @@ async fn maybe_refresh_website_characters(
 }
 
 pub async fn list_characters(app: &AppHandle) -> WebsiteCharactersView {
+    let _op = op_lock().lock().await;
     let workspace = app.state::<Workspace>();
     let server = match require_enabled_server(&workspace) {
         Ok((_, server)) => server,
@@ -872,6 +921,7 @@ pub async fn delete_character(
     slug: String,
     name: String,
 ) -> WebsiteCharactersView {
+    let _op = op_lock().lock().await;
     let trimmed_slug = slug.trim();
     if !is_valid_slug(trimmed_slug) {
         return WebsiteCharactersView {
@@ -1060,6 +1110,13 @@ async fn sync_internal(app: &AppHandle, force: bool) -> Result<(), String> {
             return Err(err);
         }
     };
+    let saved = load_state(&workspace);
+    if saved.server == server && saved.auth_rejected {
+        if !force {
+            return Ok(());
+        }
+        check_connection_locked(app).await?;
+    }
     if !force {
         let wait_ms = {
             let runtime = RUNTIME.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1125,7 +1182,7 @@ async fn sync_internal(app: &AppHandle, force: bool) -> Result<(), String> {
     let running = timers_running(&workspace, &snapshot);
     let hash = payload_stable_hash(&payload);
 
-    let (mut disk, install_id, token) = match ensure_registered(&workspace, &server).await {
+    let (mut disk, install_id, token) = match ensure_registered(&workspace, &server, false).await {
         Ok(ok) => ok,
         Err(err) => {
             let wait = {
@@ -1288,7 +1345,7 @@ async fn request_link_code_inner(app: &AppHandle) -> Result<(), String> {
         let mut runtime = RUNTIME.lock().unwrap_or_else(PoisonError::into_inner);
         runtime.auth_paused = false;
     }
-    let (mut disk, install_id, token) = match ensure_registered(&workspace, &server).await {
+    let (mut disk, install_id, token) = match ensure_registered(&workspace, &server, false).await {
         Ok(ok) => ok,
         Err(err) => {
             record_error(app, &err, true);
@@ -1330,6 +1387,80 @@ async fn request_link_code_inner(app: &AppHandle) -> Result<(), String> {
     }
 }
 
+pub async fn delete_all(app: &AppHandle, server: &str) -> Result<UploadStatusView, String> {
+    let active = ActiveOpGuard::enter();
+    emit_status(app);
+    let outcome = delete_install(app, server).await;
+    drop(active);
+    let view = emit_status(app);
+    outcome.map(|_| view)
+}
+
+async fn delete_install(app: &AppHandle, server: &str) -> Result<(), String> {
+    let _op = op_lock().lock().await;
+    let workspace = app.state::<Workspace>();
+    let mut cfg = workspace.load_settings().map_err(state::text)?.upload;
+    let mut disk = load_state(&workspace);
+    if validate_server(&cfg.server).map_err(state::text)? != server || disk.server != server {
+        return Err(
+            "The server changed. Nothing was deleted. Check the address and try again.".to_owned(),
+        );
+    }
+    let (Some(id), Some(token)) = (&disk.install_id, &disk.token) else {
+        return Err("No saved connection for this website. Nothing was deleted.".to_owned());
+    };
+    cfg.enabled = false;
+    workspace
+        .update_settings(wayofexile_core::model::SettingsPatch {
+            upload: Some(cfg),
+            ..Default::default()
+        })
+        .map_err(|err| format!("Could not turn off uploads. Nothing was deleted. {err}"))?;
+    on_settings_changed(app, false);
+    state::publish(app)?;
+    let url = format!("{server}/api/v1/installs/me");
+    let missing = match delete_request(&url, (id, token)).await {
+        Ok(reqwest::StatusCode::NO_CONTENT) => false,
+        Ok(reqwest::StatusCode::UNAUTHORIZED) => {
+            if !matches!(installation(server, id, token).await, Err(ApiError::Unauthorized)) {
+                disk.auth_rejected = true;
+                save_state_if_current(&workspace, server, &disk);
+                return Err("Uploads are off. The website rejected deletion but did not confirm that this installation is gone. Your data may still be there. Try again.".to_owned());
+            }
+            true
+        }
+        Ok(status) if matches!(status.as_u16(), 404 | 405 | 501) => {
+            return Err("Uploads are off. This website cannot delete everything from the app yet. Nothing was deleted.".to_owned());
+        }
+        Ok(status) => {
+            return Err(format!(
+                "Uploads are off. The website did not confirm deletion (HTTP {}). Your characters and other data may still be there.",
+                status.as_u16()
+            ));
+        }
+        Err(DeleteError::Timeout) => return Err("Uploads are off. The website did not answer. It may already have deleted the data.".to_owned()),
+        Err(DeleteError::Unavailable) => return Err("Uploads are off. Could not reach the website. Your characters and other data may still be on the website.".to_owned()),
+    };
+    disk.clear_credentials();
+    let mut cache = load_website_chars_state(&workspace);
+    cache.characters_by_server.remove(server);
+    cache.last_checked_by_server.remove(server);
+    cache.kept_by_server.remove(server);
+    let cleared = store::write_json(&workspace.paths().upload_state(), &disk);
+    let cached = store::write_json(&website_chars_path(&workspace), &cache);
+    let guilds = workspace.replace_remote_guilds(Vec::new());
+    let note = if cleared.is_err() || cached.is_err() || guilds.is_err() {
+        Some("Uploads are off. Some website data could not be cleared on this computer.".to_owned())
+    } else if missing {
+        Some("The website no longer knows this installation. Uploads are off.".to_owned())
+    } else {
+        None
+    };
+    RUNTIME.lock().unwrap_or_else(PoisonError::into_inner).note = note;
+    state::publish(app)?;
+    Ok(())
+}
+
 pub async fn unlink(app: &AppHandle) -> Result<UploadStatusView, String> {
     let active = ActiveOpGuard::enter();
     emit_status(app);
@@ -1353,7 +1484,14 @@ async fn unlink_inner(app: &AppHandle) -> Result<(), String> {
     disk.reset_for_server(&server);
     if let (Some(install_id), Some(token)) = (disk.install_id.clone(), disk.token.clone()) {
         let url = format!("{server}/api/v1/installs/me/link");
-        if let Err(err) = request_empty(reqwest::Method::DELETE, &url, (&install_id, &token)).await
+        if let Err(err) = delete_request(&url, (&install_id, &token))
+            .await
+            .map_err(|_| {
+                ApiError::Message(
+                    "Could not reach the website. Check your connection and try again.".to_owned(),
+                )
+            })
+            .and_then(check_status)
         {
             let (msg, auth_failed) = handle_api_error(&workspace, &server, &mut disk, err);
             let mut runtime = RUNTIME.lock().unwrap_or_else(PoisonError::into_inner);

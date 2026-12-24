@@ -17,7 +17,7 @@ const CURSOR_POLL: Duration = Duration::from_millis(50);
 static CREATING: Mutex<()> = Mutex::new(());
 static CURSOR_CAPTURED: AtomicBool = AtomicBool::new(false);
 
-fn monitor_bounds(app: &AppHandle) -> (f64, f64, f64, f64) {
+pub(crate) fn monitor_bounds(app: &AppHandle) -> (f64, f64, f64, f64) {
     let Ok(Some(monitor)) = app.primary_monitor() else {
         return (0.0, 0.0, FALLBACK_SIZE.0, FALLBACK_SIZE.1);
     };
@@ -94,6 +94,7 @@ fn follow_cursor(app: AppHandle) {
     std::thread::spawn(move || {
         let mut last = None;
         while let Some(overlay) = app.get_webview_window(LABEL) {
+            crate::death_card::expire(&app);
             let point = cursor_point(&overlay);
             if point != last {
                 last = point;
@@ -109,6 +110,9 @@ pub fn should_show(config: &OverlayConfig, game_focused: bool) -> bool {
 }
 
 pub fn apply(app: &AppHandle, config: &OverlayConfig, game_focused: bool) -> Result<(), String> {
+    if !config.show_death_card || config.edit_mode || !should_show(config, game_focused) {
+        crate::death_card::dismiss(app);
+    }
     if !should_show(config, game_focused) {
         CURSOR_CAPTURED.store(false, Ordering::Relaxed);
         if let Some(existing) = app.get_webview_window(LABEL) {

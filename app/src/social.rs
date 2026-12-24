@@ -874,9 +874,10 @@ pub async fn sync_guilds(app: &AppHandle) -> Result<AppSnapshot, String> {
         }
         remote_guilds.push(guild);
     }
-    workspace
-        .replace_remote_guilds(remote_guilds)
-        .map_err(text)?;
+    upload::save_for_install(&workspace, &server, &install_id, || {
+        workspace.replace_remote_guilds(remote_guilds)
+    })
+    .await?;
     publish(app)
 }
 
@@ -937,7 +938,10 @@ pub async fn create_guild(
     if guild.role.is_none() {
         guild.role = Some("owner".to_owned());
     }
-    workspace.save_guild(guild).map_err(text)?;
+    upload::save_for_install(&workspace, &server, &install_id, || {
+        workspace.save_guild(guild)
+    })
+    .await?;
     publish(app)
 }
 
@@ -959,7 +963,10 @@ pub async fn join_guild(app: &AppHandle, invite_code: String) -> Result<AppSnaps
         guild.member_count = full.member_count;
         guild.character_count = full.character_count;
     }
-    workspace.save_guild(guild).map_err(text)?;
+    upload::save_for_install(&workspace, &server, &install_id, || {
+        workspace.save_guild(guild)
+    })
+    .await?;
     publish(app)
 }
 

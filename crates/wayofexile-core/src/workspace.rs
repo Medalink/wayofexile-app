@@ -673,6 +673,14 @@ impl Workspace {
                     dirty = true;
                 }
             }
+            dirty |= reducer::record_experience_losses(
+                all_events,
+                added_events.len(),
+                other_players,
+                &sessions,
+                self.game,
+                &mut progress,
+            );
             if settings.auto_select_build && identified.is_some() && !progress.waiting_for_character
             {
                 let reduced_after = &reducer::reduce_full_with_sessions(
@@ -1854,6 +1862,70 @@ impl Workspace {
         sync_shown_profile(&mut progress, &journal, &char_key);
         self.save_progress(&progress)?;
         Ok(progress)
+    }
+
+    pub fn set_experience(&self, character: &str, level: u8, percent: Option<f64>) -> Result<()> {
+        let _guard = self.guard();
+        let journal = self.load_events_cached()?;
+        let mut progress = self.load_progress()?;
+        let ts_ms = self
+            .log_now_ms()
+            .max(journal.events.last().map_or(0, |e| e.ts_ms));
+        let run = reducer::reduce_with_others(
+            &journal.events,
+            &journal.other_players,
+            self.game,
+            &progress,
+            ts_ms,
+        );
+        let (key, loaded) = loaded_character_state(&progress, &journal.other_players, &run);
+        if !loaded
+            || character != key
+            || run.level != Some(level)
+            || !(1..MAX_LEVEL).contains(&level)
+        {
+            return Err(Error::message(
+                "Choose a character and check its current level.",
+            ));
+        }
+        if let Some(percent) = percent {
+            if !(0.0..=99.9).contains(&percent) || (percent * 10.0).fract() != 0.0 {
+                return Err(Error::message(
+                    "Enter 0 to 99.9% with at most one decimal place.",
+                ));
+            }
+            let ts_ms = ts_ms.max(run.xp_level_started_ms.unwrap_or_default());
+            let readings = progress.experience.entry(key).or_default();
+            if let Some(last) = &run.experience_reading {
+                let recent = run.xp_active_ms.saturating_sub(last.active_ms) < 5 * 60_000;
+                let near_band = run
+                    .projected_xp_in_level
+                    .zip(run.xp_needed_in_level)
+                    .is_some_and(|(have, needed)| {
+                        let tenths = (1000.0 * have as f64 / needed as f64).round();
+                        (tenths - percent * 10.0).abs() <= 30.0
+                    });
+                if !(recent && near_band) {
+                    if percent < last.percent && run.xp_level_deaths == last.level_deaths {
+                        readings.clear();
+                    } else if recent {
+                        readings.pop();
+                    }
+                }
+            } else {
+                readings.clear();
+            }
+            readings.push(crate::model::ExperienceReading {
+                level,
+                percent,
+                ts_ms,
+                active_ms: run.xp_active_ms,
+                level_deaths: run.xp_level_deaths,
+            });
+        } else {
+            progress.experience.remove(&key);
+        }
+        self.save_progress(&progress)
     }
 
     pub fn set_manual_level(&self, level: Option<u8>) -> Result<ProgressState> {

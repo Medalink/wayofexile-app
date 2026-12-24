@@ -2,7 +2,7 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Way of Exile main and overlay windows",
-  "windows": ["main", "overlay"],
+  "windows": ["main", "overlay", "death"],
   "permissions": [
     "core:default"
   ]

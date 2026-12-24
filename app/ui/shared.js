@@ -1,3 +1,12 @@
+export const causeChoices = [
+  ["physical", "Physical"],
+  ["fire", "Fire"],
+  ["cold", "Cold"],
+  ["lightning", "Lightning"],
+  ["chaos", "Chaos"],
+  ["unsure", "Unsure"],
+];
+
 const ICON_PATHS = {
   place: ["M6.8 4.5L17.2 4.5Q18.5 4.5 18.5 5.8L18.5 9.7Q18.5 11 17.71 12.03L12.79 18.47Q12 19.5 11.21 18.47L6.29 12.03Q5.5 11 5.5 9.7L5.5 5.8Q5.5 4.5 6.8 4.5ZM11.91 7L12.09 7Q13 7 13 7.91L13 8.09Q13 9 12.09 9L11.91 9Q11 9 11 8.09L11 7.91Q11 7 11.91 7Z"],
   bolt: ["M12.28 5.08L7.72 11.92Q7 13 8.3 13L9.7 13Q11 13 11 14.3L11 18.7Q11 20 11.72 18.92L16.28 12.08Q17 11 15.7 11L14.3 11Q13 11 13 9.7L13 5.3Q13 4 12.28 5.08Z"],
@@ -94,6 +103,13 @@ export function fmtDateTime(ms, { seconds = false, logClock = false } = {}) {
     ...(logClock ? { timeZone: "UTC" } : {}),
   };
   return new Date(ms).toLocaleString(undefined, opts);
+}
+
+export function experienceAge(run) {
+  if (finite(run.xpPerHour) || !finite(run.experienceAgeSecs)) return "";
+  const mins = Math.floor(run.experienceAgeSecs / 60);
+  if (mins < 1) return "Set just now";
+  return "Set " + (mins < 60 ? mins + "m" : duration(run.experienceAgeSecs)) + " ago";
 }
 
 export function duration(secs) {
@@ -394,7 +410,7 @@ function xpContent(snap) {
       h("span", { class: "pw-xp-level" }, String(level)),
       h("div", { class: "pw-xp-track" },
         h("div", { class: "pw-xp-bar", style: { "--p": ratio } }, h("i")),
-        h("p", { class: "pw-xp-meta" }, h("b", null, rate.replace(" XP/h", "/h")), ` · ${duration(run.ttlSecs)}`, penalty ? h("span", { class: "pw-xp-penalty" }, ` · ${penalty}`) : null, lostNode))),
+        h("p", { class: "pw-xp-meta" }, h("b", null, experienceAge(run) || rate.replace(" XP/h", "/h")), experienceAge(run) ? null : ` · ${duration(run.ttlSecs)}`, penalty ? h("span", { class: "pw-xp-penalty" }, ` · ${penalty}`) : null, lostNode))),
   ];
 }
 
@@ -666,9 +682,9 @@ function xpriskContent(snap) {
     tagText = "0% floor · next death loses 0 XP";
     tagTone = "safe";
   } else if (hasProjected) {
-    const effectiveRiskFrac = Math.min(progress, riskFrac);
-    const effectivePct = Math.round(effectiveRiskFrac * 100);
-    const effectiveXp = atRisk > 0 ? Math.min(atRisk, Math.round(have)) : 0;
+    const effectiveRiskFrac = atRisk / needed;
+    const effectivePct = Math.round(effectiveRiskFrac * 1000) / 10;
+    const effectiveXp = atRisk;
     const farmingSecs = effectiveXp > 0 && finite(run.xpPerHour) && run.xpPerHour > 0
       ? Math.round((effectiveXp * 3600) / run.xpPerHour)
       : 0;
@@ -684,21 +700,23 @@ function xpriskContent(snap) {
       : `${segLabel} at risk · -${penaltyPct}% XP`;
   }
 
+  const age = experienceAge(run);
+  if (age) tagText += " · " + age;
   let band = null;
   if (penaltyPct > 0 && hasProjected && progress > 0) {
-    const left = Math.max(0, progress - riskFrac) * 100;
-    const width = Math.min(progress, riskFrac) * 100;
+    const width = atRisk / needed * 100;
+    const left = progress * 100 - width;
     band = h("span", {
       class: "pw-xprisk-band",
       dataset: { mode: "slice" },
       style: { left: `${left}%`, width: `${width}%` },
     });
   } else if (edit || (!hasProjected && riskFrac > 0)) {
-    const left = edit && penaltyPct === 0 ? 50 : 90;
+    const left = hasProjected ? Math.max(0, progress * 100 - 10) : edit && penaltyPct === 0 ? 50 : 90;
     band = h("span", {
       class: "pw-xprisk-band",
       dataset: { mode: "caliper" },
-      style: { left: `${left}%`, width: "10%" },
+      style: { left: `${left}%`, width: hasProjected ? `${Math.min(10, progress * 100)}%` : "10%" },
     });
   }
 
@@ -713,6 +731,10 @@ function xpriskContent(snap) {
       h("div", { class: "pw-xprisk-track", "aria-hidden": "true" },
         ...ticks,
         band,
+        edit && run.characterName && run.level && run.level < 100 ? h("span", {
+          class: "pw-xprisk-value", title: "Drag to set XP",
+          style: { left: hasProjected ? `${progress * 100}%` : penaltyPct === 0 ? "60%" : "100%" },
+        }, h("output")) : null,
         h("span", { class: "pw-xprisk-handle", dataset: { side: "left" }, title: "Drag to resize width" }),
         h("span", { class: "pw-xprisk-handle", dataset: { side: "right" }, title: "Drag to resize width" }))),
   ];

@@ -146,10 +146,15 @@
           <div class="jx-xp">
             <div class="jx-xp-head"><span class="jx-label" id="jx-xp-label">Experience</span><span class="jx-xp-text" id="jx-xp-text">-</span></div>
             <div class="jx-bar" id="jx-xp-bar" role="progressbar" aria-labelledby="jx-xp-label" aria-valuemin="0" aria-valuemax="100"><i></i></div>
+            <form id="xp-form" hidden>
+              <label><input class="sd-input" id="xp-percent" name="percent" type="number" min="0" max="99.9" step="0.1" inputmode="decimal" aria-label="Current experience percent" required> %</label>
+              <button class="sd-btn sd-btn-primary sd-btn-sm" type="submit">Set XP</button>
+              <button class="sd-btn sd-btn-ghost sd-btn-sm" type="button" hidden>Use estimate</button>
+            </form>
           </div>
           <div class="jx-hero-stats">
             <div class="jx-pace">
-              <div class="jx-stat-inline"><span class="jx-stat-k">XP/h</span><b class="jx-pace-val" id="jx-xph">-</b></div>
+              <div class="jx-stat-inline"><span class="jx-stat-k" id="xp-rate">XP/h</span><b class="jx-pace-val" id="jx-xph">-</b></div>
               <div class="jx-stat-inline"><span class="jx-stat-k">Next level</span><b class="jx-pace-val" id="jx-ttl">-</b></div>
             </div>
             <div class="jx-facts-inline">
@@ -747,6 +752,7 @@
               <label class="sd-check"><input type="checkbox" role="switch" id="ov-vendor-town"> Show vendor regex only in town</label>
               <label class="sd-check"><input type="checkbox" role="switch" id="ov-vendor-autocopy"> Auto-copy vendor regex when entering town</label>
               <label class="sd-check"><input type="checkbox" role="switch" id="ov-item-toast"> Show Ctrl+C item grade popup when Item widget is off</label>
+              <label class="sd-check"><input type="checkbox" role="switch" id="ov-death-card"> Show death causes for 20 seconds</label>
               <div class="sd-field">
                 <label class="sd-field-label" for="ov-opacity">Background opacity <output id="ov-opacity-out" for="ov-opacity">0%</output></label>
                 <input type="range" id="ov-opacity" min="0" max="100" step="1" value="0">
@@ -896,6 +902,9 @@
               <p class="pw-empty">Open Settings while sync is enabled to review characters on the website.</p>
             </div>
           </section>
+          <div class="sd-actions">
+            <button class="sd-btn" type="button" id="sy-delete-all" disabled>Delete everything on the website</button>
+          </div>
           <section class="pw-panel" aria-labelledby="sy-log-h">
             <header class="pw-panel-head"><h3 id="sy-log-h">Recent sync activity</h3><span class="pw-panel-meta" id="sy-log-count">0 uploads</span></header>
             <ol class="pw-log-list" id="sy-log" tabindex="0" aria-labelledby="sy-log-h"></ol>
@@ -1055,6 +1064,20 @@
 <div class="jx-detail" id="jx-detail" popover></div>
 <div class="jx-hovertip" id="jx-hovertip" role="tooltip" hidden></div>
 <div class="pw-tip eq-tip" id="eq-tooltip" role="tooltip" hidden></div>
+
+<dialog class="sd-dialog" id="delete-website" aria-labelledby="delete-title" aria-describedby="delete-scope delete-local">
+  <div class="sd-dialog-head"><h2 class="sd-dialog-title" id="delete-title">Delete everything on the website?</h2></div>
+  <div class="sd-dialog-body pw-stack">
+    <p id="delete-scope">This permanently deletes this installation’s characters, uploaded data, guild memberships and link to your account name from <b id="delete-server"></b>.</p>
+    <p>Guilds you own pass to another member. Empty guilds are deleted.</p>
+    <p id="delete-local">Uploads turn off first. Your local files stay. Other computers using a copy of this installation need uploads turned off too.</p>
+    <p id="delete-error" role="alert" hidden></p>
+  </div>
+  <div class="sd-dialog-foot">
+    <button class="sd-btn" type="button" autofocus>Cancel</button>
+    <button class="sd-btn sd-btn-primary" type="button" id="delete-confirm">Delete everything</button>
+  </div>
+</dialog>
 
 <dialog class="sd-dialog sd-dialog-lg jx-import" id="characters" aria-labelledby="chars-title">
   <div class="sd-dialog-head"><h2 class="sd-dialog-title" id="chars-title">Characters</h2>

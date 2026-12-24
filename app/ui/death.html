@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="en" data-theme="ink">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Way of Exile Death</title>
+  <link rel="stylesheet" href="signal/signal.css">
+  <style>
+    body { margin: 0; display: grid; grid-template-rows: auto 1fr; block-size: 100vh; gap: 8px; border: 1px solid var(--sd-danger); padding: 10px 12px; background: var(--sd-tone-1); color: var(--sd-fg); font-size: 16px; }
+    header { display: flex; gap: 12px; align-items: baseline; }
+    span { color: var(--sd-fg-muted); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+    strong, #dismiss { flex-shrink: 0; }
+    #dismiss { margin-left: auto; font-size: 14px; }
+    #causes { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+    #causes button { font-size: 14px; }
+  </style>
+</head>
+<body>
+  <header><strong>Cause of death</strong><span id="area"></span><button class="sd-btn sd-btn-sm" type="button" id="dismiss" tabindex="-1">Close</button></header>
+  <div id="causes"></div>
+  <script type="module" src="death.js"></script>
+</body>
+</html>

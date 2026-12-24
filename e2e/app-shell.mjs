@@ -102,6 +102,7 @@ export function mockSyncServer() {
   const deletedSlugs = [];
   const state = {
     mode: "ok",
+    deletions: [],
     characters: [
       { name: "Zed_", slug: "zed", class: "Witch", level: 85, lastSyncedAt: new Date(Date.now() - 10 * MINUTE).toISOString() },
       { name: "Zed", slug: "zed-3fa9c1d2", class: "Monk", level: 40, lastSyncedAt: new Date(Date.now() - 20 * MINUTE).toISOString() },
@@ -132,12 +133,39 @@ export function mockSyncServer() {
       if (req.headers.authorization !== "Bearer tok-shell-secret" || req.headers["x-install-id"] !== "inst-shell-1") {
         return json(401, { error: "unauthorized", message: "Invalid install credentials." });
       }
+      if (state.guilds && ["/api/v1/guilds", "/api/v1/guilds/join"].includes(url.pathname)) {
+        const guild = { name: "Fernhollow", slug: "fernhollow", role: "owner", inviteCode: "WXYZ9876" };
+        state.guilds.push(() => json(200, req.method === "GET" ? { guilds: [guild] } : { guild }));
+        return;
+      }
+      if (req.method === "DELETE" && url.pathname === "/api/v1/installs/me") {
+        state.deletions.push([state.uploadEnabled(), body]);
+        if (state.mode === "offline") return req.socket.destroy();
+        if (state.mode === "delete-error") return json(503, { error: "unavailable" });
+        if ([404, 405, 501].includes(state.mode)) return json(state.mode, {});
+        if (state.mode === "timeout") return;
+        if (state.mode === "gone" || state.mode === "delete-rejected") return json(401, {});
+        if (state.mode === "closing") {
+          state.finish = () => {
+            state.characters = [];
+            state.mode = "gone";
+            res.destroy();
+          };
+          return;
+        }
+        state.characters = [];
+        res.writeHead(204);
+        return res.end();
+      }
       if (req.method === "GET" && url.pathname === "/api/v1/installs/me") {
-        return json(200, { linked: false, accountName: null });
+        if (state.mode === "gone" || state.mode === "missing") return json(401, {});
+        if (state.mode === "unavailable") return json(503, {});
+        return json(200, { linked: !!state.link, accountName: state.link || null });
       }
       if (req.method === "POST" && url.pathname === "/api/v1/upload/sync") {
+        if (state.mode === "rejected") return json(401, {});
         payloads.push({ raw: body, parsed: JSON.parse(body || "{}") });
-        return json(200, { ok: true, linked: false, accountName: null, refused: [] });
+        return json(200, { ok: true, linked: !!state.link, accountName: state.link || null, refused: [] });
       }
       if (req.method === "GET" && url.pathname === "/api/v1/installs/me/characters") {
         if (state.mode === "old-server") {
@@ -412,6 +440,15 @@ export async function appShellChecks({ root, appExe, shots, check, expectEqual, 
   const offerTime = new Date(Date.now() - 30 * MINUTE);
   fs.utimesSync(offerPath, offerTime, offerTime);
 
+  const characterToast = async (win, message) => {
+    await win.until('!document.getElementById("sy-sync").disabled', "Sync now enabled");
+    const status = 'window.__TAURI__.core.invoke("upload_status").then(s => s.lastError)';
+    const before = await win.evaluate(status);
+    await win.evaluate('document.getElementById("sy-sync").click()');
+    await win.until(`[...document.querySelectorAll(".sd-toast")].some(el => el.innerText.includes(${js(message)}))`, "Sync now toast " + message, 2500);
+    const after = await win.evaluate(status);
+    expectTrue("character prompts are never saved as errors", !after || after === before && !after.includes(message));
+  };
   let app = null;
   try {
     app = await launchWithViewport({
@@ -483,6 +520,15 @@ export async function appShellChecks({ root, appExe, shots, check, expectEqual, 
       await app.setViewport(1280, 860);
     });
 
+    await check("shell: assumed character gets a toast without a saved sync error", async () => {
+      await app.evaluate('location.hash = "#settings/sync"');
+      await app.until('document.body.dataset.view === "settings"', "sync settings");
+      try {
+        await characterToast(app, "Confirm this character before syncing.");
+      } finally {
+        await app.evaluate('location.hash = "#journey"');
+      }
+    });
     await check("shell 2: assumed character refuses both automatic and forced upload", async () => {
       await app.evaluate(`window.__TAURI__.core.invoke("ingest_now")`);
       await sleep(300);
@@ -503,6 +549,7 @@ export async function appShellChecks({ root, appExe, shots, check, expectEqual, 
       await app.evaluate(`document.querySelector('#chars-list .pw-build[data-active="true"] .pw-build-actions button').click()`);
       await app.until(`!document.getElementById("characters").open && document.getElementById("char-dot").dataset.tone === "success"`, "confirm closes dialog and turns dot green", 8000);
       expectEqual("assumed badge hidden after confirm", await app.evaluate(`document.getElementById("char-state").hidden`), true);
+      expectTrue("no character error after confirmation", await app.evaluate('!document.getElementById("sy-error").innerText.includes("Confirm this character") && document.getElementById("sy-badge").innerText !== "Error"'));
     });
 
     await check("shell 2b [uploads 4]: confirmed character syncs once, uploads final timers on focus loss, and does not re-upload on focus gain", async () => {
@@ -990,6 +1037,15 @@ export async function appShellChecks({ root, appExe, shots, check, expectEqual, 
       fs.appendFileSync(fx.clientTxt, unknown.text());
       await app.evaluate('window.__TAURI__.core.invoke("ingest_now")');
       await app.until('!document.getElementById("jx-char-gate").hidden && document.getElementById("jx-char-gate-list").textContent.includes("AmberQuill")', "unknown character offers lookup as a choice");
+      await check("shell: Sync now repairs rejection and reports an unknown owner", async () => {
+        const before = syncSrv.requests.length;
+        await app.evaluate('location.hash = "#settings/sync"');
+        await app.until('document.body.dataset.view === "settings" && !document.getElementById("sy-sync").disabled', "sync button ready");
+        await characterToast(app, "No confirmed character to sync yet.");
+        expectEqual("no error badge for a missing character", await app.evaluate('document.getElementById("sy-badge").innerText === "Error"'), false);
+        expectTrue("saved connection checked first", syncSrv.requests.slice(before).includes("GET /api/v1/installs/me"));
+      });
+      await app.evaluate('location.hash = "#journey"');
       const refused = await app.evaluate('window.__TAURI__.core.invoke("upload_sync_now").then(() => null, String)');
       expectTrue("unknown owner refused", refused?.includes("No confirmed character"));
       await sleep(1200);
@@ -1049,6 +1105,14 @@ export async function appShellChecks({ root, appExe, shots, check, expectEqual, 
       await win.evaluate('location.hash = "#settings/sync"');
       await win.until('document.querySelectorAll("#sy-chars-body .sy-char-row").length === 3 && document.getElementById("sy-paused").textContent.includes("when the game is running")', "paused sync line");
       await capture("sync-paused", "#sy-paused");
+      await check("shell: closed game shows the character toast over an existing website error", async () => {
+        server.state.mode = "unavailable";
+        await win.evaluate('window.__TAURI__.core.invoke("upload_check").catch(String)');
+        server.state.mode = "ok";
+        await win.until('document.getElementById("sy-error").innerText.includes("503")', "existing website error");
+        await characterToast(win, "Confirm your character when the game is running to resume sync.");
+        expectTrue("website error stays in the panel", await win.evaluate('document.getElementById("sy-error").innerText.includes("503")'));
+      });
       await win.evaluate('location.hash = "#journey"');
       const reads = () => server.requests.filter(r => r === "GET /api/v1/installs/me/characters").length;
       const before = reads();
@@ -1155,6 +1219,7 @@ export async function appShellChecks({ root, appExe, shots, check, expectEqual, 
   fs.writeFileSync(path.join(staleHome, "progress.json"), JSON.stringify({
     pinnedCharacter: "StaleLogExile",
     pickedCharacters: ["StaleLogExile"],
+    guilds: [{ slug: "local", name: "Local" }, { slug: "fern", name: "Fern", role: "owner", remote: true, inviteCode: "ABCD1234" }],
     characters: {
       StaleLogExile: { name: "StaleLogExile", level: 85 },
       CinderSage: { name: "CinderSage", level: 73, tickedStepIds: ["skill-1"] },
@@ -1214,6 +1279,220 @@ export async function appShellChecks({ root, appExe, shots, check, expectEqual, 
       await staleApp.evaluate(`window.__TAURI__.core.invoke("ingest_now")`);
       await sleep(800);
       expectEqual("no heartbeat upload sent for stale log", staleSync.payloads.length, beforeCount);
+    });
+
+    await check("shell: after cancel, failed website deletion and retry, local progress stays and sync remains off", async () => {
+      const read = (name) => JSON.parse(fs.readFileSync(path.join(staleHome, name), "utf8"));
+      const { state } = staleSync;
+      state.uploadEnabled = () => read("settings.json").upload.enabled;
+      const progress = read("progress.json");
+      const originalLog = fs.readFileSync(staleFx.clientTxt, "utf8");
+      const capture = async (name) => {
+        for (const width of [1280, 960]) {
+          await staleApp.setViewport(width, 860);
+          expectTrue("confirmation fits at " + width, await staleApp.evaluate("(()=>{const d=document.getElementById('delete-website');return d.scrollWidth <= d.clientWidth && d.scrollHeight <= d.clientHeight})()"));
+          if (shots) await staleApp.screenshot(path.join(shots, `delete-${name}-${width}.png`));
+        }
+      };
+      const open = 'document.getElementById("delete-website").open';
+      const button = 'document.getElementById("sy-delete-all")';
+      const clickDelete = () => staleApp.evaluate('document.getElementById("delete-confirm").click()');
+      await staleApp.setViewport(1280, 860);
+      await staleApp.evaluate('location.hash = "#settings/sync"');
+      await staleApp.until(button + ".disabled === false && document.querySelectorAll('.sy-char-row').length === 3", "ready to delete");
+      await staleApp.evaluate(button + ".click()");
+      await staleApp.until(open, "confirmation open");
+      expectEqual("safe default focus", await staleApp.evaluate("document.activeElement.textContent"), "Cancel");
+      await staleApp.evaluate("document.activeElement.click()");
+      expectEqual("cancel leaves uploads on", [state.uploadEnabled(), state.deletions.length], [true, 0]);
+      await staleApp.evaluate(button + ".click()");
+      await staleApp.until(open, "reopen confirmation");
+      await capture("dialog");
+      state.mode = "delete-error";
+      await clickDelete();
+      await staleApp.until('document.getElementById("delete-error").textContent.includes("503")', "failure reported");
+      expectEqual("off on disk at DELETE, empty body, website data retained", [state.deletions, state.characters.length], [[[false, ""]], 3]);
+      expectTrue("retry retains credentials", !!read("upload-state.json").token);
+      await capture("failure");
+      state.mode = "offline";
+      await clickDelete();
+      await staleApp.until('document.getElementById("delete-error").innerText.includes("Could not reach")', "offline failure");
+      const error = await staleApp.evaluate('document.getElementById("delete-error").innerText');
+      expectTrue("offline states what remains", error.includes("Uploads are off") && error.includes("may still be") && !error.includes("/api/"));
+      expectEqual("retry stays disabled on disk and retains data", [state.deletions[1], state.characters.length], [[false, ""], 3]);
+      await capture("offline");
+      for (const mode of [404, 405, 501, "timeout"]) {
+        const expected = mode === "timeout"
+          ? "The website did not answer. It may already have deleted the data."
+          : "This website cannot delete everything from the app yet. Nothing was deleted.";
+        await check("shell: website deletion " + mode, async () => {
+          state.mode = mode;
+          await clickDelete();
+          await staleApp.until('!document.getElementById("delete-error").hidden && !document.getElementById("delete-confirm").disabled', mode + " allows retry", 20000);
+          const message = await staleApp.evaluate('document.getElementById("delete-error").innerText');
+          expectTrue(mode + " reports result: " + message, message.includes(expected) && message.includes("Uploads are off"));
+          if (mode === 405 || mode === "timeout") await capture(mode === 405 ? "unsupported" : mode);
+        });
+      }
+      state.mode = "ok";
+      await clickDelete();
+      await staleApp.until("!" + open + " && " + button + ".disabled", "success closes confirmation and clears registration");
+      expectEqual("retry while off", state.deletions, Array(7).fill([false, ""]));
+      await check("shell: deleting removes only remote guilds", async () => {
+        expectEqual("remote guild gone", read("progress.json").guilds.map(g => g.slug), ["local"]);
+        expectEqual("remaining progress intact", read("progress.json"), { ...progress, guilds: progress.guilds.filter(g => !g.remote) });
+        await staleApp.until('window.__TAURI__.core.invoke("app_state").then(s=>s.progress.guilds.length===1)', "only local guild remains");
+      });
+      expectEqual("local log preserved", fs.readFileSync(staleFx.clientTxt, "utf8"), originalLog);
+      expectEqual("website deleted, sync off, credentials cleared", [state.characters.length, state.uploadEnabled(), read("upload-state.json").token], [0, false, null]);
+      const before = staleSync.requests.length;
+      await staleApp.evaluate('window.__TAURI__.core.invoke("ingest_now")');
+      await staleApp.evaluate('window.__TAURI__.core.invoke("upload_sync_now").catch(String)');
+      await sleep(500);
+      expectEqual("no re-registration after deletion", staleSync.requests.length, before);
+      await staleApp.close();
+      staleApp = await launchWithViewport({ exe: appExe, home: staleHome });
+      await staleApp.until('document.body.dataset.view === "advisor" && window.__TAURI__.core.invoke("upload_status").then(s=>!s.enabled && !s.registered)', "restart keeps uploads disabled");
+      await staleApp.evaluate('location.hash = "#settings/sync"');
+      await staleApp.until('document.body.dataset.view === "settings" && document.getElementById("sy-badge").textContent === "Off"', "restarted with uploads off");
+      await staleApp.evaluate('window.__TAURI__.core.invoke("ingest_now")');
+      await staleApp.evaluate('window.__TAURI__.core.invoke("upload_sync_now").catch(String)');
+      await sleep(500);
+      expectEqual("restart and manual sync cannot upload", [state.uploadEnabled(), staleSync.requests.length], [false, before]);
+      await staleApp.evaluate('document.getElementById("sy-enabled").click()');
+      await staleApp.until('window.__TAURI__.core.invoke("upload_status").then(s=>s.enabled && s.registered)', "explicitly enabled again", 10000);
+      expectTrue("new registration after opt-in", staleSync.requests.slice(before).includes("POST /api/v1/installs"));
+    });
+
+    const restartSync = async (home) => {
+      await staleApp.close();
+      staleApp = await launchWithViewport({ exe: appExe, home });
+      await staleApp.until('document.body.dataset.view === "advisor"', "restarted");
+      await staleApp.evaluate('location.hash = "#settings/sync"');
+      await staleApp.until('document.body.dataset.view === "settings"', "back to website settings");
+    };
+    const copied = path.join(staleDir, "copy");
+    fs.mkdirSync(copied);
+    for (const file of ["progress.json", "settings.json", "upload-state.json"]) {
+      fs.copyFileSync(path.join(staleHome, file), path.join(copied, file));
+    }
+    await check("shell: close during deletion, then retry against a missing installation", async () => {
+      const { state } = staleSync;
+      const confirm = async () => {
+        await staleApp.until('!document.getElementById("sy-delete-all").disabled', "ready to delete again");
+        await staleApp.evaluate('document.getElementById("sy-delete-all").click()');
+        await staleApp.until('document.getElementById("delete-website").open', "confirm again");
+        await staleApp.evaluate('document.getElementById("delete-confirm").click()');
+      };
+      state.mode = "closing";
+      await confirm();
+      for (let i = 0; !state.finish && i < 200; i++) await sleep(25);
+      expectTrue("deletion is pending with uploads off", state.finish && !state.uploadEnabled());
+      await staleApp.close();
+      state.finish();
+      staleApp = await launchWithViewport({ exe: appExe, home: staleHome });
+      await staleApp.until('document.body.dataset.view === "advisor"', "restart after pending delete");
+      await staleApp.evaluate('location.hash = "#settings/sync"');
+      await confirm();
+      await staleApp.until('!document.getElementById("delete-website").open && document.body.innerText.includes("no longer knows this installation")', "401 completes deletion and explains why");
+      expectEqual("credentials cleared after 401", [state.uploadEnabled(), JSON.parse(fs.readFileSync(path.join(staleHome,"upload-state.json"))).token], [false, null]);
+    });
+    const invoke = (command, args = {}) => staleApp.evaluate(`window.__TAURI__.core.invoke("${command}", ${JSON.stringify(args)})`);
+    const uploadFile = () => JSON.parse(fs.readFileSync(path.join(copied, "upload-state.json")));
+    const { state, requests } = staleSync;
+    const reject = async () => {
+      state.mode = "rejected";
+      await staleApp.evaluate('window.__TAURI__.core.invoke("upload_sync_now").catch(String)');
+      await staleApp.until('window.__TAURI__.core.invoke("upload_status").then(s=>s.lastError?.includes("401"))', "upload rejected");
+      state.mode = "ok";
+    };
+    const reconnect = async action => {
+      if (action === "opt-in") {
+        for (const enabled of [false, true]) {
+          await staleApp.evaluate('document.getElementById("sy-enabled").click()');
+          await staleApp.until(`window.__TAURI__.core.invoke("upload_status").then(s => s.enabled === ${enabled})`, "uploads " + enabled);
+        }
+      } else {
+        await invoke(action);
+      }
+      await staleApp.until('window.__TAURI__.core.invoke("upload_status").then(s => s.registered && !s.authRejected && !s.busy)', "connected after " + action);
+    };
+    state.link = "Fernwick";
+    state.mode = "ok";
+    await restartSync(copied);
+    await invoke("upload_check");
+    const original = uploadFile();
+    await reject();
+    await check("shell: rejection keeps the linked identity available for deletion", async () => {
+      const saved = uploadFile();
+      expectEqual("same linked installation", [saved.installId, saved.token, saved.accountName, saved.authRejected],
+        [original.installId, original.token, "Fernwick", true]);
+      expectEqual("Delete everything remains available", await staleApp.evaluate('document.getElementById("sy-delete-all").disabled'), false);
+    });
+    await check("shell: a copied installation stays rejected after restart and the sidebar opens sync settings", async () => {
+      const before = requests.length;
+      await restartSync(copied);
+      await invoke("ingest_now");
+      await sleep(1000);
+      expectEqual("no automatic registration or upload on restart", requests.slice(before).filter(r => r.startsWith("POST")), []);
+      await staleApp.evaluate('location.hash = "#journey"');
+      await staleApp.until('!document.getElementById("sb-sync").hidden && document.getElementById("sb-sync-notice").textContent === "Uploads paused"', "rejected notice", 2000);
+      await staleApp.evaluate('document.getElementById("sb-sync").click()');
+      await staleApp.until('location.hash === "#settings/sync" && document.body.dataset.view === "settings"', "notice opens sync settings");
+    });
+    await check("shell: failed identity check leaves the rejection paused", async () => {
+      const before = requests.length;
+      state.mode = "unavailable";
+      await staleApp.evaluate('window.__TAURI__.core.invoke("upload_sync_now").catch(String)');
+      state.mode = "ok";
+      expectEqual("no registration or sync after a 503", requests.slice(before), ["GET /api/v1/installs/me"]);
+      expectEqual("still rejected", uploadFile().authRejected, true);
+    });
+    for (const action of ["upload_sync_now", "upload_check", "opt-in"]) {
+      for (const missing of [false, true]) {
+        await check("shell: " + action + (missing ? " replaces a missing identity" : " preserves a linked identity"), async () => {
+          state.mode = "ok";
+          if (!uploadFile().authRejected) await reject();
+          state.mode = missing ? "missing" : "ok";
+          const before = requests.length;
+          await reconnect(action);
+          const activity = requests.slice(before).filter(r => !r.includes("characters"));
+          expectEqual("probe the saved connection first", activity[0], "GET /api/v1/installs/me");
+          expectEqual("registration only after a second 401", activity.filter(r => r === "POST /api/v1/installs").length, missing ? 1 : 0);
+          if (!missing) expectEqual("account link survives", uploadFile().accountName, "Fernwick");
+          if (action === "upload_sync_now") expectTrue("manual sync uploads", activity.includes("POST /api/v1/upload/sync"));
+        });
+      }
+    }
+    await check("shell: a single DELETE rejection keeps the installation for retry", async () => {
+      state.mode = "ok";
+      await invoke("upload_check");
+      state.mode = "delete-rejected";
+      const before = requests.length;
+      await staleApp.evaluate(`window.__TAURI__.core.invoke("upload_delete_all", {server:${JSON.stringify(staleSync.base)}}).catch(String)`);
+      expectEqual("verify the 401", requests.slice(before), ["DELETE /api/v1/installs/me", "GET /api/v1/installs/me"]);
+      expectTrue("identity retained", !!uploadFile().token);
+      expectEqual("uploads stay off", (await invoke("upload_status")).enabled, false);
+    });
+    await check("shell: stale guild sync, create and join cannot restore remote guilds after deletion", async () => {
+      state.mode = "ok";
+      if (!(await invoke("upload_status")).enabled) {
+        await staleApp.evaluate('document.getElementById("sy-enabled").click()');
+        await staleApp.until('window.__TAURI__.core.invoke("upload_status").then(s => s.enabled && s.registered && !s.authRejected)', "uploads on again");
+      }
+      await invoke("upload_check");
+      state.guilds = [];
+      await staleApp.evaluate(`(() => {
+        const call = window.__TAURI__.core.invoke;
+        window.guildResults = Promise.all([call("sync_guilds"), call("create_guild", {name:"Fernhollow"}), call("join_guild", {inviteCode:"WXYZ9876"})]);
+        return true;
+      })()`);
+      for (let i = 0; i < 120 && state.guilds.length < 3; i++) await sleep(25);
+      expectEqual("all three in flight", state.guilds.length, 3);
+      await invoke("upload_delete_all", { server: staleSync.base });
+      for (const finish of state.guilds) finish();
+      await staleApp.evaluate("window.guildResults.then(() => true)");
+      expectEqual("remote guild stays deleted", (await invoke("app_state")).progress.guilds.map(g => g.slug), ["local"]);
     });
   } finally {
     if (staleApp) await staleApp.close().catch(() => null);

@@ -405,6 +405,8 @@ pub fn set_settings(
     mut patch: SettingsPatch,
 ) -> Result<AppSnapshot, String> {
     let upload_touched = patch.upload.is_some();
+    let opted_in = patch.upload.as_ref().is_some_and(|cfg| cfg.enabled)
+        && !state.load_settings().map_err(text)?.upload.enabled;
     let pob_runtime_touched = patch.pob_runtime_dir.is_some();
     if let Some(cfg) = patch.upload.as_mut() {
         if cfg.enabled {
@@ -423,7 +425,7 @@ pub fn set_settings(
     }
     let snap = publish(&app)?;
     if upload_touched {
-        upload::on_settings_changed(&app);
+        upload::on_settings_changed(&app, opted_in);
     }
     if pob_runtime_touched {
         pob_engine::trigger_background_calc(&app);
@@ -561,6 +563,11 @@ pub fn toggle_campaign_bonus(
 }
 
 #[tauri::command(async)]
+pub fn dismiss_death_card(app: AppHandle) {
+    crate::death_card::dismiss(&app);
+}
+
+#[tauri::command(async)]
 pub fn tag_death(
     app: AppHandle,
     state: State<'_, Workspace>,
@@ -582,6 +589,17 @@ pub fn set_atlas(
     delta: i32,
 ) -> Result<AppSnapshot, String> {
     publish_after(&app, state.set_atlas(&tree_id, delta))
+}
+
+#[tauri::command(async)]
+pub fn set_experience(
+    app: AppHandle,
+    state: State<'_, Workspace>,
+    character: String,
+    level: u8,
+    percent: Option<f64>,
+) -> Result<AppSnapshot, String> {
+    publish_after(&app, state.set_experience(&character, level, percent))
 }
 
 #[tauri::command(async)]
@@ -753,6 +771,11 @@ pub async fn upload_sync_now(app: AppHandle) -> Result<UploadStatusView, String>
 #[tauri::command]
 pub async fn upload_link_code(app: AppHandle) -> Result<UploadStatusView, String> {
     upload::request_link_code(&app).await
+}
+
+#[tauri::command]
+pub async fn upload_delete_all(app: AppHandle, server: String) -> Result<UploadStatusView, String> {
+    upload::delete_all(&app, &server).await
 }
 
 #[tauri::command]

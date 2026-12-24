@@ -6,9 +6,9 @@ use crate::import::{self, ImportSource};
 use crate::model::{
     ActSplit, AreaDeathSummary, AscensionTrial, CampaignBonus, CampaignBonusStatus,
     CharacterConfidence, CharacterProfile, ChatChannel, ChatCommandKind, ChatMessage, DeathCause,
-    DeathEntry, HistoryAmounts, LevelSource, LevelTime, LinkedCharacter, LogEvent, LogEventKind,
-    MapRun, PartyMember, ProgressState, RecentLogLine, RunState, RunStats, UnmatchedLine,
-    VettingReport, VettingSignal,
+    DeathEntry, ExperienceReading, HistoryAmounts, LevelSource, LevelTime, LinkedCharacter,
+    LogEvent, LogEventKind, MapRun, PartyMember, ProgressState, RecentLogLine, RunState, RunStats,
+    UnmatchedLine, VettingReport, VettingSignal,
 };
 use crate::session_owner::{
     self, CHARACTER_SELECT_AREA, FIRST_CAMPAIGN_AREA, PAST_ACT_ONE_LEVEL, ResolveInput,
@@ -234,6 +234,7 @@ struct DeathRecord {
     penalty_pct: u8,
     session_id: u32,
     level_epoch: u32,
+    level_death: u32,
     level_active_ms: i64,
     total_active_ms_at_death: i64,
     map_seq: Option<u32>,
@@ -419,6 +420,7 @@ struct Machine<'a> {
     level_start_certain: bool,
     own_levelups: u32,
     last_own_levelup_ts: Option<i64>,
+    level_changed_at: Option<i64>,
     focused: bool,
     closed: bool,
     prev_ts: Option<i64>,
@@ -442,6 +444,7 @@ struct Machine<'a> {
     level_epoch: u32,
     next_map_seq: u32,
     death_records: Vec<DeathRecord>,
+    death_in_current_area: bool,
     death_counts_by_ts: HashMap<i64, u32>,
     records: Vec<LevelRecord>,
     rewards: Vec<String>,
@@ -480,6 +483,7 @@ impl<'a> Machine<'a> {
             level_start_certain: false,
             own_levelups: 0,
             last_own_levelup_ts: None,
+            level_changed_at: None,
             focused: true,
             closed: false,
             prev_ts: None,
@@ -503,6 +507,7 @@ impl<'a> Machine<'a> {
             level_epoch: 0,
             next_map_seq: 0,
             death_records: Vec::new(),
+            death_in_current_area: false,
             death_counts_by_ts: HashMap::new(),
             records: Vec::new(),
             rewards: Vec::new(),
@@ -595,6 +600,7 @@ impl<'a> Machine<'a> {
         self.level_start_certain = false;
         self.own_levelups = 0;
         self.last_own_levelup_ts = None;
+        self.level_changed_at = None;
         self.records.clear();
         self.death_records.clear();
         self.death_counts_by_ts.clear();
@@ -624,12 +630,80 @@ impl<'a> Machine<'a> {
         }
     }
 
+    fn replay_character(
+        &mut self,
+        target: &str,
+        events: &[LogEvent],
+        sessions: &[SessionOwner],
+        is_view_override: bool,
+        mut on_death: impl FnMut(&Self, usize, &DeathRecord),
+    ) -> (HistoryAmounts, HistoryAmounts) {
+        let mut unclear_history = HistoryAmounts::default();
+        let mut possible_history = HistoryAmounts::default();
+        let mut prev_matched = false;
+        for session in sessions {
+            let matched = session
+                .owner
+                .as_deref()
+                .is_some_and(|owner| owner.eq_ignore_ascii_case(target));
+            let lines = &events[session.start_idx..session.end_idx];
+            if matched {
+                self.apply_stretch(
+                    events,
+                    session,
+                    prev_matched,
+                    (session.unclear_start || !session.alternatives.is_empty())
+                        .then_some(&mut unclear_history),
+                    &mut on_death,
+                );
+            } else {
+                if session
+                    .alternatives
+                    .iter()
+                    .any(|n| n.eq_ignore_ascii_case(target))
+                {
+                    let mut alternative =
+                        Machine::new(self.game, session.owner.clone(), self.other_players, false);
+                    alternative.focused = self.focused;
+                    alternative.apply_stretch(
+                        events,
+                        session,
+                        false,
+                        Some(&mut possible_history),
+                        |_, _, _| {},
+                    );
+                }
+                if prev_matched {
+                    self.finish_active_map();
+                }
+                let last_area = is_view_override.then(|| {
+                    (
+                        self.area_id.clone(),
+                        self.area_level,
+                        self.scene_name.clone(),
+                    )
+                });
+                for event in lines {
+                    self.apply_process_event(event);
+                }
+                if let Some((area, level, scene)) = last_area {
+                    self.area_id = area;
+                    self.area_level = level;
+                    self.scene_name = scene;
+                }
+            }
+            prev_matched = matched;
+        }
+        (unclear_history, possible_history)
+    }
+
     fn apply_stretch(
         &mut self,
         events: &[LogEvent],
         session: &SessionOwner,
         resume: bool,
         amounts: Option<&mut HistoryAmounts>,
+        mut on_death: impl FnMut(&Self, usize, &DeathRecord),
     ) {
         let active = self.char_stats.total_active_ms;
         let maps = self.next_map_seq;
@@ -658,8 +732,15 @@ impl<'a> Machine<'a> {
                 }
             }
         }
-        for event in &events[session.start_idx..session.end_idx] {
+        for (index, event) in events[session.start_idx..session.end_idx]
+            .iter()
+            .enumerate()
+        {
+            let before = self.death_records.len();
             self.apply(event);
+            if let Some(death) = self.death_records.get(before) {
+                on_death(self, session.start_idx + index, death);
+            }
         }
         if let Some(until) = session.until_ms.or_else(|| {
             events
@@ -1056,6 +1137,7 @@ impl<'a> Machine<'a> {
     }
 
     fn start_session(&mut self) {
+        self.death_in_current_area = false;
         if let Some(map) = self.active_map.as_mut() {
             map.inside = false;
             map.in_sub_area = false;
@@ -1105,6 +1187,7 @@ impl<'a> Machine<'a> {
     }
 
     fn enter_area(&mut self, ts: &str, level: u8, area_id: &str, seed: u64) {
+        self.death_in_current_area = false;
         if self.is_endgame_map(area_id, level) {
             self.char_stats.visited_map_tiers.insert(map_tier(level));
             if let Some(map) = self.active_map.as_mut()
@@ -1241,6 +1324,7 @@ impl<'a> Machine<'a> {
         self.level = Some(clamped);
         self.level_from_log = true;
         self.level_start_certain = true;
+        self.level_changed_at = Some(ts_ms);
         self.level_active_ms = 0;
         self.level_deaths = 0;
         self.level_epoch = self.level_epoch.saturating_add(1);
@@ -1299,6 +1383,7 @@ impl<'a> Machine<'a> {
         self.level_from_log = true;
         if !same_level {
             if prev_level.is_some() {
+                self.level_changed_at = Some(ts_ms);
                 self.level_epoch = self.level_epoch.saturating_add(1);
                 self.level_deaths = 0;
             }
@@ -1356,6 +1441,7 @@ impl<'a> Machine<'a> {
             occ
         };
         self.count_session();
+        self.death_in_current_area = true;
         self.death_records.push(DeathRecord {
             ts_ms,
             occurrence,
@@ -1364,6 +1450,7 @@ impl<'a> Machine<'a> {
             penalty_pct,
             session_id: self.session_id,
             level_epoch: self.level_epoch,
+            level_death: self.level_deaths,
             level_active_ms: self.level_active_ms,
             total_active_ms_at_death,
             map_seq,
@@ -1389,15 +1476,8 @@ impl<'a> Machine<'a> {
 fn resolved_death_loss(
     game: &GameData,
     record: &DeathRecord,
-    current_epoch: u32,
-    current_session: u32,
-    manual: Option<u8>,
+    effective_level: Option<u8>,
 ) -> (u64, u32) {
-    let effective_level = record.level.or_else(|| {
-        (record.level_epoch == current_epoch && record.session_id == current_session)
-            .then_some(manual)
-            .flatten()
-    });
     if record.penalty_pct == 0 || effective_level == Some(MAX_LEVEL) {
         (0, 0)
     } else if let Some(lvl) = effective_level {
@@ -1426,6 +1506,151 @@ fn rate_from_records(game: &GameData, records: &[LevelRecord]) -> u64 {
         return 0;
     }
     (total_xp as f64 * 3_600_000.0 / total_ms as f64).round() as u64
+}
+
+impl DeathRecord {
+    fn effective_level(&self, current_epoch: u32, manual: Option<u8>) -> Option<u8> {
+        manual
+            .filter(|_| self.level_epoch == current_epoch)
+            .or(self.level)
+    }
+
+    fn after_reading(&self, reading: &ExperienceReading) -> bool {
+        (self.level_active_ms, self.level_death) > (reading.active_ms, reading.level_deaths)
+    }
+}
+
+struct Experience {
+    reading: Option<ExperienceReading>,
+    rate: Option<u64>,
+    measured: bool,
+    projected: Option<u64>,
+    needed: Option<u64>,
+    ttl: Option<u64>,
+    risk: u64,
+    losses: BTreeMap<String, (u64, u32)>,
+}
+
+fn experience(
+    machine: &Machine<'_>,
+    progress: &ProgressState,
+    level: Option<u8>,
+    manual: Option<u8>,
+    active_ms: i64,
+    penalty: u8,
+) -> Experience {
+    let game = machine.game;
+    let needed = level.map(|lvl| game.xp_to_next(lvl));
+    let limit = needed.unwrap_or_default() as f64;
+    let readings = machine
+        .target
+        .as_ref()
+        .and_then(|key| progress.experience.get(key))
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let valid = |r: &&ExperienceReading| {
+        Some(r.level) == level
+            && limit > 0.0
+            && machine.level_changed_at.is_none_or(|ts| r.ts_ms >= ts)
+            && (0.0..=99.9).contains(&r.percent)
+    };
+    let last = readings.iter().rev().find(valid);
+    let deaths = || {
+        machine
+            .death_records
+            .iter()
+            .filter(|d| d.level_epoch == machine.level_epoch)
+    };
+    let loss = |d: &DeathRecord| {
+        resolved_death_loss(game, d, d.effective_level(machine.level_epoch, manual)).0 as f64
+    };
+    let amount = |r: &ExperienceReading| limit * r.percent / 100.0;
+    let estimate = rate_from_records(game, &machine.records);
+    let measured = last.and_then(|end| {
+        let start = readings
+            .iter()
+            .rev()
+            .filter(valid)
+            .find(|r| end.active_ms.saturating_sub(r.active_ms) >= 10 * 60_000)?;
+        let duration = end.active_ms.saturating_sub(start.active_ms);
+        let mut gain = amount(end) - amount(start);
+        let mut after_floor = f64::INFINITY;
+        let mut remaining = amount(end);
+        for death in deaths()
+            .rev()
+            .filter(|d| d.after_reading(start) && !d.after_reading(end))
+        {
+            let since = end.active_ms - death.level_active_ms;
+            if since > 0 {
+                after_floor = after_floor.min(remaining / since as f64);
+            }
+            let lost = loss(death);
+            gain += lost;
+            remaining += lost;
+        }
+        let rate = (gain / duration as f64).min(after_floor);
+        let hourly = (rate * 3_600_000.0).round() as u64;
+        (hourly > 0 && hourly.saturating_mul(10) >= estimate).then_some(hourly)
+    });
+    let rate = measured.or((estimate > 0).then_some(estimate));
+    let mut losses = BTreeMap::new();
+    let projected = if last.is_some()
+        || machine.level_start_certain
+            && manual.is_none()
+            && (rate.is_some() || active_ms == 0)
+            && needed.is_some()
+    {
+        let mut xp = 0.0;
+        let mut prev = 0;
+        let mut anchored = false;
+        let mut anchors = readings.iter().filter(valid).peekable();
+        let per_ms = rate.unwrap_or_default() as f64 / 3_600_000.0;
+        for death in deaths() {
+            while let Some(r) = anchors.next_if(|r| death.after_reading(r)) {
+                anchored = true;
+                xp = amount(r);
+                prev = r.active_ms.min(active_ms);
+            }
+            let at = death.level_active_ms.clamp(prev, active_ms);
+            let available = (xp + (at - prev) as f64 * per_ms).min(limit);
+            let penalty = loss(death);
+            if anchored && penalty > 0.0 {
+                let lost = available.min(penalty);
+                losses.insert(
+                    death_key(death.ts_ms, death.occurrence),
+                    (lost.round() as u64, (100.0 * lost / limit).round() as u32),
+                );
+            }
+            xp = (available - penalty).max(0.0);
+            prev = at;
+        }
+        if let Some(r) = anchors.last() {
+            xp = amount(r);
+            prev = r.active_ms.min(active_ms);
+        }
+        Some((xp + (active_ms - prev) as f64 * per_ms).min(limit).round() as u64)
+    } else {
+        None
+    };
+    let ttl = match (rate, needed, projected) {
+        (Some(rate), Some(needed), Some(have)) if rate > 0 && needed > have => {
+            Some((needed - have) * 3600 / rate)
+        }
+        _ => None,
+    };
+    let risk = level
+        .map_or(0, |lvl| game.death_xp_loss(lvl, penalty))
+        .min(projected.unwrap_or(u64::MAX));
+    Experience {
+        losses,
+        reading: last.cloned(),
+        rate,
+        measured: measured.is_some(),
+        projected,
+        needed,
+        ttl,
+        risk,
+    }
 }
 
 fn manual_override_active(machine: &Machine<'_>, progress: &ProgressState) -> Option<u8> {
@@ -1802,6 +2027,63 @@ pub fn reduce_full_with_others(
     reduce_full_with_sessions(events, other_players, &sessions, game, progress, now_ms)
 }
 
+pub(crate) fn record_experience_losses(
+    events: &[LogEvent],
+    added: usize,
+    other_players: &HashSet<String>,
+    sessions: &[SessionOwner],
+    game: &GameData,
+    progress: &mut ProgressState,
+) -> bool {
+    let first = events.len().saturating_sub(added);
+    let mut changed = false;
+    let mut replayed = HashSet::new();
+    for event in &events[first..] {
+        let LogEventKind::Death { name } = &event.kind else {
+            continue;
+        };
+        if !progress.experience.contains_key(name)
+            || !replayed.insert(name)
+            || is_hidden_character(progress, name)
+            || is_other_player_name(other_players, name)
+        {
+            continue;
+        }
+        let mut machine = Machine::new(
+            game,
+            Some(name.clone()),
+            other_players,
+            profile_past_act_one_ci(game, progress, name),
+        );
+        machine.replay_character(name, events, sessions, false, |current, idx, death| {
+            if idx < first || manual_override_active(current, progress).is_some() {
+                return;
+            }
+            let key = death_key(death.ts_ms, death.occurrence);
+            let xp = experience(
+                current,
+                progress,
+                current.level,
+                None,
+                current.level_active_ms,
+                death.penalty_pct,
+            );
+            if let Some(&loss) = xp.losses.get(&key) {
+                progress
+                    .experience_losses
+                    .entry(name.clone())
+                    .or_default()
+                    .entry(key)
+                    .or_insert_with(|| {
+                        changed = true;
+                        loss
+                    });
+            }
+        });
+    }
+    changed
+}
+
 pub fn reduce_full_with_sessions(
     events: &[LogEvent],
     other_players: &HashSet<String>,
@@ -1865,56 +2147,8 @@ pub fn reduce_full_with_sessions(
         target_past_act_one,
     );
 
-    let mut unclear_history = HistoryAmounts::default();
-    let mut possible_history = HistoryAmounts::default();
-    if let Some(ref target) = target_char {
-        let mut prev_matched = false;
-        for session in sessions {
-            let matched = session
-                .owner
-                .as_deref()
-                .is_some_and(|owner| owner.eq_ignore_ascii_case(target));
-            let lines = &events[session.start_idx..session.end_idx];
-            if matched {
-                machine.apply_stretch(
-                    events,
-                    session,
-                    prev_matched,
-                    (session.unclear_start || !session.alternatives.is_empty())
-                        .then_some(&mut unclear_history),
-                );
-            } else {
-                if session
-                    .alternatives
-                    .iter()
-                    .any(|n| n.eq_ignore_ascii_case(target))
-                {
-                    let mut alternative =
-                        Machine::new(game, session.owner.clone(), other_players, false);
-                    alternative.focused = machine.focused;
-                    alternative.apply_stretch(events, session, false, Some(&mut possible_history));
-                }
-                if prev_matched {
-                    machine.finish_active_map();
-                }
-                let last_area = is_view_override.then(|| {
-                    (
-                        machine.area_id.clone(),
-                        machine.area_level,
-                        machine.scene_name.clone(),
-                    )
-                });
-                for event in lines {
-                    machine.apply_process_event(event);
-                }
-                if let Some((area, level, scene)) = last_area {
-                    machine.area_id = area;
-                    machine.area_level = level;
-                    machine.scene_name = scene;
-                }
-            }
-            prev_matched = matched;
-        }
+    let (mut unclear_history, possible_history) = if let Some(ref target) = target_char {
+        machine.replay_character(target, events, sessions, is_view_override, |_, _, _| {})
     } else if let Some(latest) = latest_session {
         for event in &events[..latest.start_idx] {
             machine.apply_process_event(event);
@@ -1940,7 +2174,10 @@ pub fn reduce_full_with_sessions(
         }
         machine.class = None;
         machine.level = None;
-    }
+        Default::default()
+    } else {
+        Default::default()
+    };
 
     let attributed_passive_ops = std::mem::take(&mut machine.attributed_passive_ops);
 
@@ -1974,6 +2211,21 @@ pub fn reduce_full_with_sessions(
         None
     };
 
+    let death_xp_penalty_pct = if level == Some(MAX_LEVEL) {
+        0
+    } else {
+        game.death_xp_penalty_pct(machine.area_id.as_deref(), machine.area_level)
+    };
+
+    let xp_active_ms = machine.level_active_ms + tail_ms;
+    let xp = experience(
+        &machine,
+        progress,
+        level,
+        manual,
+        xp_active_ms,
+        death_xp_penalty_pct,
+    );
     let mut xp_lost_total: u64 = 0;
     let mut xp_lost_pct_total: u32 = 0;
     let mut xp_lost_session: u64 = 0;
@@ -1985,15 +2237,20 @@ pub fn reduce_full_with_sessions(
     let mut death_log_all: Vec<DeathEntry> = Vec::new();
     let mut own_death_keys: HashSet<String> = HashSet::new();
     let mut prev_own_death_ms: Option<i64> = None;
+    let saved_losses = machine
+        .target
+        .as_ref()
+        .and_then(|name| progress.experience_losses.get(name));
     for record in &machine.death_records {
-        own_death_keys.insert(death_key(record.ts_ms, record.occurrence));
-        let (lost, pct) = resolved_death_loss(
-            game,
-            record,
-            machine.level_epoch,
-            machine.session_id,
-            manual,
-        );
+        let key = death_key(record.ts_ms, record.occurrence);
+        let death_level = record.effective_level(machine.level_epoch, manual);
+        let (lost, pct) = saved_losses
+            .filter(|_| death_level == record.level)
+            .and_then(|losses| losses.get(&key))
+            .or_else(|| xp.losses.get(&key))
+            .copied()
+            .unwrap_or_else(|| resolved_death_loss(game, record, death_level));
+        own_death_keys.insert(key);
         let secs_since_prev_death = prev_own_death_ms
             .map(|prev| (record.total_active_ms_at_death - prev).max(0) as u64 / 1000);
         prev_own_death_ms = Some(record.total_active_ms_at_death);
@@ -2001,12 +2258,7 @@ pub fn reduce_full_with_sessions(
             ts_ms: record.ts_ms,
             occurrence: record.occurrence,
             ts: record.ts.clone(),
-            level: record.level.or_else(|| {
-                (record.level_epoch == machine.level_epoch
-                    && record.session_id == machine.session_id)
-                    .then_some(manual)
-                    .flatten()
-            }),
+            level: death_level,
             area_id: record.area_id.clone(),
             area_name: record.area_name.clone(),
             area_level: record.area_level,
@@ -2046,49 +2298,6 @@ pub fn reduce_full_with_sessions(
         .get(&machine.level_epoch)
         .copied()
         .unwrap_or((0, 0));
-    let death_xp_penalty_pct = if level == Some(MAX_LEVEL) {
-        0
-    } else {
-        game.death_xp_penalty_pct(machine.area_id.as_deref(), machine.area_level)
-    };
-
-    let rate = rate_from_records(game, &machine.records);
-    let xp_per_hour = (rate > 0).then_some(rate);
-    let xp_needed = level.map(|lvl| game.xp_to_next(lvl));
-    let projected = match (elapsed_in_level_ms, xp_per_hour, xp_needed) {
-        (Some(elapsed), Some(rate), Some(needed)) => {
-            let needed_f = needed as f64;
-            let mut xp = 0.0_f64;
-            let mut last_ms = 0_i64;
-            let rate_per_ms = rate as f64 / 3_600_000.0;
-            for record in &machine.death_records {
-                if record.level_epoch != machine.level_epoch {
-                    continue;
-                }
-                let at_ms = record.level_active_ms.clamp(last_ms, elapsed);
-                xp = (xp + (at_ms - last_ms) as f64 * rate_per_ms).min(needed_f);
-                last_ms = at_ms;
-                let (lost, _) = resolved_death_loss(
-                    game,
-                    record,
-                    machine.level_epoch,
-                    machine.session_id,
-                    manual,
-                );
-                xp = (xp - lost as f64).max(0.0);
-            }
-            xp = (xp + (elapsed - last_ms) as f64 * rate_per_ms).min(needed_f);
-            Some((xp.round() as u64).min(needed))
-        }
-        _ => None,
-    };
-    let ttl_secs = match (xp_per_hour, xp_needed, projected) {
-        (Some(rate), Some(needed), Some(have)) if needed > have => {
-            Some((needed - have) * 3600 / rate)
-        }
-        _ => None,
-    };
-
     let in_town = machine
         .area_id
         .as_deref()
@@ -2228,14 +2437,13 @@ pub fn reduce_full_with_sessions(
         game,
         &machine,
         &StatsInput {
-            level,
             area_part: area_part.as_deref(),
             tail_ms,
             own_tail_ms,
             session_secs,
-            xp_per_hour,
+            xp_per_hour: xp.rate,
             xp_lost_total,
-            death_xp_penalty_pct,
+            death_xp_at_risk: xp.risk,
             map_rollups,
             area_deaths,
             part_deaths,
@@ -2275,10 +2483,23 @@ pub fn reduce_full_with_sessions(
         visited_areas: machine.visited.clone(),
         in_town,
         game_focused: machine.focused,
-        xp_per_hour,
-        ttl_secs,
-        projected_xp_in_level: projected,
-        xp_needed_in_level: xp_needed,
+        xp_per_hour: xp.rate,
+        xp_rate_measured: xp.measured,
+        xp_active_ms,
+        xp_level_started_ms: machine.level_changed_at,
+        xp_level_deaths: machine.level_deaths,
+        death_in_current_area: machine.death_in_current_area,
+        experience_age_secs: xp.reading.as_ref().map(|r| {
+            now_ms
+                .saturating_sub(r.ts_ms)
+                .max(xp_active_ms.saturating_sub(r.active_ms))
+                .max(0) as u64
+                / 1000
+        }),
+        experience_reading: xp.reading,
+        ttl_secs: xp.ttl,
+        projected_xp_in_level: xp.projected,
+        xp_needed_in_level: xp.needed,
         safe_range_min: safe_min,
         safe_range_max: safe_max,
         xp_penalty_pct: xp_penalty,
@@ -2340,14 +2561,13 @@ pub fn reduce_with_others(
 }
 
 struct StatsInput<'a> {
-    level: Option<u8>,
     area_part: Option<&'a str>,
     tail_ms: i64,
     own_tail_ms: i64,
     session_secs: u64,
     xp_per_hour: Option<u64>,
     xp_lost_total: u64,
-    death_xp_penalty_pct: u8,
+    death_xp_at_risk: u64,
     map_rollups: MapRollups,
     area_deaths: HashMap<String, (u32, u64)>,
     part_deaths: HashMap<String, u32>,
@@ -2386,9 +2606,6 @@ fn build_run_stats(game: &GameData, machine: &Machine<'_>, input: &StatsInput<'_
     let load_avg_secs = (load_count > 0)
         .then(|| (machine.load_secs / f64::from(load_count) * 100.0).round() / 100.0);
     let load_max_secs = (load_count > 0).then_some(machine.session_stats.load_max_secs);
-    let death_xp_at_risk = input
-        .level
-        .map_or(0, |lvl| game.death_xp_loss(lvl, input.death_xp_penalty_pct));
     let death_farming_secs_lost = (input.xp_lost_total > 0)
         .then_some(input.xp_per_hour)
         .flatten()
@@ -2481,7 +2698,7 @@ fn build_run_stats(game: &GameData, machine: &Machine<'_>, input: &StatsInput<'_
         load_avg_secs,
         load_max_secs,
         load_max_area: machine.session_stats.load_max_area.clone(),
-        death_xp_at_risk,
+        death_xp_at_risk: input.death_xp_at_risk,
         death_farming_secs_lost,
         secs_since_last_death,
         deadliest_area,

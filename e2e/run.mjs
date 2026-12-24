@@ -1,3 +1,4 @@
+import { dragExperience, experienceCurves } from "./experience.mjs";
 import { execFile, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
@@ -405,7 +406,7 @@ async function cliScenarioLane(ctx) {
     expectEqual("stats.sessionUnfocusedSecs", s.sessionUnfocusedSecs, 20);
     expectTrue("stats.sessionCombatSecs > 0", s.sessionCombatSecs >= 100);
     expectTrue("stats.totalActiveSecs > 0", s.totalActiveSecs >= 110);
-    expectEqual("stats.deathXpAtRisk at level 81 in map", s.deathXpAtRisk > 0, true);
+    expectEqual("level-up leaves no XP at risk despite map penalty", [snap.run.deathXpPenaltyPct, snap.run.projectedXpInLevel, s.deathXpAtRisk], [10, 0, 0]);
     expectTrue("stats.secsSinceLastDeath >= 100", s.secsSinceLastDeath >= 100);
     expectEqual("stats.deadliestArea.areaName", s.deadliestArea?.areaName, "Rustbowl");
     expectEqual("stats.deadliestArea.deaths", s.deadliestArea?.deaths, 1);
@@ -1760,6 +1761,18 @@ async function appLane(ctx, lane) {
   const shot = async (name) => {
     if (ctx.shots) await app.screenshot(path.join(ctx.shots, `${name}.png`));
   };
+  const captureWidths = async (name, selector) => {
+    try {
+      for (const width of [1280, 960]) {
+        await app.send("Emulation.setDeviceMetricsOverride", { width, height: 860, deviceScaleFactor: 1, mobile: false });
+        await app.evaluate(`document.querySelector(${js(selector)}).scrollIntoView({block:"center", inline:"center", behavior:"instant"})`);
+        await app.until(`[...document.querySelectorAll(${js(selector)})].every(el=>{const r=el.getBoundingClientRect();return r.width>0 && r.left>=0 && r.right<=innerWidth && r.bottom<=innerHeight && el.scrollWidth<=el.clientWidth+1})`, name + " fits at " + width);
+        await shot(name + "-" + width);
+      }
+    } finally {
+      await app.send("Emulation.clearDeviceMetricsOverride");
+    }
+  };
   const noBanner = async (where) => {
     const banner = await app.evaluate(`(() => { const b = document.getElementById("banner"); return b.hidden ? "" : b.textContent.trim(); })()`);
     expectEqual(`${where}: the error banner`, banner, "");
@@ -1996,10 +2009,15 @@ async function appLane(ctx, lane) {
       await app.until(`${text("#jx-level")} === "11"`, "the level numeral reads 11");
       await app.until(`${text("#jx-zone")} === "Freythorn"`, "the zone reads Freythorn");
       await app.until(`${text("#jx-xph")} !== "-" && ${text("#jx-xph")} !== ""`, "XP per hour is filled in");
+      await app.evaluate(`document.querySelector("#xp-percent").value = "12.5"; document.querySelector("#xp-form").requestSubmit()`);
+      await app.until(`!document.querySelector('#xp-form [type="button"]').hidden`, "XP field saves a reading");
+      await captureWidths("xp-experience", "#xp-form");
+      await app.evaluate(click('#xp-form [type="button"]'));
+      await app.until(`document.querySelector('#xp-form [type="button"]').hidden`, "Use estimate clears the reading");
       expectEqual("level ticks", await app.evaluate(count("#jx-tape .jx-tick")), 100);
       expectEqual("lane columns", await app.evaluate(`[...document.querySelectorAll("#jx-tape .jx-ln")].map((l) => l.dataset.lane)`), ["areas", "skills", "items", "passives", "time"]);
       expectEqual("lane labels", await app.evaluate(`[...document.querySelectorAll("#jx-tape .jx-lbl .jx-lbl-name")].map((l) => l.textContent.trim())`), ["Areas", "Skills", "Items", "Passives", "Time"]);
-      expectEqual("XP/h label", await app.evaluate(`!!([...document.querySelectorAll(".jx-stat-k")].find((l) => l.textContent.trim() === "XP/h"))`), true);
+      expectEqual("XP/h label", await app.evaluate(`!!([...document.querySelectorAll(".jx-stat-k")].find((l) => l.textContent.trim() === "Estimated XP/h"))`), true);
       expectEqual("active build name", await app.evaluate(text("#build-btn-name")), BUILD_NAME);
       expectEqual("deaths", await app.evaluate(text("#jx-deaths")), "1");
       expectEqual("watcher status", await app.evaluate(text("#watch-status")), "Reading Client.txt");
@@ -2275,8 +2293,10 @@ async function appLane(ctx, lane) {
             [1280, 720],
             [1440, 1080],
             [1280, 1024],
+            [1536, 864, 1.25],
+            [1280, 720, 1.5],
           ];
-          for (const [vw, vh] of sizes) {
+          for (const [vw, vh, scale = 1] of sizes) {
             const expW = Math.min(vw, vh * (1910 / 1440));
             const expH = vh * (7 / 1440);
             const expCenterY = vh - vh * (10 / 1440);
@@ -2286,7 +2306,8 @@ async function appLane(ctx, lane) {
             const expTop = expCenterY - expH / 2;
             const expBottom = expCenterY + expH / 2;
             const tol = 2;
-            await overlay.send("Emulation.setDeviceMetricsOverride", { width: vw, height: vh, deviceScaleFactor: 1, mobile: false });
+            await overlay.send("Emulation.setDeviceMetricsOverride", { width: vw, height: vh, deviceScaleFactor: scale, mobile: false });
+            expectEqual("XP pixel scale", await overlay.evaluate("devicePixelRatio"), scale);
             await overlay.until(`(() => { const r = document.querySelector('#hud [data-widget="xprisk"] .pw-xprisk-track').getBoundingClientRect(); return window.innerWidth === ${vw} && window.innerHeight === ${vh} && Math.abs(r.width - ${expW}) <= ${tol} && Math.abs(r.height - ${expH}) <= 1; })()`, `overlay refits xprisk to ${vw}x${vh}`, 5000);
             const geo = await overlay.evaluate(`(() => {
               const track = document.querySelector('#hud [data-widget="xprisk"] .pw-xprisk-track');
@@ -2310,6 +2331,7 @@ async function appLane(ctx, lane) {
             expectEqual(`xprisk ${vw}x${vh} has 19 ticks`, geo.ticks.length, 19);
             const maxTickErr = Math.max(...geo.ticks.map((tx, i) => Math.abs(tx - (expLeft + ((i + 1) / 20) * expW))));
             expectTrue(`xprisk ${vw}x${vh} 19 ticks match 5% positions (maxErr=${maxTickErr.toFixed(2)}px)`, maxTickErr <= 1.5);
+            if (scale !== 1 || vh === 1440 || vw === 1920 && vh === 1080) await dragExperience({ overlay, scale, vw, vh, expLeft, expW, shots: ctx.shots, overlayFile, progress, waitFile, expectEqual });
           }
           await overlay.send("Emulation.setDeviceMetricsOverride", { width: 3440, height: 1440, deviceScaleFactor: 1, mobile: false });
           await overlay.until(`window.innerWidth === 3440 && window.innerHeight === 1440`, "overlay viewport at 3440x1440 for fontScale check", 5000);
@@ -2676,6 +2698,112 @@ async function appLane(ctx, lane) {
       await noBanner("group");
       noProblems("group");
     });
+
+    await check("app: the death card stays unfocused, replaces, tags, expires and respects its switch", async () => {
+      await view("overlay");
+      await setOverlayVisible(true);
+      if (overlayFile().editMode) await app.evaluate(click("#ov-edit"));
+      await waitFile(() => !overlayFile().editMode, "overlay locked before death");
+      const base = Date.now();
+      const die = async (offset) => {
+        const log = logWriter();
+        if (offset === 0) {
+          log.at(base - 1000, '[WINDOW] Gained focus');
+          log.at(base, 'Generating level 12 area "G1_13_1" with seed 33771');
+        }
+        log.at(base + offset, `: ${CHARACTER} has been slain.`);
+        fs.appendFileSync(fx.clientTxt, log.text());
+        return app.evaluate('window.__TAURI__.core.invoke("ingest_now").then(s => s.run.deathLog[0])');
+      };
+      const first = await die(0);
+      const card = await app.attach(/death\.html/, 8000);
+      try {
+        const visible = 'window.__TAURI__.window.getCurrentWindow().isVisible()';
+        const focused = 'window.__TAURI__.window.getCurrentWindow().isFocused()';
+        const identifier = (entry) => js(entry.tsMs + ":" + entry.occurrence);
+        await card.until(`document.getElementById("causes").dataset.id === ${identifier(first)}`, "first death shown");
+        expectEqual("card is visible", await card.evaluate(visible), true);
+        expectEqual("showing the card does not focus it", await card.evaluate(focused), false);
+        expectEqual("native surface stops at the card", await card.evaluate("[innerWidth, innerHeight, document.body.scrollHeight <= document.body.clientHeight]"), [464, 128, true]);
+        expectEqual("all Stats causes", await card.evaluate('[...document.querySelectorAll("#causes button")].map(b=>b.textContent)'), ["Physical", "Fire", "Cold", "Lightning", "Chaos", "Unsure"]);
+        if (ctx.shots) await card.screenshot(path.join(ctx.shots, "death-card.png"));
+        for (const scale of [1.25, 1.5, 1]) {
+          const hit = spawnSync("pwsh", ["-NoProfile", "-File", path.join(import.meta.dirname, "overlay-hits.ps1"), app.launcherPid, app.pid, 100 * scale], { windowsHide: true, encoding: "utf8", timeout: 10000 });
+          expectEqual("native hit area and placement at " + scale, hit.stdout.trim() || hit.stderr, "pass");
+          await card.send("Emulation.setDeviceMetricsOverride", { width: 464, height: 128, deviceScaleFactor: scale, mobile: false });
+          await card.until(`(() => {
+            if (innerWidth !== 464 || innerHeight !== 128 || devicePixelRatio !== ${scale}) {
+              throw new Error([innerWidth, innerHeight, devicePixelRatio].join(" / "));
+            }
+            const buttons = document.querySelectorAll("button");
+            for (const button of buttons) {
+              const r = button.getBoundingClientRect();
+              const hit = document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2);
+              if (r.right > innerWidth || r.bottom > innerHeight || hit !== button) {
+                throw new Error(button.textContent + " hit " + hit?.tagName + " at " + JSON.stringify(r));
+              }
+            }
+            return buttons.length === 7;
+          })()`, "each button accepts clicks at " + scale, 2000);
+          if (ctx.shots) await card.screenshot(path.join(ctx.shots, "death-card-" + scale + ".png"));
+        }
+        await card.send("Emulation.clearDeviceMetricsOverride");
+        const second = await die(1000);
+        await card.until(`document.getElementById("causes").dataset.id === ${identifier(second)}`, "the next death replaces the first");
+        const point = await card.evaluate(`(() => {const r = document.querySelector('[data-cause="fire"]').getBoundingClientRect(); return {x: r.left + 6, y: r.top + 6}})()`);
+        for (const type of ["mousePressed", "mouseReleased"]) await card.send("Input.dispatchMouseEvent", { type, ...point, button: "left", clickCount: 1 });
+        await card.until(visible + ".then(v => !v)", "tag closes card");
+        expectEqual("clicking does not focus the card", await card.evaluate(focused), false);
+        expectEqual("only the replacement was tagged", await app.evaluate('window.__TAURI__.core.invoke("app_state").then(s => s.run.deathLog.slice(0,2).map(d => d.cause))'), ["fire", null]);
+        await view("stats");
+        await app.until("document.querySelector('#rs-deaths-table [aria-pressed=true]')?.textContent === 'Fire'", "Stats shows the tagged cause");
+        await view("overlay");
+        const other = logWriter();
+        other.at(base + 2000, ": FriendExile has been slain.");
+        fs.appendFileSync(fx.clientTxt, other.text());
+        await app.evaluate('window.__TAURI__.core.invoke("ingest_now")');
+        expectEqual("another player's death does not open a card", await card.evaluate(visible), false);
+        await app.evaluate(click("#ov-death-card"));
+        await waitFile(() => overlayFile().showDeathCard === false, "death card disabled");
+        await die(3000);
+        expectEqual("disabled card stays hidden", await card.evaluate(visible), false);
+        await app.evaluate(click("#ov-death-card"));
+        await waitFile(() => overlayFile().showDeathCard === true, "death card enabled");
+        await die(4000);
+        await card.until(visible, "card before dismiss");
+        await card.evaluate(click("#dismiss"));
+        await card.until(visible + ".then(v => !v)", "dismiss without a tag", 2000);
+        await die(5000);
+        await card.until(visible, "card before area");
+        const transition = logWriter();
+        transition.at(base + 6000, 'Generating level 12 area "G1_13_1" with seed 33773');
+        fs.appendFileSync(fx.clientTxt, transition.text());
+        expectEqual("dismissals do not tag deaths", await app.evaluate('window.__TAURI__.core.invoke("ingest_now").then(s => s.run.deathLog.slice(0,2).map(d => d.cause))'), [null, null]);
+        await card.until(visible + ".then(v => !v)", "next area dismisses card", 2000);
+        const start = Date.now();
+        await die(7000);
+        await card.until(visible, "card opens again");
+        await card.until(visible + ".then(v => !v)", "card expires after 20 seconds", 24000);
+        expectTrue("card lived for 20 seconds", Date.now() - start >= 19900);
+        await captureWidths("death-settings", "#ov-death-card");
+        await view("stats");
+        await captureWidths("death-stats", "#rs-deaths-table [aria-pressed=true]");
+        const uncertain = logWriter();
+        const now = Date.now();
+        uncertain.at(now, `: ${CHARACTER} has been slain.`);
+        uncertain.raw(now + 1000, "***** LOG FILE OPENING *****");
+        uncertain.at(now + 2000, 'Generating level 12 area "G1_13_1" with seed 33772');
+        fs.appendFileSync(fx.clientTxt, uncertain.text());
+        const run = await app.evaluate('window.__TAURI__.core.invoke("ingest_now").then(s=>s.run)');
+        expectEqual("latest session has no confirmed owner", run.characterConfidence, "assumed");
+        expectTrue("recent death still in the log", run.deathLog[0].tsMs > second.tsMs);
+        await sleep(200);
+        expectEqual("unclear character gets no card", await card.evaluate(visible), false);
+        expectEqual("card errors", card.problems, []);
+      } finally {
+        card.detach();
+      }
+    });
   }
 
   async function buildChecks() {
@@ -2825,8 +2953,9 @@ async function appLane(ctx, lane) {
     await check("app: Map runs tracks active and completed endgame maps with portals, hideout pause, and deaths", async () => {
       await view("journey");
       const baseMs = Date.now() + 10_000;
+      const mapLevel = 60;
       const mapLog = logWriter();
-      mapLog.at(baseMs - 1000, `: ${CHARACTER} (${CLASS}) is now level 60`);
+      mapLog.at(baseMs - 1000, `: ${CHARACTER} (${CLASS}) is now level ${mapLevel}`);
       mapLog.at(baseMs, `Generating level 75 area "MapRustbowl" with seed 771122`);
       mapLog.at(baseMs + 30_000, `Generating level 65 area "ExpeditionSubArea_Cavern" with seed 990011`);
       mapLog.at(baseMs + 45_000, `Generating level 75 area "MapRustbowl" with seed 771122`);
@@ -2863,7 +2992,7 @@ async function appLane(ctx, lane) {
           clientHeight: cell.clientHeight,
         };
       })()`);
-      expectTrue(`timeline Time cell for level 60 shows death XP loss (saw ${JSON.stringify(timeCell)})`, timeCell && timeCell.level === "60" && timeCell.text.includes("-1.44M"));
+      expectTrue(`timeline Time cell for level 60 shows death XP loss (saw ${JSON.stringify(timeCell)})`, timeCell && timeCell.level === String(mapLevel) && timeCell.text.includes("-1.44M"));
       expectTrue(`timeline Time cell tooltip marks estimate (saw ${JSON.stringify(timeCell)})`, timeCell && timeCell.title.includes("Est."));
       expectTrue(`timeline Time cell does not overflow horizontally (saw ${JSON.stringify(timeCell)})`, timeCell && timeCell.scrollWidth <= timeCell.clientWidth + 1);
       expectTrue(`timeline Time cell does not overflow vertically (saw ${JSON.stringify(timeCell)})`, timeCell && timeCell.scrollHeight <= timeCell.clientHeight + 1);
@@ -2899,13 +3028,28 @@ async function appLane(ctx, lane) {
             afterBg: after,
           };
         })()`);
-        expectTrue(`xprisk overlay shows capped Est. label matching bar width (saw ${JSON.stringify(riskInfo)})`, riskInfo.tag.startsWith("Est. -") && riskInfo.tag.includes("at risk") && riskInfo.tag.includes("XP") && riskInfo.width != null && riskInfo.width > 0 && riskInfo.width < 10 && riskInfo.tag.startsWith(`Est. -${Math.round(riskInfo.width)}% at risk`));
+        expectTrue(`xprisk overlay shows capped Est. label matching bar width (saw ${JSON.stringify(riskInfo)})`, riskInfo.tag.startsWith("Est. -") && riskInfo.tag.includes("at risk") && riskInfo.tag.includes("XP") && riskInfo.width != null && riskInfo.width > 0 && riskInfo.width < 10 && riskInfo.tag.startsWith(`Est. -${Math.round(riskInfo.width * 10) / 10}% at risk`));
         expectEqual("xprisk live band uses slice mode with border-box", [riskInfo.mode, riskInfo.boxSizing], ["slice", "border-box"]);
         expectTrue(`xprisk band borders stay inside computed width (${riskInfo.bandRectWidth} vs ${(riskInfo.trackWidth * riskInfo.width / 100).toFixed(2)})`, Math.abs(riskInfo.bandRectWidth - (riskInfo.trackWidth * riskInfo.width / 100)) <= 1);
         expectTrue(`xprisk right edge marks estimate with quiet dashed line (saw ${riskInfo.afterBg})`, riskInfo.afterBg.includes("repeating-linear-gradient"));
         expectTrue(`xprisk overlay does not claim full -1.44M XP when bar is under 10% (saw ${riskInfo.tag})`, !riskInfo.tag.includes("-1.44M XP"));
         expectEqual("xprisk overlay stays outside screen centre during endgame map", await mapOverlay.evaluate(WIDGETS_IN_SCREEN_CENTRE), []);
         if (ctx.shots) await mapOverlay.screenshot(path.join(ctx.shots, "overlay-xprisk.png"));
+        await view("journey");
+        const reading = await app.evaluate(`window.__TAURI__.core.invoke("set_experience", { character: ${js(CHARACTER)}, level: ${mapLevel}, percent: 6.3 }).then(s=>s.run)`);
+        expectEqual("XP risk stops at the reading", reading.stats.deathXpAtRisk, reading.projectedXpInLevel);
+        expectEqual("time to level uses the projected XP", reading.ttlSecs, Math.floor((reading.xpNeededInLevel - reading.projectedXpInLevel) * 3600 / reading.xpPerHour));
+        await app.until("document.querySelector('#jx-xp-bar').ariaValueNow === '6.3'", "Journey matches the entered XP");
+        const pace = await app.evaluate("[document.querySelector('#jx-xph').textContent, document.querySelector('#jx-ttl').textContent]");
+        await mapOverlay.until(`document.querySelector('#hud .pw-xp-meta').textContent.startsWith(${js(pace[0] + "/h · " + pace[1])}) && document.querySelector('#hud .pw-xprisk-tag').textContent.includes("6.3% at risk")`, "locked overlay shows the same rate, time and risk");
+        expectTrue("locked XP band aligns with the reading and has no handle", await mapOverlay.evaluate(`(() => {
+          const band = document.querySelector('#hud .pw-xprisk-band').getBoundingClientRect();
+          const track = document.querySelector('#hud .pw-xprisk-track').getBoundingClientRect();
+          return Math.abs(band.left-track.left) < 1 && Math.abs(band.width/track.width-0.063)<0.005 && !document.querySelector('#hud .pw-xprisk-value');
+        })()`));
+        if (ctx.shots) await mapOverlay.screenshot(path.join(ctx.shots, "xp-risk-set.png"));
+        await app.evaluate(click('#xp-form [type="button"]'));
+        await mapOverlay.until(`Math.abs(parseFloat(document.querySelector('#hud .pw-xprisk-band')?.style.width) - ${riskInfo.width}) < 0.01`, "Use estimate restores the original band");
         expectEqual("map death overlay problems", mapOverlay.problems, []);
       } finally {
         mapOverlay.detach();
@@ -4773,7 +4917,7 @@ async function main() {
   const started = performance.now();
   try {
     const lanes = [];
-    if (runCliLane) await Promise.all([cliLane(ctx), cliScenarioLane(ctx), coreCorrectnessChecks({ root, cli: ctx.cli, check, runCli, expectEqual, expectTrue }), cFindings2Checks({ root, cli: ctx.cli, check, expectEqual, expectTrue }), sessionOwnerSimCheck({ root, cli: ctx.cli, check, expectEqual, runs: 80, seed: 1001, jobs: 4 })]);
+    if (runCliLane) await Promise.all([check("CLI: known XP curves", () => experienceCurves(ctx)), cliLane(ctx), cliScenarioLane(ctx), coreCorrectnessChecks({ root, cli: ctx.cli, check, runCli, expectEqual, expectTrue }), cFindings2Checks({ root, cli: ctx.cli, check, expectEqual, expectTrue }), sessionOwnerSimCheck({ root, cli: ctx.cli, check, expectEqual, runs: 80, seed: 1001, jobs: 4 })]);
     if (runAppLane) {
       for (const lane of APP_LANES) {
         if (!values.only || values.only === "app" || values.only === lane) {

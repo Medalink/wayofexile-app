@@ -1,6 +1,8 @@
+import { bindWebsiteDeletion } from "./delete-website.js";
+import { experienceField } from "./experience.js";
 import { init, openDialog, closeDialog, place, toast } from "./signal/signal.js";
 import {
-  isOlderState, WIDGETS, PRESETS, GEM_ROW_LIMIT, XPRISK_DEFAULT_Y, XPRISK_WIDTH_MIN, XPRISK_WIDTH_MAX, isXpriskAuto, fitXprisk, clampXpriskWidth, gemCount, h, icon, choiceItem, errorText, tauriInvoke, tauriListen, num, finite, compact, fmtDateTime, duration,
+  experienceAge, causeChoices, isOlderState, WIDGETS, PRESETS, GEM_ROW_LIMIT, XPRISK_DEFAULT_Y, XPRISK_WIDTH_MIN, XPRISK_WIDTH_MAX, isXpriskAuto, fitXprisk, clampXpriskWidth, gemCount, h, icon, choiceItem, errorText, tauriInvoke, tauriListen, num, finite, compact, fmtDateTime, duration,
   indexGame, partForRun, stepLists, primaryVendorRegex, filterAdvice, pobImpactSummary, pobImpactDeltas, applyPreset, applyOverlayStyle, withWidget, ignoresClicks, bundledArtUrl, createWidgetNode, fillWidget, placeWidgetNode, attachDrag,
 } from "./shared.js";
 import { initTitlebar } from "./titlebar.js";
@@ -39,6 +41,11 @@ const SUBVIEWS = {
 };
 
 const $ = (id) => document.getElementById(id);
+const xpRateLabel = (run) => run.xpRateMeasured ? "Measured XP/h" : "Estimated XP/h";
+const renderExperience = experienceField($("xp-form"), async (args) => {
+  const next = await call("set_experience", args);
+  if (next) applySnapshot(next);
+});
 const setData = (node, key, value) => {
   if (node.dataset[key] !== value) node.dataset[key] = value;
 };
@@ -854,8 +861,11 @@ function renderStage() {
   const ratio = needed > 0 && have != null ? Math.min(1, Math.max(0, have / needed)) : 0;
   setText($("jx-xp-text"), level != null && level >= 100 ? "Max level" : needed > 0 && have != null ? `${num(have)} / ${num(needed)}` : "-");
   $("jx-xp-bar").style.setProperty("--p", ratio);
-  if (needed > 0 && have != null) $("jx-xp-bar").setAttribute("aria-valuenow", String(Math.round(ratio * 100)));
+  if (needed > 0 && have != null) $("jx-xp-bar").setAttribute("aria-valuenow", String(Math.round(ratio * 1000) / 10));
   else $("jx-xp-bar").removeAttribute("aria-valuenow");
+  renderExperience(run);
+  setText($("jx-xp-label"), experienceAge(run) || "Experience");
+  setText($("xp-rate"), xpRateLabel(run));
   setText($("jx-xph"), finite(run.xpPerHour) ? compact(run.xpPerHour) : "-");
   setText($("jx-ttl"), duration(run.ttlSecs));
   setText($("jx-range"), finite(run.safeRangeMin) && finite(run.safeRangeMax) ? `${run.safeRangeMin} to ${run.safeRangeMax}` : "-");
@@ -1598,6 +1608,7 @@ function buildOverlayView() {
     applyOverlayCfg(cfg, { allowEqual: true });
     renderOverlay();
   });
+  $("ov-death-card").addEventListener("change", (event) => saveOverlay({ ...overlayState(), showDeathCard: event.target.checked }));
   $("ov-autohide").addEventListener("change", (event) => saveOverlay({ ...overlayState(), autoHideUnfocused: event.target.checked }));
   $("ov-snap").addEventListener("change", (event) => saveOverlay({ ...overlayState(), snapGrid: event.target.checked }));
   $("ov-vendor-town").addEventListener("change", (event) => saveOverlay({ ...overlayState(), vendorTownOnly: event.target.checked }));
@@ -1732,6 +1743,7 @@ function renderOverlay() {
   setText($("ov-widgets-meta"), `${shown} of ${WIDGETS.length} shown`);
   $("ov-visible").checked = Boolean(cfg.visible);
   $("ov-edit").checked = Boolean(cfg.editMode);
+  $("ov-death-card").checked = cfg.showDeathCard !== false;
   $("ov-autohide").checked = cfg.autoHideUnfocused !== false;
   $("ov-snap").checked = Boolean(cfg.snapGrid);
   $("ov-vendor-town").checked = cfg.vendorTownOnly !== false;
@@ -1914,12 +1926,13 @@ function renderStats() {
   setText($("rs-overview-meta"), run.areaName ? `In ${run.areaName}` : "Waiting for Client.txt");
   const xpLostInfo = formatXpLostSummary(run);
   const farmingLost = finite(stats.deathFarmingSecsLost) && stats.deathFarmingSecsLost > 0 ? `~${duration(stats.deathFarmingSecsLost)} farming` : null;
-  const riskTone = penaltyPct > 0 ? "danger" : "success";
-  const riskText = penaltyPct > 0
-    ? `-${penaltyPct}%${atRisk > 0 ? ` · -${compact(atRisk)} XP` : ""}`
+  const riskPct = run.xpNeededInLevel ? Math.round(atRisk * 1000 / run.xpNeededInLevel) / 10 : penaltyPct;
+  const riskTone = atRisk > 0 ? "danger" : "success";
+  const riskText = atRisk > 0
+    ? `-${riskPct}% · -${compact(atRisk)} XP`
     : "0% (Safe)";
   const projectedPct = finite(run.projectedXpInLevel) && finite(run.xpNeededInLevel) && run.xpNeededInLevel > 0
-    ? Math.round((run.projectedXpInLevel / run.xpNeededInLevel) * 100)
+    ? Math.round((run.projectedXpInLevel / run.xpNeededInLevel) * 1000) / 10
     : null;
   const projectedText = projectedPct != null
     ? `${compact(run.projectedXpInLevel)} / ${compact(run.xpNeededInLevel)} (${projectedPct}%)`
@@ -1942,7 +1955,7 @@ function renderStats() {
         : "0 XP";
   showUnclearHistory("rs-history-note", run);
   const overviewSig = JSON.stringify([
-    run.xpPerHour, run.ttlSecs, projectedText, combatPct, run.safeRangeMin, run.safeRangeMax,
+    experienceAge(run), run.xpRateMeasured, run.xpPerHour, run.ttlSecs, projectedText, combatPct, run.safeRangeMin, run.safeRangeMax,
     xpLostInfo.label, run.xpLostSession, run.xpLostPctSession, farmingLost, penaltyPct, atRisk,
     hasReal, run.sessionSecs, run.areaSecs, stats.totalActiveSecs, stats.sessionCount, stats.levelsGainedSession,
     run.deaths, stats.secsSinceLastDeath, streakText, deadliestName, deadliestNote,
@@ -1952,9 +1965,9 @@ function renderStats() {
       h("article", { class: "st-card" },
         h("h4", { class: "st-card-title" }, "Pace"),
         h("dl", { class: "st-kv" },
-          statRow("XP/h", finite(run.xpPerHour) ? `${compact(run.xpPerHour)}/h` : "-"),
+          statRow(xpRateLabel(run), finite(run.xpPerHour) ? `${compact(run.xpPerHour)}/h` : "-"),
           statRow("Next level", duration(run.ttlSecs)),
-          statRow("Projected XP", projectedText),
+          statRow(experienceAge(run) || "Projected XP", projectedText),
           statRow("Combat XP", finite(run.xpPenaltyPct) ? h("span", { class: "sd-badge", dataset: { tone: combatTone } }, combatPct) : "-"))),
       h("article", { class: "st-card" },
         h("h4", { class: "st-card-title" }, "XP lost and at risk"),
@@ -2138,14 +2151,6 @@ function renderStats() {
 
   const deathLog = run.deathLog ?? [];
   const deathCauses = run.deathCauses ?? {};
-  const causeChoices = [
-    ["physical", "Physical"],
-    ["fire", "Fire"],
-    ["cold", "Cold"],
-    ["lightning", "Lightning"],
-    ["chaos", "Chaos"],
-    ["unsure", "Unsure"],
-  ];
   const causeSummary = causeChoices
     .filter(([key]) => (deathCauses[key] ?? 0) > 0)
     .map(([key, label]) => `${label} ${deathCauses[key]}`)
@@ -2409,9 +2414,10 @@ function renderUpload() {
     : "Character assumed. Confirm in the character menu to resume sync.") : "");
   const party = enabled && view?.partyWarning;
   const indicator = $("sb-sync");
-  indicator.hidden = !party;
-  setText($("sb-sync-notice"), party ? `Sync · ${party.replace(" Review in Settings.", "")}` : "");
-  indicator.title = party || "";
+  const rejected = enabled && view?.authRejected;
+  indicator.hidden = !party && !rejected;
+  setText($("sb-sync-notice"), rejected ? "Uploads paused" : party ? `Sync · ${party.replace(" Review in Settings.", "")}` : "");
+  indicator.title = rejected ? "Reconnect in Settings" : party || "";
   const badge = $("sy-badge");
   const meta = $("sy-meta");
   const errEl = $("sy-error");
@@ -2460,6 +2466,7 @@ function renderUpload() {
   $("sy-link").disabled = !canTalk;
   unlinkBtn.hidden = !(enabled && view?.linked);
   unlinkBtn.disabled = !canTalk;
+  $("sy-delete-all").disabled = !view?.registered || Boolean(view.serverError || view.busy);
 
   const code = enabled ? (view?.linkCode ?? "") : "";
   setText($("sy-code"), code);
@@ -4637,6 +4644,11 @@ function bindSettings() {
       renderUpload();
     }
   };
+  bindWebsiteDeletion(() => uploadView, () => uploadQueue, (next) => {
+    websiteChars = null;
+    websiteCharsConfirmSlug = null;
+    setUpload(next);
+  });
   const runUpload = async (command, onSuccess) => {
     try {
       const next = await tauriInvoke(command, {});
@@ -4645,7 +4657,8 @@ function bindSettings() {
     } catch (err) {
       const latest = await call("upload_status");
       setUpload(latest);
-      if (!latest?.lastError) toast(errorText(err), { tone: "danger" });
+      const message = errorText(err);
+      if (message !== (latest?.serverError || latest?.lastError)) toast(message, { tone: "danger" });
     }
   };
   $("sy-check").addEventListener("click", () => runUpload("upload_check", (next) => {

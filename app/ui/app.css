@@ -305,6 +305,10 @@ body { margin: 0; background: var(--sd-canvas); overflow: hidden; }
 .jx-where .jx-label { min-block-size: 1.3em; }
 .jx-zone-name { margin: 0; font-size: var(--text-2xl); font-weight: var(--font-weight-semibold); line-height: 1.2; overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow-wrap: anywhere; }
 .jx-pips-label { font-size: var(--text-sm); color: var(--sd-fg-muted); min-block-size: 1.3em; white-space: nowrap; }
+#xp-form:not([hidden]), #xp-form label { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 16px; }
+#xp-form button { font-size: 14px; }
+#xp-percent { inline-size: 6em; font-size: 16px; }
+#xp-rate { font-size: 14px; }
 .jx-xp { display: grid; gap: 5px; }
 .jx-xp-head { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; }
 .jx-xp-head .jx-label { color: var(--sd-fg-muted); }
@@ -709,7 +713,7 @@ body { margin: 0; background: var(--sd-canvas); overflow: hidden; }
   --ov-accent: #00d4ff;
   position: relative;
   aspect-ratio: 16 / 9;
-  overflow: hidden;
+  overflow: clip;
   background-color: var(--sd-canvas);
   background-image:
     linear-gradient(to right, color-mix(in oklab, var(--sd-fg) 9%, transparent) 1px, transparent 1px),
@@ -857,6 +861,25 @@ html[data-surface="overlay"], html[data-surface="overlay"] body { background: tr
 .pw-xprisk-band[data-mode="caliper"] {
   border-inline-end: 2px solid #ff5c85;
 }
+.pw-xprisk-value { display: none; }
+#hud .pw-xprisk-value {
+  display: grid;
+  position: absolute;
+  inset-block-end: 100%;
+  translate: -50% 0;
+  justify-items: center;
+  cursor: ew-resize;
+  touch-action: none;
+  z-index: 3;
+}
+.pw-xprisk-value::after {
+  content: "";
+  inline-size: 20px;
+  block-size: 18px;
+  background: var(--sd-accent, #00d4ff);
+  clip-path: polygon(0 0, 100% 0, 50% 100%);
+}
+.pw-xprisk-value output:not(:empty) { padding: 3px 9px; font: 600 16px var(--sd-font-mono); color: white; background: #0c0f15; border-radius: 4px; pointer-events: none; }
 .pw-xprisk-handle {
   display: none;
   position: absolute;
@@ -1865,3 +1888,10 @@ button.gr-skill:focus-visible { outline: 2px solid var(--sd-accent); outline-off
 .gp-chat-text { margin: 0; font-size: 16px; color: var(--sd-fg); overflow-wrap: anywhere; }
 .gp-chat-links { display: flex; flex-wrap: wrap; gap: 6px; }
 .gp-link-btn { font-family: var(--sd-font-mono); font-size: 14px; }
+
+#delete-website { inline-size: min(32rem, 95vw); }
+#delete-website p { margin: 0; font-size: 16px; overflow-wrap: anywhere; }
+#delete-website button, #sy-delete-all { font-size: 14px; }
+#delete-error, #sy-delete-all:not(:disabled) { color: var(--sd-danger); }
+#delete-confirm { background: var(--sd-danger); color: #090b10; }
+#sy-delete-all { margin-block-end: 18px; }

@@ -534,7 +534,30 @@ pub struct HistoryAmounts {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ExperienceReading {
+    pub level: u8,
+    pub percent: f64,
+    pub ts_ms: i64,
+    pub active_ms: i64,
+    #[serde(default)]
+    pub level_deaths: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RunState {
+    #[serde(skip)]
+    pub(crate) xp_active_ms: i64,
+    #[serde(skip)]
+    pub(crate) xp_level_started_ms: Option<i64>,
+    #[serde(default)]
+    pub xp_rate_measured: bool,
+    pub experience_reading: Option<ExperienceReading>,
+    pub experience_age_secs: Option<u64>,
+    #[serde(skip)]
+    pub(crate) xp_level_deaths: u32,
+    #[serde(skip)]
+    pub death_in_current_area: bool,
     pub has_real_events: bool,
     #[serde(default)]
     pub detected_in_session: bool,
@@ -1043,6 +1066,10 @@ pub struct GateHolder {
 pub struct ProgressState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub choices_from_gate: Option<GateHolder>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub experience: BTreeMap<String, Vec<ExperienceReading>>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub experience_losses: BTreeMap<String, BTreeMap<String, (u64, u32)>>,
     #[serde(alias = "selectedBuildPath")]
     pub selected_build_id: Option<String>,
     pub pinned_character: Option<String>,
@@ -1119,6 +1146,7 @@ pub struct OverlayConfig {
     pub vendor_town_only: bool,
     pub auto_copy_vendor_in_town: bool,
     pub auto_hide_unfocused: bool,
+    pub show_death_card: bool,
     pub transient_item_toast: bool,
     pub upcoming_gem_count: u8,
     pub hotkeys: OverlayHotkeys,
@@ -1236,6 +1264,7 @@ impl Default for OverlayConfig {
             vendor_town_only: true,
             auto_copy_vendor_in_town: false,
             auto_hide_unfocused: true,
+            show_death_card: true,
             transient_item_toast: true,
             upcoming_gem_count: 4,
             hotkeys: OverlayHotkeys::default(),

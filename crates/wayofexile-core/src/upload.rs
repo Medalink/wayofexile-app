@@ -39,6 +39,7 @@ pub struct UploadLogEntry {
 pub struct UploadState {
     pub server: String,
     pub install_id: Option<String>,
+    pub auth_rejected: bool,
     pub token: Option<String>,
     pub linked: bool,
     pub account_name: Option<String>,
@@ -53,16 +54,12 @@ impl UploadState {
     pub fn reset_for_server(&mut self, server: &str) {
         if self.server != server {
             self.server = server.to_owned();
-            self.install_id = None;
-            self.token = None;
-            self.linked = false;
-            self.account_name = None;
-            self.last_payload_hash = None;
-            self.last_timers_running = false;
+            self.clear_credentials();
         }
     }
 
     pub fn clear_credentials(&mut self) {
+        self.auth_rejected = false;
         self.install_id = None;
         self.token = None;
         self.linked = false;
@@ -87,6 +84,7 @@ pub struct UploadStatusView {
     pub server: String,
     pub server_error: Option<String>,
     pub registered: bool,
+    pub auth_rejected: bool,
     pub connected: bool,
     pub linked: bool,
     pub account_name: Option<String>,

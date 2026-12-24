@@ -131,6 +131,7 @@ pub fn publish(app: &AppHandle) -> Result<AppSnapshot, String> {
     crate::advisor::sync_focus(app, &snapshot);
     note_town_transition(app, &snapshot, true);
     sync_overlay_focus(app);
+    crate::death_card::update(app, &snapshot);
     let _ = app.emit("wayofexile:state", &snapshot);
     upload::trigger_if_on(app);
     Ok(snapshot)

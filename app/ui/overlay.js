@@ -1,3 +1,4 @@
+import { experienceDrag } from "./experience.js";
 import { isOlderState, WIDGETS, MOMENT_WIDGETS, h, finite, ignoresClicks, tips, errorText, stepLists, pobImpactSummary, tauriInvoke, tauriListen, indexGame, withWidget, createWidgetNode, fillWidget, placeWidgetNode, attachDrag, applyOverlayStyle } from "./shared.js";
 import { loadTreeModel, treeSpriteUrl } from "./tree-loader.js";
 import { classIndexFor, ascendancyIdFor, attributeChoices, choiceName, nodeView } from "./tree-model.js";
@@ -48,6 +49,8 @@ for (const widget of WIDGETS) {
   nodes.set(widget.id, node);
   hud.append(node);
 }
+
+const draggingXP = experienceDrag(nodes.get("xprisk"), () => snap.run, render, report);
 
 const drag = attachDrag(hud, {
   canDrag: () => Boolean(cfg?.editMode),
@@ -467,6 +470,7 @@ function render() {
     const riskAllowed = widget.id !== "xprisk" || Boolean(cfg.editMode) || (snap?.run?.deathXpPenaltyPct ?? 0) > 0;
     const shown = Boolean(state?.enabled) && townAllowed && riskAllowed;
     node.hidden = !shown;
+    if (widget.id === "xprisk" && draggingXP(shown && cfg.editMode)) continue;
     if (!shown) continue;
     if (!drag.isDragging(widget.id)) placeWidgetNode(node, state, { w: window.innerWidth, h: window.innerHeight });
     if (snap && game) fillWidget(node, widget.id, { ...snap, overlay: cfg, fresh }, game);

@@ -238,5 +238,5 @@ async function start({ exe, home, env = {} }) {
     return code === "late" ? null : code;
   };
 
-  return { ...main, attach, close, pid, exitCode: () => exitCode };
+  return { ...main, attach, close, pid, launcherPid: launcher.pid, exitCode: () => exitCode };
 }
