@@ -63,7 +63,7 @@
 .ad-list { scroll-padding-top: 38px; }
 .ad-list:has(+[hidden]) { grid-column: 1/-1; }
 .ad-row,.ad-columns { display: grid; grid-template-columns: minmax(0,1fr) 85px 114px 134px; align-items: center; width: 100%; padding: 11px 12px; gap: 9px; text-align: right; border-bottom: 1px solid var(--line); }
-.ad-columns { padding-block: 7px; position: sticky; top: 0; background: var(--sd-canvas); color: var(--sd-fg-muted); font-size: 14px; z-index: 1; }
+.ad-columns { height: 34px; padding-block: 7px; position: sticky; top: 0; background: var(--sd-canvas); color: var(--sd-fg-muted); font-size: 14px; z-index: 1; }
 .ad-columns span:first-child,.ad-what { text-align: left; }
 .ad-row { color: var(--sd-fg); min-height: 61px; }
 .ad-row:hover,.ad-filter:hover { background: var(--sd-tone-1); color: var(--sd-fg); }
@@ -72,6 +72,9 @@
 .ad-art { display: grid; flex: none; place-items: center; width: 36px; height: 36px; object-fit: contain; }
 .ad-what .ad-muted,.ad-life .ad-muted,.ad-cost .ad-muted { display: block; margin-top: 2px; font-size: 14px; }
 .ad-loss { display: block; color: var(--loss); font-size: 14px; }
+.ad-list:has(.ad-replacement) { scroll-padding-top: 124px; }
+.ad-replacement { position: sticky; top: 34px; padding: 12px; background: var(--sd-tone-1); border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+.ad-replacement .ad-loss { display: inline; font-size: inherit; }
 .ad-results .ad-loss { flex-basis: 100%; font-size: 16px; }
 .ad-question [aria-pressed="true"] { background: var(--sd-fg); color: var(--sd-canvas); }
 .ad-side { padding: 16px; border: 1px solid var(--line); border-radius: 5px; background: var(--sd-tone-0); overflow-wrap: anywhere; }

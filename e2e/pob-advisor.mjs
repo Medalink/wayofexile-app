@@ -787,6 +787,63 @@ export async function workerCases({ cli, runtime, check, twoFocus, rounds = 1 })
   const advise = async (l, section = "refunds", cursor = 0) =>
     (await request("advise", { section, cursor, buildToken: l.adviceMeta.buildToken })).advice;
   try {
+    const equipment = { options: { skillGroup: 2, bossMode: "Boss" }, needsSummary: true };
+    const live = {
+      xml: twoFocus,
+      equipment,
+      level: 75,
+      focusSkills: [1],
+      passiveDelta: { added: [34520], removed: [28544] },
+    };
+    const compareRing = async () => (await request("compare_item", { rawText: TEST_RING })).compare;
+    await check("cli: repeated comparisons preserve variant overrides across passive changes and bad items", async () => {
+      const variant = twoFocus
+        .replace('nodes="', 'nodes="7855,61963,')
+        .replace("<Overrides>", '<Overrides><VariantOverride nodeId="7855" effectId="47471"/><VariantOverride nodeId="61963" effectId="53541"/>');
+      const plain = await load({ xml: variant, adviceMode: false, ...equipment.options });
+      assert.equal(plain.calc.fireRes, -16);
+      const expected = await compareRing();
+      assert.equal(expected.fireResDelta, 15);
+      const active = await load({ ...live, xml: variant });
+      assert.deepEqual(active.adviceMeta.passiveDelta.applied.slice().sort((a, b) => a - b), [28544, 34520]);
+      const actual = [await compareRing(), await compareRing(), await compareRing()];
+      const broken = await w.send({ cmd: "compare_item", rawText: "invalid item" });
+      assert.equal(broken.ok, false);
+      actual.push(await compareRing());
+      for (const comparison of actual) assert.deepEqual(comparison, expected);
+    });
+    await check("cli: raising the maximum at exactly capped Fire Res keeps the verdict", async () => {
+      const capped = syntheticBuildXml({ itemsXml: baseItemsXml({ helmetExtras: "" }) })
+        .replace("+25% to Fire Resistance", "+135% to Fire Resistance");
+      const base = await load({ xml: capped, adviceMode: false });
+      assert.equal(base.calc.fireRes, 75);
+      assert.equal(base.calc.fireResMax, 75);
+      assert.equal(base.calc.fireResOverCap, 0);
+      const rawText = ["Item Class: Helmets", "Rarity: Rare", "Higher Limit", "Twig Circlet", "--------",
+        "+40 to maximum Life", "+3% to Maximum Fire Resistance", ""].join("\n");
+      const { compare } = await request("compare_item", { rawText });
+      assert.equal(compare.fireResDelta, 0);
+      assert.equal(compare.ehpDelta, 0);
+      assert.equal(compare.verdict, "Keep", JSON.stringify(compare.tips));
+      assert(compare.tips.includes("Max Fire Res 78% (you have 75%)"));
+    });
+    await check("cli: comparing before the first passive chunk preserves routes", async () => {
+      const routes = async (compare) => {
+        const current = await load(live);
+        if (compare) await compareRing();
+        const paths = {};
+        let chunk;
+        do {
+          chunk = await advise(current, "passives", chunk?.nextCursor);
+          for (const row of chunk.rows) paths[row.id] = row.addNodes;
+        } while (!chunk.done);
+        return paths;
+      };
+      const before = await routes(false);
+      const after = await routes(true);
+      assert(Object.keys(before).length && Object.values(before).every(path => path.length));
+      assert.deepEqual(after, before);
+    });
     await check("cli: engine 0 rejects an unknown tree and recovers", async () => {
       const valid = await load();
       const invalid = await w.send({ cmd: "load", xml: xml.replace('treeVersion="1_0"', 'treeVersion="9_9"') });

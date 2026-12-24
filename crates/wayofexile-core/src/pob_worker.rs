@@ -588,7 +588,7 @@ mod platform {
         _lib: DynamicLib,
         runtime_version: String,
         boot_ms: u64,
-        last_calc: Option<PobCalcSummary>,
+        loaded: bool,
         rejected_focus: Vec<serde_json::Value>,
     }
 
@@ -704,7 +704,7 @@ mod platform {
                 _lib: lib,
                 runtime_version: "?".to_owned(),
                 boot_ms: 0,
-                last_calc: None,
+                loaded: false,
                 rejected_focus: Vec::new(),
             };
             engine.register_global(c"__woex_inflate", lua_inflate);
@@ -814,6 +814,7 @@ mod platform {
             source: &str,
             options: &PobCalcOptions,
             advice_options: &AdviceLoadOptions,
+            equipment: Option<&crate::pob_calc::EquipmentLoad>,
         ) -> Result<(PobCalcSummary, Option<AdviceLoadMeta>)> {
             let boss_mode = normalize_boss_mode(&options.boss_mode);
             let req = serde_json::json!({
@@ -825,6 +826,7 @@ mod platform {
                 "skillGroup": options.skill_group,
                 "bossMode": boss_mode,
                 "adviceMode": advice_options.advice_mode,
+                "equipment": equipment,
                 "slow": advice_options.slow,
                 "focusSkills": advice_options.focus_skills,
                 "conditions": advice_options.conditions,
@@ -856,7 +858,7 @@ mod platform {
                 meta.rejected_focus_skills
                     .extend_from_slice(&self.rejected_focus);
             }
-            self.last_calc = Some(summary.clone());
+            self.loaded = true;
             Ok((summary, reply.advice_meta))
         }
 
@@ -867,7 +869,7 @@ mod platform {
             build_token: Option<&str>,
             interactive: bool,
         ) -> Result<AdviceResponse> {
-            if self.last_calc.is_none() {
+            if !self.loaded {
                 return Err(Error::message("no PoB2 build is loaded"));
             }
             let token = build_token.unwrap_or("");
@@ -905,9 +907,9 @@ mod platform {
         }
 
         pub fn compare_item(&self, raw_text: &str) -> Result<PobItemImpact> {
-            let Some(base) = self.last_calc.as_ref() else {
+            if !self.loaded {
                 return Err(Error::message("no PoB2 build is loaded"));
-            };
+            }
             let req = serde_json::json!({ "rawText": raw_text });
             let req_json = serde_json::to_string(&req)
                 .map_err(|err| Error::json("encoding compare request", err))?;
@@ -924,7 +926,7 @@ mod platform {
             let raw_delta = reply
                 .delta
                 .ok_or_else(|| Error::message("PoB2 compare reply missing delta"))?;
-            Ok(classify_item_impact(base, raw_delta))
+            Ok(classify_item_impact(raw_delta))
         }
     }
 
@@ -976,6 +978,7 @@ mod platform {
                     skill_group,
                     boss_mode,
                     advice_mode,
+                    equipment,
                     slow,
                     focus_skills,
                     conditions,
@@ -994,7 +997,13 @@ mod platform {
                         conditions,
                         *passive_delta,
                     );
-                    let resp = match engine.load_build(&xml, &source, &options, &advice_options) {
+                    let resp = match engine.load_build(
+                        &xml,
+                        &source,
+                        &options,
+                        &advice_options,
+                        equipment.as_deref(),
+                    ) {
                         Ok((calc, advice_meta)) => WorkerResponse {
                             ok: true,
                             error: None,
@@ -1098,7 +1107,8 @@ mod platform {
     ) -> Result<PobCalcOutput> {
         let mut engine = PobEngine::start(runtime_dir, None)?;
         let calc_start = Instant::now();
-        let (calc, _) = engine.load_build(xml, source, options, &AdviceLoadOptions::default())?;
+        let (calc, _) =
+            engine.load_build(xml, source, options, &AdviceLoadOptions::default(), None)?;
         let calc_ms = u64::try_from(calc_start.elapsed().as_millis()).unwrap_or(u64::MAX);
         let (compare, compare_ms) = if let Some(item_text) = compare_item_text {
             let cmp_start = Instant::now();
@@ -1126,8 +1136,13 @@ mod platform {
         let load_start = Instant::now();
         let mut load_opts = request.advice_options.clone();
         load_opts.advice_mode = true;
-        let (_, maybe_meta) =
-            engine.load_build(request.xml, request.source, request.options, &load_opts)?;
+        let (_, maybe_meta) = engine.load_build(
+            request.xml,
+            request.source,
+            request.options,
+            &load_opts,
+            None,
+        )?;
         let load_ms = u64::try_from(load_start.elapsed().as_millis()).unwrap_or(u64::MAX);
         let meta = maybe_meta.unwrap_or_default();
         let build_token = meta.build_token.clone();

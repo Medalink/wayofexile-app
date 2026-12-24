@@ -322,10 +322,7 @@ impl Job {
         {
             return None;
         }
-        self.page.target = survival_target_type(&saved.baseline, &key.deaths)
-            .as_str()
-            .to_owned();
-        self.page.baseline = Some(saved.baseline);
+        self.set_baseline(saved.baseline);
         self.page.version = saved.version;
         self.page.meta = Some(saved.meta);
         self.page.skills = saved.skills;
@@ -506,16 +503,17 @@ impl Job {
         self.rank(AdviceSection::Anoints);
     }
 
-    fn append(&mut self, mut response: AdviceResponse) {
-        if self.page.baseline.is_none()
-            && let Some(key) = &self.key
-        {
-            let baseline = sanitize_baseline(response.baseline);
+    fn set_baseline(&mut self, baseline: AdviceBaseline) {
+        if let Some(key) = &self.key {
+            let baseline = sanitize_baseline(baseline);
             self.page.target = survival_target_type(&baseline, &key.deaths)
                 .as_str()
                 .to_owned();
             self.page.baseline = Some(baseline);
         }
+    }
+
+    fn append(&mut self, mut response: AdviceResponse) {
         let section = response.section;
         let result = self.page.sections.entry(section.as_str()).or_default();
         result.candidates.append(&mut response.rows);
@@ -568,14 +566,18 @@ fn update(
 
 fn calculate(app: &AppHandle, generation: u64, cached: bool) -> Result<(), String> {
     await_background(app, generation)?;
-    let (summary, meta) = pob_engine::load_advice(app, generation)?;
+    let (summary, mut meta) = pob_engine::load_advice(app, generation)?;
+    let baseline = meta
+        .baseline
+        .take()
+        .ok_or("PoB2 did not return an advice baseline")?;
     let token = meta.build_token.clone();
     let mut reused = false;
     update(app, generation, None, |job| {
         reused = cached && job.page.version == summary.runtime_version;
         if !reused {
             job.page.sections.clear();
-            job.page.baseline = None;
+            job.set_baseline(baseline);
             job.page.status = "loading";
         }
         job.page.meta = Some(meta);

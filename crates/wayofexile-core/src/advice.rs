@@ -483,6 +483,8 @@ pub struct PointsSummary {
 #[serde(rename_all = "camelCase", default)]
 pub struct AdviceLoadMeta {
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<AdviceBaseline>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub plain_summary: Option<Box<crate::model::PobCalcSummary>>,
     pub weapon_sets_with_items: Vec<u8>,
     pub character_level: u32,

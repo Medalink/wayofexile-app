@@ -2470,6 +2470,17 @@ local function make_section_state()
 	}
 end
 
+local function passive_section(b)
+	local cache = advisor_state.cache
+	if not cache.passives then
+		local section = make_section_state()
+		section.list = build_passive_candidates(b)
+		section.emitted = {}
+		cache.passives = section
+	end
+	return cache.passives
+end
+
 local function replay_or_check_cursor(st, section, cursor)
 	if not st then
 		if cursor > 0 then
@@ -2537,6 +2548,15 @@ local function eval_refund_cached(b, entry, calcFunc, baseOut, baseRawHits, weak
 	return row, true
 end
 
+local function advice_baseline(b)
+	local calcFunc, baseOut, useFull, dpsUnavailable = ensure_calc(b)
+	local baseline = make_baseline(baseOut, useFull, dpsUnavailable)
+	local rawHits = baseline.rawMaxHits
+	baseline.rawMaxHits = nil
+	baseline.survivalWeaponSet = woex_effective_weapon_set(b)
+	return baseline, calcFunc, baseOut, useFull, rawHits
+end
+
 local function advise_section_inner(b, section, cursor, reqToken, budgetMs)
 	local startMs = GetTime()
 	if not advisor_state.loadedOk or advisor_state.buildToken == "" then
@@ -2545,10 +2565,8 @@ local function advise_section_inner(b, section, cursor, reqToken, budgetMs)
 	if type(reqToken) ~= "string" or reqToken == "" or reqToken ~= advisor_state.buildToken then
 		error("stale cursor: build token mismatch")
 	end
-	local calcFunc, baseOut, useFull, dpsUnavailable = ensure_calc(b)
-	local baseline = make_baseline(baseOut, useFull, dpsUnavailable)
-	local baseRawHits = baseline.rawMaxHits
-	baseline.rawMaxHits = nil
+	local baseline, calcFunc, baseOut, useFull, baseRawHits = advice_baseline(b)
+	local dpsUnavailable = baseline.dpsUnavailable
 	local weakest = baseline.weakest
 	local rows = {}
 	local calcs = 0
@@ -2558,17 +2576,11 @@ local function advise_section_inner(b, section, cursor, reqToken, budgetMs)
 	local startDropped = advisor_state.droppedLegality
 
 	if section == "passives" then
-		local cache = advisor_state.cache.passives
+		local cache = passive_section(b)
 		local replayed = replay_or_check_cursor(cache, section, cursor)
 		if replayed then
 			rows, nextCursor, done = replayed.rows, replayed.nextCursor, replayed.done
 		else
-			if not cache then
-				cache = make_section_state()
-				cache.list = build_passive_candidates(b)
-				cache.emitted = {}
-				advisor_state.cache.passives = cache
-			end
 			local idx = cursor + 1
 			while idx <= #cache.list do
 				local row, didCalc
@@ -2630,7 +2642,7 @@ local function advise_section_inner(b, section, cursor, reqToken, budgetMs)
 				st = make_section_state()
 				st.phase = "refunds"
 				st.refundSizes = {}
-				st.addEntries = advisor_state.cache.passives and advisor_state.cache.passives.list or build_passive_candidates(b)
+				st.addEntries = passive_section(b).list
 				st.addRows = {}
 				st.addEvalEntries = {}
 				st.addIdx = 1
@@ -3077,7 +3089,6 @@ local function advise_section_inner(b, section, cursor, reqToken, budgetMs)
 	end
 
 	local meta = get_meta(b)
-	baseline.survivalWeaponSet = woex_effective_weapon_set(b)
 	local focusSet = next(advisor_state.focusSets)
 	if focusSet and next(advisor_state.focusSets, focusSet) then
 		sectionNote = (sectionNote and sectionNote .. " " or "") .. "Survival uses weapon set " .. baseline.survivalWeaponSet .. "."
@@ -3132,11 +3143,19 @@ end
 
 _G.__woex_advisor = {
 	apply_load_options = apply_load_options,
+	preserve_passive_routes = function(b)
+		if advisor_state.adviceMode then passive_section(b) end
+	end,
 	get_meta = function(b)
-		if advisor_state.adviceMode then ensure_calc(b) end
-		return get_meta(b)
+		local baseline
+		if advisor_state.adviceMode then baseline = advice_baseline(b) end
+		local meta = get_meta(b)
+		meta.baseline = baseline
+		return meta
 	end,
 	focus_names = function() return advisor_state.focusNames end,
+	snapshot_full_dps_flags = snapshot_full_dps_flags,
+	restore_full_dps_flags = restore_full_dps_flags,
 	reset_cache = reset_cache,
 	begin_load = begin_load,
 	mark_loaded = mark_loaded,

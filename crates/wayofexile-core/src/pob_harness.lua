@@ -273,7 +273,7 @@ local function woex_resist_cap(out, elem)
 	return cap, missing
 end
 
-local function woex_build_summary(b, source)
+local function woex_build_summary(b, source, skillsOnly)
 	local out = (b.calcsTab and b.calcsTab.mainOutput) or {}
 	local minionOut = out.Minion or {}
 	local mainEnv = b.calcsTab and b.calcsTab.mainEnv
@@ -299,6 +299,9 @@ local function woex_build_summary(b, source)
 	end
 	if activeSkillName == "" and mainSkill and mainSkill.activeEffect and mainSkill.activeEffect.grantedEffect then
 		activeSkillName = tostring(mainSkill.activeEffect.grantedEffect.name or "")
+	end
+	if skillsOnly then
+		return { runtimeVersion = tostring(launch.versionNumber), skillGroups = skills }
 	end
 	local weaponSet = woex_effective_weapon_set(b)
 	local weaponSetCount = 2
@@ -554,6 +557,90 @@ function __woex_ping()
 	})
 end
 
+local function set_options(b, req)
+	local changed = false
+	if req.weaponSet and b.itemsTab and b.itemsTab.activeItemSet then
+		local maxSets = b.itemsTab.GetWeaponSetCount and b.itemsTab:GetWeaponSetCount() or 2
+		local targetSet = math.max(1, math.min(maxSets, tonumber(req.weaponSet) or 1))
+		if b.itemsTab.activeItemSet.weaponSet ~= targetSet then
+			b.itemsTab.activeItemSet.weaponSet = targetSet
+			b.buildFlag = true
+			changed = true
+		end
+	end
+	if req.skillGroup and b.skillsTab and b.skillsTab.socketGroupList then
+		local idx = tonumber(req.skillGroup)
+		if idx and idx >= 1 and idx <= #b.skillsTab.socketGroupList then
+			if b.mainSocketGroup ~= idx then
+				b.mainSocketGroup = idx
+				b.buildFlag = true
+				changed = true
+			end
+		end
+	end
+	if req.bossMode and req.bossMode ~= "" and b.configTab and b.configTab.input then
+		local bossVal = tostring(req.bossMode)
+		if b.configTab.input.enemyIsBoss ~= bossVal then
+			b.configTab.input.enemyIsBoss = bossVal
+			if b.configTab.BuildModList then
+				b.configTab:BuildModList()
+			end
+			b.buildFlag = true
+			changed = true
+		end
+	end
+	return changed
+end
+
+local function refresh_build(b, changed)
+	if changed or b.buildFlag then
+		b.buildFlag = true
+		for _ = 1, 3 do
+			runCallback("OnFrame")
+			if not b.buildFlag then
+				break
+			end
+		end
+		if launch and launch.promptMsg then
+			error(StripEscapes(launch.promptMsg))
+		end
+	end
+end
+
+local equipment
+
+local function capture_build(b, tree)
+	return {
+		level = b.characterLevel,
+		group = b.mainSocketGroup,
+		set = b.itemsTab.activeItemSet.weaponSet,
+		config = b.configTab:CreateUndoState(),
+		spec = tree and b.spec:CreateUndoState(),
+		full = _G.__woex_advisor.snapshot_full_dps_flags(b),
+		calculator = b.calcsTab.miscCalculator,
+		env = b.calcsTab.mainEnv,
+		output = b.calcsTab.mainOutput,
+	}
+end
+
+local function restore_build(b, state)
+	b.characterLevel = state.level
+	b.mainSocketGroup = state.group
+	b.itemsTab.activeItemSet.weaponSet = state.set
+	b.calcsTab.miscCalculator = state.calculator
+	b.calcsTab.mainEnv = copyTable(state.env, true)
+	b.calcsTab.mainEnv.itemWarnings = copyTable(state.env.itemWarnings)
+	b.calcsTab.mainOutput = state.output
+	if state.spec then
+		local spec = copyTable(state.spec, true)
+		spec.hashOverrides = copyTable(state.spec.hashOverrides, true)
+		b.spec:RestoreUndoState(spec)
+		b.itemsTab:UpdateSockets()
+	end
+	_G.__woex_advisor.restore_full_dps_flags(b, state.full)
+	b.configTab:RestoreUndoState(copyTable(state.config))
+end
+
 local function load_build(req)
 	local plainSummary
 	if launch then
@@ -579,8 +666,21 @@ local function load_build(req)
 		if not b.calcsTab or not b.calcsTab.miscCalculator then
 			error("PoB2 " .. tostring(launch.versionNumber) .. " could not initialize this build. Check the tree version or update PoB2.", 0)
 		end
-		if req.adviceMode then plainSummary = woex_build_summary(b, req.source) end
+		equipment = nil
 		local changed = false
+		if req.equipment then
+			local delta = req.passiveDelta or {}
+			local tree = #(delta.added or {}) > 0 or #(delta.removed or {}) > 0
+			local opts = req.equipment.options
+			local custom = opts.weaponSet or opts.skillGroup or opts.bossMode ~= ""
+			local original = custom and capture_build(b, false)
+			if custom then refresh_build(b, set_options(b, opts)) end
+			equipment = capture_build(b, tree)
+			if req.equipment.needsSummary then plainSummary = woex_build_summary(b, req.source) end
+			if original then restore_build(b, original) end
+		elseif req.adviceMode then
+			plainSummary = woex_build_summary(b, req.source)
+		end
 		if type(req.level) == "number" and req.level >= 1 and req.level <= 100 then
 			b.characterLevelAutoMode = false
 			b.characterLevel = req.level
@@ -588,67 +688,15 @@ local function load_build(req)
 			b.configTab:BuildModList()
 			changed = true
 		end
-		if req.weaponSet and b.itemsTab and b.itemsTab.activeItemSet then
-			local maxSets = b.itemsTab.GetWeaponSetCount and b.itemsTab:GetWeaponSetCount() or 2
-			local targetSet = math.max(1, math.min(maxSets, tonumber(req.weaponSet) or 1))
-			if b.itemsTab.activeItemSet.weaponSet ~= targetSet then
-				b.itemsTab.activeItemSet.weaponSet = targetSet
-				b.buildFlag = true
-				changed = true
-			end
-		end
-		if req.skillGroup and b.skillsTab and b.skillsTab.socketGroupList then
-			local idx = tonumber(req.skillGroup)
-			if idx and idx >= 1 and idx <= #b.skillsTab.socketGroupList then
-				if b.mainSocketGroup ~= idx then
-					b.mainSocketGroup = idx
-					b.buildFlag = true
-					changed = true
-				end
-			end
-		end
-		if req.bossMode and req.bossMode ~= "" and b.configTab and b.configTab.input then
-			local bossVal = tostring(req.bossMode)
-			if b.configTab.input.enemyIsBoss ~= bossVal then
-				b.configTab.input.enemyIsBoss = bossVal
-				if b.configTab.BuildModList then
-					b.configTab:BuildModList()
-				end
-				b.buildFlag = true
-				changed = true
-			end
-		end
-		if changed or b.buildFlag then
-			b.buildFlag = true
-			for _ = 1, 3 do
-				runCallback("OnFrame")
-				if not b.buildFlag then
-					break
-				end
-			end
-			if launch and launch.promptMsg then
-				error(StripEscapes(launch.promptMsg))
-			end
-			changed = false
-		end
+		refresh_build(b, set_options(b, req) or changed)
+		changed = false
 		if _G.__woex_advisor and _G.__woex_advisor.apply_load_options then
 			if _G.__woex_advisor.apply_load_options(b, req) then
 				b.buildFlag = true
 				changed = true
 			end
 		end
-		if changed or b.buildFlag then
-			b.buildFlag = true
-			for _ = 1, 3 do
-				runCallback("OnFrame")
-				if not b.buildFlag then
-					break
-				end
-			end
-			if launch and launch.promptMsg then
-				error(StripEscapes(launch.promptMsg))
-			end
-		end
+		refresh_build(b, changed)
 	end)
 	if not ok then
 		if _G.__woex_advisor and _G.__woex_advisor.reset_cache then
@@ -689,7 +737,7 @@ local function load_build(req)
 	return dkjson.encode({
 		ok = true,
 		runtimeVersion = tostring((launch and launch.versionNumber) or "?"),
-		calc = woex_build_summary(b, req.source),
+		calc = woex_build_summary(b, req.source, req.equipment),
 		adviceMeta = meta,
 	})
 end
@@ -841,7 +889,13 @@ function __woex_compare_item(reqJson)
 	if type(req.rawText) ~= "string" or req.rawText == "" then
 		return dkjson.encode({ ok = false, error = "missing item text" })
 	end
+	local active
 	local ok, result = pcall(function()
+		if equipment then
+			if equipment.spec then _G.__woex_advisor.preserve_passive_routes(b) end
+			active = capture_build(b, equipment.spec)
+			restore_build(b, equipment)
+		end
 		local item = new("Item"):Item(req.rawText)
 		if item.BuildAndParseRaw then
 			item:BuildAndParseRaw()
@@ -857,7 +911,7 @@ function __woex_compare_item(reqJson)
 		if #slots == 0 then
 			error("no compatible equipment slot found for item type " .. tostring(item.type or "unknown"))
 		end
-		local focusNames = _G.__woex_advisor.focus_names()
+		local focusNames = equipment and {} or _G.__woex_advisor.focus_names()
 		local useFull = #focusNames > 0 or woex_num(baseOut.FullDPS) > 0
 		local dpsMetricLabel = useFull and "Full DPS" or "Combined DPS"
 		local function metricDps(out)
@@ -917,6 +971,9 @@ function __woex_compare_item(reqJson)
 			coldResAfter = woex_num(bestOut.ColdResist),
 			lightningResAfter = woex_num(bestOut.LightningResist),
 			chaosResAfter = woex_num(bestOut.ChaosResist),
+			fireResMaxBefore = woex_resist_cap(baseOut, "Fire"),
+			coldResMaxBefore = woex_resist_cap(baseOut, "Cold"),
+			lightningResMaxBefore = woex_resist_cap(baseOut, "Lightning"),
 			fireResMax = fireCap,
 			coldResMax = coldCap,
 			lightningResMax = lightCap,
@@ -928,6 +985,7 @@ function __woex_compare_item(reqJson)
 			intDelta = woex_num(bestOut.Int) - woex_num(baseOut.Int),
 		}
 	end)
+	if active then restore_build(b, active) end
 	if not ok then
 		return dkjson.encode({ ok = false, error = tostring(result) })
 	end

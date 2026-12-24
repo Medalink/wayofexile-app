@@ -80,7 +80,14 @@ function openField(view, id) {
 }
 const snapshot = () => openField("gear", "gr-url");
 
-function losses(row, compact = false) {
+function givesUp(row, compact) {
+  const lines = row.givesUp?.join(" · ");
+  return lines
+    ? "Gives up: " + (compact && lines.length > 95 ? lines.slice(0, 92).trimEnd() + "…" : lines)
+    : "";
+}
+
+function losses(row, compact = false, shared = false) {
   const parts = [];
   if (row.dpsPct < 0) parts.push("Damage " + signed(row.dpsPct));
   if (row.ehpPct < 0) parts.push("Effective life " + signed(row.ehpPct));
@@ -92,10 +99,7 @@ function losses(row, compact = false) {
     parts.push((label || id.replace("Resist", " resistance")) + " −" + Math.abs(delta) + (label ? "" : "%"));
   }
   for (const type of row.immunityLost) parts.push("Lose " + type + " immunity");
-  if (row.givesUp?.length) {
-    const lines = row.givesUp.join(" · ");
-    parts.push("Gives up: " + (compact && lines.length > 95 ? lines.slice(0, 92).trimEnd() + "…" : lines));
-  }
+  if (!shared && row.givesUp?.length) parts.push(givesUp(row, compact));
   return parts.length ? h("span", { class: "ad-loss" }, parts.join(" · ")) : null;
 }
 
@@ -147,20 +151,23 @@ function action(row) {
   }
 }
 
-function detail(row) {
-  const slot =
-    row.kind === "runes"
-      ? row.detail
-          .split(" · ")
-          .slice(0, row.detail.startsWith("Weapon set") ? 2 : 1)
-          .join(" · ")
-      : row.slot;
-  const parts = [setLabel(row), slot];
+function locationLabel(row) {
+  return row.kind === "runes"
+    ? row.detail
+        .split(" · ")
+        .slice(0, row.detail.startsWith("Weapon set") ? 2 : 1)
+        .join(" · ")
+    : row.slot;
+}
+
+function detail(row, shared = false) {
+  const parts = shared ? [] : [setLabel(row), locationLabel(row)];
   if (row.kind === "passives") {
     const gain = row.detail.split(" · ")[0].replace(/\s*\(\d+ pts?\)$/, "");
     if (gain && !/^(Notable|Keystone|Socket)$/.test(gain)) parts.push(gain);
   }
-  if (row.replaces && !row.id.startsWith("support-remove:")) parts.push("Replaces " + row.replaces);
+  if (!shared && row.replaces && !row.id.startsWith("support-remove:"))
+    parts.push("Replaces " + row.replaces);
   if (row.kind === "swaps") parts.push("Swap " + count(row.points, "point"));
   if (row.needsPoints) parts.push("Needs " + row.needsPoints + " more");
   if (row.kind === "supports") {
@@ -707,7 +714,7 @@ export function createAdvisor(artTile, installPob) {
     else render();
   }
 
-  function rowButton(row) {
+  function rowButton(row, description) {
     const id = Number(row.id.split(":").at(-1));
     const node = row.kind === "passives" ? id : (row.addNodes[0] ?? row.removeNodes[0]);
     const image = artTile(
@@ -717,12 +724,12 @@ export function createAdvisor(artTile, installPob) {
       { passiveGraphId: node, title: name(row) },
     );
     const state = page.preferences.dismissed[dismissalKey(row)];
-    const subtitle = [state && (state === "done" ? "Done" : "Not for me"), detail(row)]
+    const subtitle = [state && (state === "done" ? "Done" : "Not for me"), detail(row, description)]
       .filter(Boolean)
       .join(" · ");
     const amount = h("span", { class: "ad-cost" }, cost(row));
     const accessible = (n) => (signed(n) === "—" ? "no change" : signed(n));
-    const loss = losses(row, true);
+    const loss = losses(row, true, description);
     return button(
       [
         h(
@@ -743,6 +750,7 @@ export function createAdvisor(artTile, installPob) {
       () => pick(row, true),
       {
         class: "ad-row",
+        "aria-describedby": description,
         "aria-label": [
           action(row),
           subtitle,
@@ -840,7 +848,7 @@ export function createAdvisor(artTile, installPob) {
                 null,
                 h("strong", null, action(a)),
                 a.kind === "supports" ? muted(" · Counts one target") : null,
-                losses(a),
+                losses(a, false, socket(a.id) === socket(row.id)),
                 h("div", null, signed(a.dpsPct) + " damage · " + signed(a.ehpPct) + " life · ", cost(a)),
                 overRemoval(a),
               ),
@@ -1005,9 +1013,16 @@ export function createAdvisor(artTile, installPob) {
       }
       limit = Math.max(limit, i + 1);
     }
-    const showing = rows.slice(0, limit);
-    const below = filter === "hidden" ? [] : maybe.slice(0, limit);
-    const visible = [...showing, ...below];
+    const grouped = filter === "runes" || filter === "anoints";
+    const groups = (items) => {
+      const slice = items.slice(0, limit);
+      if (!slice.length) return [];
+      if (!grouped) return [slice];
+      return Object.values(Object.groupBy(slice, (r) => socket(r.id)));
+    };
+    const showing = groups(rows);
+    const below = filter === "hidden" ? [] : groups(maybe);
+    const visible = [...showing, ...below].flat();
     firstVisible = visible[0];
     const done = firstPage.every((k) => page.sections[k]?.done);
     root.dataset.firstPage = String(done);
@@ -1114,8 +1129,10 @@ export function createAdvisor(artTile, installPob) {
           const previous = list.scrollTop;
           limit += 40;
           render();
-          list.scrollTop = previous;
-          preserve(list.querySelector('[data-id="' + CSS.escape(next) + '"]'));
+          const added = list.querySelector('[data-id="' + CSS.escape(next) + '"]');
+          if (grouped) added?.scrollIntoView({ block: "nearest" });
+          else list.scrollTop = previous;
+          preserve(added);
         },
         {
           class: "sd-btn sd-btn-sm ad-more",
@@ -1123,6 +1140,24 @@ export function createAdvisor(artTile, installPob) {
           "aria-label": kind === "main" ? "Show more changes" : "Show more that depend on your fights",
         },
       );
+    const renderGroups = (groups, section) =>
+      groups.map((group, i) => {
+        const first = group[0];
+        if (!grouped || !first.replaces) return group.map((row) => rowButton(row));
+        const id = "ad-replaces-" + section + "-" + i;
+        return h(
+          "div",
+          { role: "group", "aria-labelledby": id },
+          h(
+            "div",
+            { class: "ad-replacement", id },
+            h("strong", null, locationLabel(first)),
+            " · Replaces " + first.replaces + ". ",
+            h("span", { class: "ad-loss" }, givesUp(first, true)),
+          ),
+          group.map((row) => rowButton(row, id)),
+        );
+      });
     replace(
       list,
       h(
@@ -1130,10 +1165,10 @@ export function createAdvisor(artTile, installPob) {
         { class: "ad-columns" },
         ["Change", "Damage", "Survival", "Cost"].map((label) => h("span", null, label)),
       ),
-      showing.map(rowButton),
+      renderGroups(showing, "main"),
       rows.length > limit ? moreButton(rows, "main") : null,
       below.length ? h("h3", null, "Depends on your fights") : null,
-      below.map(rowButton),
+      renderGroups(below, "conditional"),
       maybe.length > limit && filter !== "hidden" ? moreButton(maybe, "conditional") : null,
     );
     const byId = (id) => list.querySelector('[data-id="' + CSS.escape(id) + '"]');

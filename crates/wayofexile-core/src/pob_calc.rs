@@ -42,6 +42,9 @@ pub struct RawItemDelta {
     pub cold_res_after: f64,
     pub lightning_res_after: f64,
     pub chaos_res_after: f64,
+    pub fire_res_max_before: f64,
+    pub cold_res_max_before: f64,
+    pub lightning_res_max_before: f64,
     pub fire_res_max: f64,
     pub cold_res_max: f64,
     pub lightning_res_max: f64,
@@ -51,6 +54,13 @@ pub struct RawItemDelta {
     pub str_delta: f64,
     pub dex_delta: f64,
     pub int_delta: f64,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EquipmentLoad {
+    pub options: crate::model::PobCalcOptions,
+    pub needs_summary: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -71,6 +81,8 @@ pub enum WorkerRequest {
         boss_mode: String,
         #[serde(default, alias = "adviceMode")]
         advice_mode: bool,
+        #[serde(default)]
+        equipment: Option<Box<EquipmentLoad>>,
         #[serde(default)]
         slow: bool,
         #[serde(default, alias = "focusSkills")]
@@ -474,10 +486,16 @@ fn push_resist_tip(tips: &mut Vec<String>, change: ResistChange, breaks_cap: &mu
     let was_capped = change.before + RESIST_EPSILON >= change.before_cap;
     let now_capped = after + RESIST_EPSILON >= after_cap;
     if was_capped && !now_capped {
-        *breaks_cap = true;
-        tips.push(format!(
-            "Drops {name} Res below {after_cap:.0}% (to {after:.0}%)"
-        ));
+        if after + RESIST_EPSILON < change.before {
+            *breaks_cap = true;
+            tips.push(format!(
+                "Drops {name} Res below {after_cap:.0}% (to {after:.0}%)"
+            ));
+        } else {
+            tips.push(format!(
+                "Max {name} Res {after_cap:.0}% (you have {after:.0}%)"
+            ));
+        }
     } else if !was_capped && now_capped {
         if delta.abs() >= 1.0 {
             tips.push(format!("Caps {name} Res ({delta:+.0}%)"));
@@ -489,11 +507,9 @@ fn push_resist_tip(tips: &mut Vec<String>, change: ResistChange, breaks_cap: &mu
     }
 }
 
-pub fn classify_item_impact(base: &PobCalcSummary, raw: RawItemDelta) -> PobItemImpact {
+pub fn classify_item_impact(raw: RawItemDelta) -> PobItemImpact {
     let dps_metric_label = if !raw.dps_metric_label.trim().is_empty() {
         raw.dps_metric_label
-    } else if !base.dps_metric_label.trim().is_empty() {
-        base.dps_metric_label.clone()
     } else {
         "Combined DPS".to_owned()
     };
@@ -549,8 +565,8 @@ pub fn classify_item_impact(base: &PobCalcSummary, raw: RawItemDelta) -> PobItem
         &mut tips,
         ResistChange {
             name: "Fire",
-            before: base.fire_res,
-            before_cap: normalize_res_cap(base.fire_res_max),
+            before: finite(raw.fire_res_after) - fire_res_delta,
+            before_cap: normalize_res_cap(raw.fire_res_max_before),
             after: finite(raw.fire_res_after),
             after_cap: normalize_res_cap(raw.fire_res_max),
             delta: fire_res_delta,
@@ -561,8 +577,8 @@ pub fn classify_item_impact(base: &PobCalcSummary, raw: RawItemDelta) -> PobItem
         &mut tips,
         ResistChange {
             name: "Cold",
-            before: base.cold_res,
-            before_cap: normalize_res_cap(base.cold_res_max),
+            before: finite(raw.cold_res_after) - cold_res_delta,
+            before_cap: normalize_res_cap(raw.cold_res_max_before),
             after: finite(raw.cold_res_after),
             after_cap: normalize_res_cap(raw.cold_res_max),
             delta: cold_res_delta,
@@ -573,8 +589,8 @@ pub fn classify_item_impact(base: &PobCalcSummary, raw: RawItemDelta) -> PobItem
         &mut tips,
         ResistChange {
             name: "Lightning",
-            before: base.lightning_res,
-            before_cap: normalize_res_cap(base.lightning_res_max),
+            before: finite(raw.lightning_res_after) - lightning_res_delta,
+            before_cap: normalize_res_cap(raw.lightning_res_max_before),
             after: finite(raw.lightning_res_after),
             after_cap: normalize_res_cap(raw.lightning_res_max),
             delta: lightning_res_delta,

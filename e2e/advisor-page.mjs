@@ -294,6 +294,58 @@ export async function advisorLane(ctx, check) {
         if (before) assert.deepEqual(result, before);
       });
       if (process.env.ADVISOR_PARITY_ONLY) return;
+      await test("keeps the Equipment resistance warning after an advice reload", async () => {
+        const dir = path.join(root, "resistance");
+        fixture(dir, server, dual.replace("+25% to Fire Resistance", "+165% to Fire Resistance"));
+        await start(dir);
+        await rows();
+        const generation = await app.evaluate(gen);
+        const original = (await invoke(app, "pob_status")).calc;
+        await invoke(app, "set_manual_level", { level: 90 });
+        await app.until(`${gen}>${generation} && !!${selected}`, "same snapshot at a new live level", 30000);
+        const calc = (await invoke(app, "pob_status")).calc;
+        assert.deepEqual(calc, original);
+        assert(calc.fireRes >= calc.fireResMax, "Fire resistance capped on Equipment");
+        const raw = TEST_RING.replace("+15% to Fire Resistance", "-180% to Fire Resistance");
+        const impact = await invoke(app, "pob_compare_item", { raw });
+        assert(
+          impact.tips.some((t) => t.includes("Drops Fire Res below")),
+          JSON.stringify(impact.tips),
+        );
+      });
+      let plainRing;
+      const normalOptions = { skillGroup: 2, weaponSet: 2, bossMode: "None" };
+      let normalRing;
+      await test("captures Equipment comparisons before visiting Advisor", async () => {
+        const dir = path.join(root, "comparisons");
+        fixture(dir, server, dual);
+        const progress = path.join(dir, "progress.json");
+        const p = read(progress);
+        p.manualLevelOverride =
+          p.characters[character].manualLevelOverride =
+          p.characters[character].level =
+          p.linkedCharacters[character].level =
+            40;
+        write(progress, p);
+        await start(dir);
+        assert.equal(await app.evaluate("document.body.dataset.view"), "journey");
+        await click(app, "[data-nav=gear]");
+        plainRing = await invoke(app, "pob_compare_item", { raw: TEST_RING });
+        const normal = await invoke(app, "pob_calc", { options: normalOptions });
+        assert.equal(normal.calc.weaponSet, 2);
+        normalRing = await invoke(app, "pob_compare_item", { raw: TEST_RING });
+        assert.notDeepEqual(normalRing, plainRing);
+      });
+      const verifyComparison = async (expected) => {
+        const started = performance.now();
+        const actual = await invoke(app, "pob_compare_item", { raw: TEST_RING });
+        const ms = Math.round(performance.now() - started);
+        console.log("Advisor comparison", ms, actual.dpsMetricLabel, actual.ehpDeltaPct);
+        assert.deepEqual(actual, expected);
+        assert(ms < 500, "loaded comparison took " + ms + " ms");
+        return ms;
+      };
+
       await test("shows trade-offs and keeps the reader's place", async () => {
         const dir = path.join(root, "tradeoffs");
         const gear = dual
@@ -313,7 +365,16 @@ Sockets: S
 Rune: Farrul's Rune of the Chase
 Implicits: 0
 </Item>
-<ItemSet id="1"><Slot name="Boots" itemId="6"/>`,
+<Item id="7">
+Rarity: RARE
+Trail Vest
+Rusted Cuirass
+LevelReq: 1
+Sockets: S
+Rune: Mind Rune
+Implicits: 0
+</Item>
+<ItemSet id="1"><Slot name="Boots" itemId="6"/><Slot name="Body Armour" itemId="7"/>`,
           );
         fixture(dir, server, gear);
         const prefs = path.join(dir, "advisor.json");
@@ -354,16 +415,68 @@ Implicits: 0
                 js(selector) +
                 ").innerText,document.querySelector('.ad-results').innerText]",
             );
-            assert(
-              line.includes("Gives up:") &&
-                panel.includes("Gives up:") &&
-                panel.toLowerCase().includes(stat.toLowerCase()),
-              panel,
-            );
+            if (kind === "anoints" || kind === "runes") {
+              const group = await app.evaluate(
+                "document.querySelector(" + js(selector) + ").getAttribute('aria-describedby')",
+              );
+              const heading = await app.evaluate("document.getElementById(" + js(group) + ")?.innerText");
+              assert(
+                heading?.includes("Replaces " + row.replaces) &&
+                  heading.includes("Gives up:") &&
+                  heading.toLowerCase().includes(stat.toLowerCase()),
+                "shared replacement for " + slot,
+              );
+              assert(!line.includes("Gives up:") && !line.includes(row.replaces));
+            } else assert(line.includes("Gives up:"));
+            assert(panel.includes("Gives up:") && panel.toLowerCase().includes(stat.toLowerCase()), panel);
             await app.evaluate("document.querySelector('.ad-results').scrollIntoView({block:'nearest'})");
             await shot("gives-up-" + (slot || kind).toLowerCase());
+            if (slot === "Boots" || slot === "Amulet") {
+              await click(app, ".ad-row");
+              for (const width of [960, 1280]) {
+                await size(app, width);
+                await app.evaluate("document.querySelector('.ad-list').scrollTop=0;true");
+                await shot(kind + "-" + width);
+                assert(
+                  await app.evaluate(
+                    "[...document.querySelectorAll('.ad-replacement,.ad-list,.ad-side')].every(el=>el.scrollWidth<=el.clientWidth+1)",
+                  ),
+                );
+              }
+              assert(
+                await app.evaluate(
+                  "[...document.querySelectorAll('.ad-row')].every(r=> !r.innerText.includes('Gives up:') && !r.innerText.includes('Replaces '))",
+                ),
+              );
+              assert(
+                await app.evaluate("!document.querySelector('.ad-alt')?.textContent.includes('Gives up:')"),
+              );
+            }
           });
         }
+        await verify("keyboard Show more brings a new grouped rune into view", async () => {
+          await click(app, "[data-filter=runes]");
+          const previous = await app.evaluate("[...document.querySelectorAll('.ad-row')].map(el=>el.dataset.id)");
+          await click(app, ".ad-row");
+          await key(app, "Tab");
+          await app.until("document.activeElement.matches('[data-more=main]')", "tab to Show more");
+          await key(app, "Enter");
+          await afterLayout(app);
+          const focus = await app.evaluate(`(()=>{
+            const el=document.activeElement, rect=el.getBoundingClientRect();
+            const visible=y=>el.contains(document.elementFromPoint(rect.x+rect.width/2,y));
+            return {id:el.dataset.id, visible:visible(rect.top+5)&&visible(rect.bottom-5), top:rect.top,bottom:rect.bottom};
+          })()`);
+          assert(focus.id && !previous.includes(focus.id) && focus.visible, JSON.stringify(focus));
+        });
+        await verify("All keeps each replacement and its own stat lines", async () => {
+          await click(app, "[data-filter=all]");
+          assert(
+            await app.evaluate(
+              "[...document.querySelectorAll('.ad-row:is([data-kind=runes],[data-kind=anoints])')].some(el=>el.innerText.includes('Replaces ') && el.innerText.includes('Gives up:'))",
+            ),
+          );
+        });
         await verify("support alternatives beat an empty socket", async () => {
           const group = result.sections.supports.rows.find((r) => !r.lineage);
           const options = [group, ...group.alternatives];
@@ -504,6 +617,15 @@ Implicits: 0
         await app.evaluate(`window.framesSeen=[]; window.started=performance.now();
           requestAnimationFrame(function track(now){framesSeen.push(now); if(${status}==="loading")requestAnimationFrame(track);}); true`);
         await shot("loading");
+        await check("app: Advisor shows numbers as soon as the load finishes", async () => {
+          await app.until("!!document.querySelector('.ad-skills')", "skills from load", 30000);
+          assert(
+            await app.evaluate(
+              "document.querySelector('.ad-heading').innerText.includes('Damage / sec') && document.querySelector('.ad-heading').innerText.includes('Effective life')",
+            ),
+            "header numbers at load",
+          );
+        });
         await rows();
         const first = Math.round(performance.now() - launchedAt);
         const automatic = await app.evaluate(`${selected}.dataset.id`);
@@ -525,11 +647,7 @@ Implicits: 0
         await app.until("document.querySelector('.ad-list').scrollTop>300", "wheel scroll");
         const before = await app.evaluate(gen);
         assert.equal(await app.evaluate(status), "loading");
-        const compareStart = performance.now();
-        const impact = await invoke(app, "pob_compare_item", { raw: TEST_RING });
-        const compare = performance.now() - compareStart;
-        assert.equal(impact.dpsMetricLabel, "Full DPS");
-        assert(impact.tips.some((t) => t.includes("Lightning Spear")));
+        const compare = await verifyComparison(plainRing);
         await app.until(
           `document.getElementById("advisor").dataset.firstPage==="true"`,
           "first four sections",
@@ -750,6 +868,9 @@ Implicits: 0
         );
         const changed = await app.evaluate(gen);
         assert.deepEqual(read(prefsFile)[character].focusSkills, [2]);
+        await check("app: Advisor answers and a different focus skill keep the plain comparison", () =>
+          verifyComparison(plainRing),
+        );
         await app.until(
           "document.activeElement.matches('.ad-pick:has(strong) summary')",
           "Skills keeps focus",
@@ -766,8 +887,7 @@ Implicits: 0
           "document.activeElement.matches('[data-goal=damage]')",
           "objective retains focus through chunks",
         );
-        const impact2 = await invoke(app, "pob_compare_item", { raw: TEST_RING });
-        assert(impact2.tips.some((t) => t.includes("Lightning Arrow")));
+        await verifyComparison(plainRing);
         assert.equal(requests.length, 1);
         assert.deepEqual(requests[0], {
           path: "/api/v1/public/prices/" + slug,
@@ -1023,7 +1143,7 @@ Implicits: 0
         await rows();
         await shot("confirmed");
         const normal = await invoke(app, "pob_calc", {
-          options: { skillGroup: 2, weaponSet: 2, bossMode: "None" },
+          options: normalOptions,
         });
         assert.equal(normal.calc.weaponSet, 2);
         assert.equal(normal.calc.dpsMetricLabel, "Combined DPS");
@@ -1041,6 +1161,10 @@ Implicits: 0
           30000,
         );
         const saved = (await invoke(app, "pob_status")).calc;
+        await check(
+          "app: Advisor retains Equipment comparison options after live level and tree changes",
+          () => verifyComparison(normalRing),
+        );
         assert.equal(saved.activeSkillName, normal.calc.activeSkillName);
         assert.equal(saved.weaponSet, 2);
         assert.equal(saved.bossMode, "None");

@@ -561,6 +561,7 @@ fn ensure_loaded_locked(
     let installed = wayofexile_core::pob_calc::runtime_version(runtime_dir);
     let runtime_changed;
     let advice;
+    let equipment;
     {
         let cache = engine.cache.lock().unwrap_or_else(PoisonError::into_inner);
         if cache.generation != expected_gen {
@@ -573,6 +574,15 @@ fn ensure_loaded_locked(
         runtime_changed = installed.is_some()
             && cache.runtime_version.is_some()
             && installed != cache.runtime_version;
+        equipment = wayofexile_core::pob_calc::EquipmentLoad {
+            options: PobCalcOptions {
+                boss_mode: normalize_boss_mode(&cache.last_options.boss_mode).to_owned(),
+                ..cache.last_options.clone()
+            },
+            needs_summary: runtime_changed
+                || cache.loaded_xml_key.as_ref() != Some(&x_key)
+                || cache.last_summary.is_none(),
+        };
         let worker_matches = !runtime_changed
             && io_slot
                 .as_ref()
@@ -612,6 +622,7 @@ fn ensure_loaded_locked(
     });
     if let Some(options) = &advice {
         req["adviceMode"] = true.into();
+        req["equipment"] = serde_json::json!(equipment);
         req["level"] = options.level.into();
         req["passiveDelta"] = serde_json::json!(options.passive_delta);
         req["conditions"] = serde_json::json!(options.conditions);
@@ -661,10 +672,7 @@ fn ensure_loaded_locked(
             .advice_meta
             .as_mut()
             .and_then(|meta| meta.plain_summary.take());
-        if runtime_changed
-            || cache.loaded_xml_key.as_ref() != Some(&x_key)
-            || cache.last_summary.is_none()
-        {
+        if equipment.needs_summary {
             cache.last_summary =
                 plain.map(|summary| wayofexile_core::pob_calc::sanitize_summary(*summary));
         }
