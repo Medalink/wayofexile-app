@@ -275,6 +275,8 @@ pub struct AdviceCondition {
     pub value: ConditionValue,
     pub kind: String,
     pub is_default: bool,
+    #[serde(default)]
+    pub explicit: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -301,6 +303,8 @@ pub struct AdviceLoadOptions {
     pub focus_skills: Vec<usize>,
     pub conditions: BTreeMap<String, ConditionValue>,
     pub passive_delta: PassiveDeltaInput,
+    pub rejected_conditions: Vec<String>,
+    pub rejected_focus_skills: Vec<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -314,6 +318,28 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AdviceAssumption {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value: Option<serde_json::Value>,
+    pub kind: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct AdviceGain {
+    pub dps_pct: f64,
+    pub ehp_pct: f64,
+    pub max_hit: MaxHitValues,
+    pub weakest_hit_pct: f64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AdviceRow {
@@ -324,6 +350,8 @@ pub struct AdviceRow {
     pub add_nodes: Vec<u32>,
     pub remove_nodes: Vec<u32>,
     pub points: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub weapon_set: Option<u8>,
     #[serde(default)]
     pub needs_points: u32,
     pub slot: Option<String>,
@@ -336,7 +364,11 @@ pub struct AdviceRow {
     #[serde(default)]
     pub conditional: bool,
     #[serde(default)]
-    pub assumes: Vec<String>,
+    pub assumes: Vec<AdviceAssumption>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub checked_options: Vec<AdviceAssumption>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub original: Option<AdviceGain>,
     #[serde(default = "default_true")]
     pub measured: bool,
     #[serde(default)]
@@ -358,6 +390,10 @@ pub struct AdviceRow {
     pub score: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub score_unit: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub alternatives: Vec<AdviceRow>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extends: Option<String>,
 }
 
 impl Default for AdviceRow {
@@ -370,6 +406,7 @@ impl Default for AdviceRow {
             add_nodes: Vec::new(),
             remove_nodes: Vec::new(),
             points: 0,
+            weapon_set: None,
             needs_points: 0,
             slot: None,
             replaces: None,
@@ -380,6 +417,8 @@ impl Default for AdviceRow {
             weakest_hit_pct: 0.0,
             conditional: false,
             assumes: Vec::new(),
+            checked_options: Vec::new(),
+            original: None,
             measured: true,
             immunity_lost: Vec::new(),
             immunity_gained: Vec::new(),
@@ -391,6 +430,8 @@ impl Default for AdviceRow {
             price_thin: false,
             score: None,
             score_unit: None,
+            alternatives: Vec::new(),
+            extends: None,
         }
     }
 }
@@ -398,6 +439,7 @@ impl Default for AdviceRow {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AdviceBaseline {
+    pub survival_weapon_set: u8,
     pub dps: f64,
     pub dps_metric_label: String,
     pub dps_unavailable: bool,
@@ -416,10 +458,14 @@ pub struct PointsSummary {
     pub ascendancy_available: i32,
     pub secondary_ascendancy_used: i32,
     pub secondary_ascendancy_available: i32,
+    pub weapon_set_count: u8,
     pub weapon_set1_used: i32,
     pub weapon_set2_used: i32,
     pub weapon_set3_used: i32,
     pub weapon_set_available: i32,
+    pub weapon_set1_free: i32,
+    pub weapon_set2_free: i32,
+    pub weapon_set3_free: i32,
     pub estimated: bool,
 }
 
@@ -439,7 +485,7 @@ pub struct AdviceLoadMeta {
     pub build_token: String,
     pub tree_version: String,
     pub focus_skills: Vec<usize>,
-    pub rejected_focus_skills: Vec<usize>,
+    pub rejected_focus_skills: Vec<serde_json::Value>,
     pub unknown_attribute_nodes: Vec<u32>,
     pub conditions: Vec<AdviceCondition>,
     pub points_available: i32,
@@ -463,7 +509,7 @@ pub struct AdviceResponse {
     pub objective: Option<AdviceObjective>,
     pub focus_skills: Vec<usize>,
     #[serde(default)]
-    pub rejected_focus_skills: Vec<usize>,
+    pub rejected_focus_skills: Vec<serde_json::Value>,
     pub unknown_attribute_nodes: Vec<u32>,
     pub conditions: Vec<AdviceCondition>,
     pub rows: Vec<AdviceRow>,
@@ -726,18 +772,81 @@ fn resolve_price_ex(
     }
 }
 
-fn sort_scored(mut scored: Vec<(u8, f64, f64, AdviceRow)>) -> Vec<AdviceRow> {
-    scored.sort_by(|left, right| {
-        right
-            .0
-            .cmp(&left.0)
-            .then_with(|| right.1.total_cmp(&left.1))
-            .then_with(|| right.2.total_cmp(&left.2))
-            .then_with(|| left.3.points.cmp(&right.3.points))
-            .then_with(|| left.3.title.cmp(&right.3.title))
-            .then_with(|| left.3.id.cmp(&right.3.id))
+fn rune_family(row: &AdviceRow) -> (&str, &str) {
+    let socket = row.id.rsplit_once(':').map_or("", |(socket, _)| socket);
+    let name = ["Lesser ", "Greater ", "Perfect "]
+        .into_iter()
+        .find_map(|prefix| row.title.strip_prefix(prefix))
+        .unwrap_or(&row.title);
+    (socket, name)
+}
+
+fn extra_gain(short: f64, long: f64) -> f64 {
+    finite((long - short) * 100.0 / (100.0 + short))
+}
+
+fn sort_scored(mut scored: Vec<(f64, f64, AdviceRow)>) -> Vec<AdviceRow> {
+    scored.sort_by(|(score, gain, a), (other_score, other_gain, b)| {
+        a.needs_points
+            .cmp(&b.needs_points)
+            .then_with(|| other_score.total_cmp(score))
+            .then_with(|| other_gain.total_cmp(gain))
+            .then_with(|| a.points.cmp(&b.points))
+            .then_with(|| a.title.cmp(&b.title))
+            .then_with(|| a.id.cmp(&b.id))
     });
-    scored.into_iter().map(|entry| entry.3).collect()
+    let mut rows: Vec<AdviceRow> = Vec::new();
+    for (_, _, mut row) in scored {
+        match row.kind {
+            AdviceSection::Runes => {
+                if let Some(best) = rows
+                    .iter_mut()
+                    .find(|r| rune_family(r) == rune_family(&row))
+                {
+                    best.alternatives.push(row);
+                    continue;
+                }
+            }
+            AdviceSection::Refunds => {
+                if rows.iter().any(|r| {
+                    row.remove_nodes
+                        .iter()
+                        .any(|id| r.remove_nodes.contains(id))
+                }) {
+                    continue;
+                }
+            }
+            AdviceSection::Passives => {
+                if let Some(short) = rows
+                    .iter()
+                    .filter(|r| {
+                        r.weapon_set == row.weapon_set
+                            && r.add_nodes.len() < row.add_nodes.len()
+                            && r.add_nodes.iter().all(|id| row.add_nodes.contains(id))
+                    })
+                    .max_by_key(|r| r.add_nodes.len())
+                {
+                    row.extends = Some(short.id.clone());
+                    row.detail.push_str(&format!(
+                        " · Beyond {} ({} more {}) DPS {:+.2}%, EHP {:+.2}%, weakest hit {:+.2}%",
+                        short.title,
+                        row.add_nodes.len() - short.add_nodes.len(),
+                        if row.add_nodes.len() == short.add_nodes.len() + 1 {
+                            "node"
+                        } else {
+                            "nodes"
+                        },
+                        extra_gain(short.dps_pct, row.dps_pct),
+                        extra_gain(short.ehp_pct, row.ehp_pct),
+                        extra_gain(short.weakest_hit_pct, row.weakest_hit_pct)
+                    ));
+                }
+            }
+            _ => {}
+        }
+        rows.push(row);
+    }
+    rows
 }
 
 pub fn survival_target_type(
@@ -769,8 +878,8 @@ pub fn partition_and_rank_rows_at(
     now_secs: i64,
 ) -> (Vec<AdviceRow>, Vec<AdviceRow>, Vec<AdviceRow>) {
     let target = survival_target_type(baseline, death_counts);
-    let mut main_scored: Vec<(u8, f64, f64, AdviceRow)> = Vec::new();
-    let mut conditional_scored: Vec<(u8, f64, f64, AdviceRow)> = Vec::new();
+    let mut main_scored: Vec<(f64, f64, AdviceRow)> = Vec::new();
+    let mut conditional_scored: Vec<(f64, f64, AdviceRow)> = Vec::new();
     let mut unmeasured: Vec<AdviceRow> = Vec::new();
     for raw in rows {
         let mut row = sanitize_row(raw, baseline);
@@ -790,33 +899,22 @@ pub fn partition_and_rank_rows_at(
             continue;
         }
         resolve_price_ex(&mut row, section, prices, now_secs);
-        let (tier, score, unit) = if section.is_per_point() {
-            let pts = f64::from(row.points.max(1));
-            (2_u8, gain / pts, "pct_per_point")
-        } else if section.is_priced() {
-            match row.price_ex {
-                Some(price_ex) if price_ex > 0.0 && !row.price_stale && !row.price_thin => {
-                    (2_u8, gain / price_ex, "pct_per_ex")
-                }
-                Some(price_ex) if price_ex > 0.0 => {
-                    let label = if row.price_stale {
-                        "stale_price"
-                    } else {
-                        "thin_price"
-                    };
-                    (1_u8, gain, label)
-                }
-                _ => (0_u8, gain, "unpriced"),
-            }
+        let (score, unit) = if section.is_per_point() {
+            (gain / f64::from(row.points.max(1)), "pct_per_point")
         } else {
-            (2_u8, gain, "pct")
+            let confidence = if row.price_stale || row.price_thin {
+                0.95
+            } else {
+                1.0
+            };
+            (confidence * gain, "pct")
         };
-        row.score = (tier == 2).then_some(score);
+        row.score = Some(score);
         row.score_unit = Some(unit.to_owned());
         if is_conditional {
-            conditional_scored.push((tier, score, gain, row));
+            conditional_scored.push((score, gain, row));
         } else {
-            main_scored.push((tier, score, gain, row));
+            main_scored.push((score, gain, row));
         }
     }
     (

@@ -3,8 +3,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::advice::{
-    AdviceLoadMeta, AdviceLoadOptions, AdviceResponse, AdviceSection, ConditionValue,
-    PassiveDeltaInput,
+    AdviceLoadMeta, AdviceLoadOptions, AdviceResponse, AdviceSection, PassiveDeltaInput,
 };
 use crate::builds::resolve_gem_art_key;
 use crate::error::{Error, Result};
@@ -61,7 +60,7 @@ pub enum WorkerRequest {
     Load {
         xml: String,
         #[serde(default, alias = "characterLevel")]
-        level: Option<u32>,
+        level: Option<serde_json::Value>,
         #[serde(default)]
         source: String,
         #[serde(default, alias = "weaponSet")]
@@ -75,11 +74,11 @@ pub enum WorkerRequest {
         #[serde(default)]
         slow: bool,
         #[serde(default, alias = "focusSkills")]
-        focus_skills: Vec<usize>,
+        focus_skills: Vec<serde_json::Value>,
         #[serde(default)]
-        conditions: std::collections::BTreeMap<String, ConditionValue>,
+        conditions: std::collections::BTreeMap<String, serde_json::Value>,
         #[serde(default, alias = "passiveDelta")]
-        passive_delta: PassiveDeltaInput,
+        passive_delta: Box<PassiveDeltaInput>,
     },
     CompareItem {
         #[serde(alias = "rawText")]
@@ -98,20 +97,42 @@ pub enum WorkerRequest {
 impl WorkerRequest {
     pub fn advice_options(
         advice_mode: bool,
-        level: Option<u32>,
+        level: Option<serde_json::Value>,
         slow: bool,
-        focus_skills: Vec<usize>,
-        conditions: std::collections::BTreeMap<String, ConditionValue>,
+        focus_skills: Vec<serde_json::Value>,
+        conditions: std::collections::BTreeMap<String, serde_json::Value>,
         passive_delta: PassiveDeltaInput,
     ) -> AdviceLoadOptions {
-        AdviceLoadOptions {
-            level,
+        let mut opts = AdviceLoadOptions {
             advice_mode,
             slow,
-            focus_skills,
-            conditions,
             passive_delta,
+            ..AdviceLoadOptions::default()
+        };
+        if let Some(value) = level {
+            opts.level = value
+                .as_u64()
+                .and_then(|n| u32::try_from(n).ok())
+                .filter(|n| (1..=100).contains(n));
+            if opts.level.is_none() {
+                opts.rejected_conditions.push("level".into());
+            }
         }
+        for value in focus_skills {
+            if let Some(index) = value.as_u64().and_then(|n| usize::try_from(n).ok()) {
+                opts.focus_skills.push(index);
+            } else {
+                opts.rejected_focus_skills.push(value);
+            }
+        }
+        for (key, value) in conditions {
+            if let Ok(condition) = serde_json::from_value(value) {
+                opts.conditions.insert(key, condition);
+            } else {
+                opts.rejected_conditions.push(key);
+            }
+        }
+        opts
     }
 }
 

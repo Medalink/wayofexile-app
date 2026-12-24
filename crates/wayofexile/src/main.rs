@@ -530,6 +530,24 @@ fn format_pob_advise_text(output: &pob_worker::PobAdviceOutput) -> String {
         ),
         resp.points_available,
     ));
+    if let Some(note) = &resp.section_note {
+        lines.push(note.clone());
+    }
+    if resp.section.is_per_point() {
+        let points = &resp.points;
+        let slots = [
+            points.weapon_set1_free,
+            points.weapon_set2_free,
+            points.weapon_set3_free,
+        ];
+        for (i, free) in slots
+            .iter()
+            .take(usize::from(points.weapon_set_count))
+            .enumerate()
+        {
+            lines.push(format!("Weapon set {} has {free} slots available", i + 1));
+        }
+    }
     if resp.rows.is_empty() {
         lines.push("  (no qualifying rows)".to_owned());
     } else {
@@ -544,6 +562,15 @@ fn format_pob_advise_text(output: &pob_worker::PobAdviceOutput) -> String {
                 "  {:<36} DPS {:+6.2}%  EHP {:+6.2}%  WkHit {:+6.2}%  pts={}{price}",
                 row.title, row.dps_pct, row.ehp_pct, row.weakest_hit_pct, row.points,
             ));
+            if !row.detail.is_empty() {
+                lines.push(format!("    {}", row.detail));
+            }
+            for option in &row.alternatives {
+                lines.push(format!(
+                    "    {}  DPS {:+.2}%  EHP {:+.2}%",
+                    option.title, option.dps_pct, option.ehp_pct
+                ));
+            }
         }
     }
     lines.join("\n")

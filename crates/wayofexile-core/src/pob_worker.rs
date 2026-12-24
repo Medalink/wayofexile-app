@@ -578,7 +578,7 @@ mod platform {
         runtime_version: String,
         boot_ms: u64,
         last_calc: Option<PobCalcSummary>,
-        build_token: Option<String>,
+        rejected_focus: Vec<serde_json::Value>,
     }
 
     impl Drop for PobEngine {
@@ -694,7 +694,7 @@ mod platform {
                 runtime_version: "?".to_owned(),
                 boot_ms: 0,
                 last_calc: None,
-                build_token: None,
+                rejected_focus: Vec::new(),
             };
             engine.register_global(c"__woex_inflate", lua_inflate);
             engine.register_global(c"__woex_deflate", lua_deflate);
@@ -804,8 +804,6 @@ mod platform {
             options: &PobCalcOptions,
             advice_options: &AdviceLoadOptions,
         ) -> Result<(PobCalcSummary, Option<AdviceLoadMeta>)> {
-            self.last_calc = None;
-            self.build_token = None;
             let boss_mode = normalize_boss_mode(&options.boss_mode);
             let req = serde_json::json!({
                 "xml": xml,
@@ -819,12 +817,13 @@ mod platform {
                 "slow": advice_options.slow,
                 "focusSkills": advice_options.focus_skills,
                 "conditions": advice_options.conditions,
+                "rejectedConditions": advice_options.rejected_conditions,
                 "passiveDelta": advice_options.passive_delta,
             });
             let req_json = serde_json::to_string(&req)
                 .map_err(|err| Error::json("encoding load request", err))?;
             let resp_json = self.call_json_fn(c"__woex_load_build", Some(&req_json))?;
-            let reply: LoadReply = serde_json::from_str(&resp_json)
+            let mut reply: LoadReply = serde_json::from_str(&resp_json)
                 .map_err(|err| Error::json("parsing PoB2 load reply", err))?;
             if !reply.ok {
                 return Err(Error::message(
@@ -840,11 +839,12 @@ mod platform {
                 .calc
                 .ok_or_else(|| Error::message("PoB2 load reply missing calc summary"))?;
             let summary = sanitize_summary(raw_summary);
-            self.build_token = reply
-                .advice_meta
-                .as_ref()
-                .map(|m| m.build_token.clone())
-                .filter(|t| !t.is_empty());
+            self.rejected_focus
+                .clone_from(&advice_options.rejected_focus_skills);
+            if let Some(meta) = &mut reply.advice_meta {
+                meta.rejected_focus_skills
+                    .extend_from_slice(&self.rejected_focus);
+            }
             self.last_calc = Some(summary.clone());
             Ok((summary, reply.advice_meta))
         }
@@ -879,6 +879,9 @@ mod platform {
             let mut advice = reply
                 .advice
                 .ok_or_else(|| Error::message("PoB2 advise reply missing advice payload"))?;
+            advice
+                .rejected_focus_skills
+                .extend_from_slice(&self.rejected_focus);
             advice.baseline = sanitize_baseline(advice.baseline);
             Ok(advice)
         }
@@ -971,7 +974,7 @@ mod platform {
                         slow,
                         focus_skills,
                         conditions,
-                        passive_delta,
+                        *passive_delta,
                     );
                     let resp = match engine.load_build(&xml, &source, &options, &advice_options) {
                         Ok((calc, advice_meta)) => WorkerResponse {
@@ -990,10 +993,6 @@ mod platform {
                         Err(err) => WorkerResponse::err(err.to_string()),
                     };
                     write_response(&mut stdout, &resp)?;
-                    if !resp.ok {
-                        drop(engine);
-                        engine = PobEngine::start(runtime_dir, scratch_dir)?;
-                    }
                 }
                 WorkerRequest::CompareItem { raw_text } => {
                     let resp = match engine.compare_item(&raw_text) {

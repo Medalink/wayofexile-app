@@ -42,7 +42,7 @@ local function reset_cache()
 	advisor_state.loadedOk = false
 	advisor_state.buildToken = ""
 	advisor_state.slow = false
-	advisor_state.cache = {}
+	advisor_state.cache = { assumptions = {}, flipped = {} }
 	advisor_state.calcFunc = nil
 	advisor_state.calcCache = nil
 	advisor_state.baseOut = nil
@@ -289,7 +289,12 @@ local function assume_option(b, opt, assumes, seen)
 	local text = tostring(value)
 	if id == "enemyDistance" then text = tostring(value / 10) .. "m" end
 	if type(value) == "boolean" then text = value and "yes" or "no" end
-	push_unique(assumes, seen, "Assumes " .. label .. " = " .. text)
+	local note = "Assumes " .. label .. " = " .. text
+	advisor_state.cache.assumptions[note] = {
+		id = id, label = clean_opt_label(opt, id), value = value,
+		kind = type(value) == "boolean" and "bool" or type(value), text = note,
+	}
+	push_unique(assumes, seen, note)
 end
 
 local function scan_mods(b, mods, assumes, seen)
@@ -298,6 +303,9 @@ local function scan_mods(b, mods, assumes, seen)
 		if type(mod) == "table" then
 			for _, tag in ipairs(mod) do
 				if type(tag) == "table" then
+					if tag.type == "DistanceRamp" or tag.type == "MultiplierThreshold" and tag.var == "EnemyDistance" then
+						assume_option(b, options.enemyDistance, assumes, seen)
+					end
 					assume_option(b, options[tag.var], assumes, seen)
 					for _, var in ipairs(tag.varList or {}) do assume_option(b, options[var], assumes, seen) end
 				end
@@ -354,8 +362,9 @@ local function filter_bonded_lines(b, item, lines)
 	if type(lines) ~= "table" or #lines == 0 then
 		return {}
 	end
-	local canBonded = false
-	if advisor_state.baseEnv then
+	local canBonded = advisor_state.cache.canBonded
+	if canBonded == nil and advisor_state.baseEnv then
+		canBonded = false
 		local calcsMod = b.calcsTab and b.calcsTab.calcs
 		if advisor_state.baseEnv.allocNodes and calcsMod and type(calcsMod.buildModListForNodeList) == "function" then
 			local ok, ml = pcall(calcsMod.buildModListForNodeList, advisor_state.baseEnv, advisor_state.baseEnv.allocNodes, true, true)
@@ -367,6 +376,7 @@ local function filter_bonded_lines(b, item, lines)
 			canBonded = true
 		end
 	end
+	advisor_state.cache.canBonded = canBonded
 	if not canBonded and item and item.socketedIdolsUseBondedModifiers then
 		canBonded = true
 	end
@@ -750,7 +760,7 @@ local function apply_load_options(b, req)
 	local changed = false
 	local delta = { applied = {}, ignored = {} }
 	advisor_state.passiveDelta = delta
-	advisor_state.rejectedConditions = {}
+	advisor_state.rejectedConditions = copyTable(req.rejectedConditions or {}, true)
 	advisor_state.focusNames = {}
 	advisor_state.adviceMode = req.adviceMode or #req.focusSkills > 0
 
@@ -766,8 +776,13 @@ local function apply_load_options(b, req)
 					if add then
 						local attr = (req.passiveDelta.attributes or {})[tostring(id)]
 						if node.isAttribute and attr then
-							local index = spec:GetAttributeIndexForNodeId(id, attr)
-							if index > 0 then spec:SwitchAttributeNode(id, index) end
+							local names = { Str = "Strength", Dex = "Dexterity", Int = "Intelligence" }
+							local index = spec:GetAttributeIndexForNodeId(id, names[attr] or attr)
+							if index > 0 then
+								spec:SwitchAttributeNode(id, index)
+							else
+								table.insert(advisor_state.rejectedConditions, "passiveDelta.attributes." .. id)
+							end
 						end
 						node.alloc = true
 						node.allocMode = 0
@@ -849,6 +864,17 @@ local function apply_load_options(b, req)
 		focusSkills, rejectedFocus = validate_focus_skills(b, req.focusSkills)
 		if #focusSkills == 0 then focusSkills = pick_default_focus(b) end
 		advisor_state.focusReady = true
+		local focusSet, mixed
+		for _, idx in ipairs(focusSkills) do
+			local set = group_calc_weapon_set(b, b.skillsTab.socketGroupList[idx]) or active
+			if focusSet and focusSet ~= set then mixed = true end
+			focusSet = set
+		end
+		if focusSet and not mixed and not req.weaponSet and #req.focusSkills > 0 then
+			b.itemsTab.activeItemSet.weaponSet = focusSet
+			b.mainSocketGroup = focusSkills[1]
+			changed = true
+		end
 		local selected = {}
 		for _, idx in ipairs(focusSkills) do
 			selected[idx] = true
@@ -896,7 +922,7 @@ local function read_conditions(b)
 					elseif ctrl.shown == true then
 						shown = true
 					end
-					if shown then
+					if shown or advisor_state.explicitConditions[varData.var] then
 						local rawVal = input[varData.var]
 						local luaType = kind == "bool" and "boolean" or "number"
 						local def = b.configTab.GetDefaultState and b.configTab:GetDefaultState(varData.var, luaType)
@@ -923,6 +949,7 @@ local function read_conditions(b)
 							value = value,
 							kind = kind,
 							isDefault = isDefault,
+							explicit = advisor_state.explicitConditions[varData.var] == true,
 						})
 					end
 				end
@@ -982,6 +1009,7 @@ local function read_points(b)
 	ws2 = ws2 or 0
 	ws3 = ws3 or 0
 	local maxWs = math.max(ws1, ws2, ws3)
+	local sets = b.itemsTab:GetWeaponSetCount()
 	local sharedWs = (ws1 + ws2 + ws3) - maxWs
 	local normalUsed = used - sharedWs
 	local out = (b.calcsTab and b.calcsTab.mainOutput) or {}
@@ -999,19 +1027,23 @@ local function read_points(b)
 		ascendancyAvailable = math.max(0, math.floor(ascMax - ascUsed)),
 		secondaryAscendancyUsed = secAscUsed,
 		secondaryAscendancyAvailable = math.max(0, math.floor(secAscMax - secAscUsed)),
+		weaponSetCount = sets,
 		weaponSet1Used = ws1,
 		weaponSet2Used = ws2,
 		weaponSet3Used = ws3,
 		weaponSetAvailable = math.floor(questPts + extraWs - maxWs),
+		weaponSet1Free = math.max(0, math.floor(questPts + extraWs - ws1)),
+		weaponSet2Free = math.max(0, math.floor(questPts + extraWs - ws2)),
+		weaponSet3Free = sets == 3 and math.max(0, math.floor(questPts + extraWs - ws3)) or 0,
 		estimated = true,
 	}
 end
 
-local function node_alloc_stats(b, addIds, removeIds)
+local function node_alloc_stats(b, addPath, removeIds)
 	local spec = b.spec
 	local projected = copyTable(spec.allocNodes, true)
 	for _, id in ipairs(removeIds or {}) do projected[id] = nil end
-	for _, id in ipairs(addIds or {}) do projected[id] = spec.nodes[id] end
+	for _, node in ipairs(addPath or {}) do projected[node.id] = node end
 	local used, asc, secondary, _, w1, w2, w3 = spec.CountAllocNodes({ allocNodes = projected, tree = spec.tree })
 	return {
 		normalUsed = used - w1 - w2 - w3 + math.max(w1, w2, w3),
@@ -1223,6 +1255,9 @@ local function capture_legality(b, out, env, opts)
 		local other, otherReq = base.out, base.req
 		local ov = env and env.override
 		local recalc = false
+		for node in pairs(ov and ov.addNodes or {}) do
+			if type(node) == "table" and (node.allocMode or 0) > 0 then recalc = true end
+		end
 		for node in pairs(ov and ov.removeNodes or {}) do
 			if type(node) == "table" and (node.allocMode or 0) > 0 then recalc = true end
 		end
@@ -1269,8 +1304,8 @@ local function capture_legality(b, out, env, opts)
 		})
 		for _, line in ipairs(warnings) do problems[line] = line end
 	end
-	if not advisor_state.baseLegality or opts.augSlotName then
-		check_augment_limits(b, opts.augSlotName, opts.augSockIdx, opts.augRuneName, problems)
+	if not advisor_state.baseLegality then
+		check_augment_limits(b, nil, nil, nil, problems)
 	end
 	if opts.checkWeapons ~= false then
 		check_weapon_pair_problems(b, env, problems)
@@ -1408,7 +1443,7 @@ local function has_allocated_notable_mod(env)
 	return false
 end
 
-local function call_single_pass_full(b, override)
+local function call_single_pass_full(b, override, configChanged)
 	local calcsMod = b.calcsTab and b.calcsTab.calcs
 	if not calcsMod or type(calcsMod.calcFullDPS) ~= "function" or type(calcsMod.perform) ~= "function" then
 		return nil, nil
@@ -1437,7 +1472,19 @@ local function call_single_pass_full(b, override)
 		end
 		return origPerform(env, skipEHP)
 	end
-	local ok, fullDPS = pcall(calcsMod.calcFullDPS, b, "CALCULATOR", override, advisor_state.calcCache)
+	local cache = advisor_state.calcCache
+	if configChanged then cache = nil end
+	local initEnv = calcsMod.initEnv
+	if cache and next(advisor_state.otherSets) then
+		calcsMod.initEnv = function(build, mode, change, reuse)
+			if build == b and change and change.skipWeaponSetContexts and mode == "CALCULATOR" then
+				reuse = reuse or cache
+			end
+			return initEnv(build, mode, change, reuse)
+		end
+	end
+	local ok, fullDPS = pcall(calcsMod.calcFullDPS, b, "CALCULATOR", override, cache)
+	calcsMod.initEnv = initEnv
 	calcsMod.perform = origPerform
 	if not ok or type(fullDPS) ~= "table" or not capturedOut or not matchedMain then
 		return nil, nil
@@ -1568,57 +1615,66 @@ end
 
 local function build_passive_candidates(b)
 	local spec = b.spec
-	local granted = (b.calcsTab and b.calcsTab.mainEnv and b.calcsTab.mainEnv.grantedPassives) or {}
-	local curAsc = spec.curAscendClassName
-	local curSecAsc = spec.curSecondaryAscendClassName
-	local normalSpec = setmetatable({ allocMode = 0 }, { __index = spec })
+	local granted = b.calcsTab.mainEnv.grantedPassives or {}
 	local pts = read_points(b)
-	local baseAlloc = node_alloc_stats(b, nil, nil)
-	local list = {}
-	for nodeId, node in pairs(spec.nodes) do
-		if not node.alloc and not granted[nodeId] and not node.isOnlyImage then
-			local kind = node.type
-			if (kind == "Notable" or kind == "Keystone" or kind == "Socket")
-				and type(node.path) == "table" and #node.path > 0
-				and type(node.pathDist) == "number" and node.pathDist > 0 and node.pathDist <= MAX_PASSIVE_DIST
-				and not is_unlock_locked(b, node)
-			then
-				local ascOk = true
-				if node.ascendancyName then
-					ascOk = (node.ascendancyName == curAsc or (curSecAsc and node.ascendancyName == curSecAsc))
-				end
-				local path = ascOk and not node.isOnlyWeaponSet
-					and (not node.pathRoot or spec:CanPathThroughAllocMode(0, node.pathRoot))
-					and normalSpec:GetEffectiveAllocationPath(node)
-				if path and #path > 0 and #path <= MAX_PASSIVE_DIST then
-					local ids = node_ids_sorted(path)
-					local afterAlloc = node_alloc_stats(b, ids, nil)
-					local ascNeed = math.max(0, afterAlloc.ascUsed - baseAlloc.ascUsed)
-					local secAscNeed = math.max(0, afterAlloc.secAscUsed - baseAlloc.secAscUsed)
-					local normalNeed = math.max(0, afterAlloc.normalUsed - baseAlloc.normalUsed)
-					local budgetOk = (ascNeed <= pts.ascendancyAvailable) and (secAscNeed <= pts.secondaryAscendancyAvailable)
-					if budgetOk then
-						local needsPoints = math.max(0, normalNeed - math.max(0, pts.available))
-						table.insert(list, {
-							node = node,
-							path = path,
-							points = normalNeed + ascNeed + secAscNeed,
-							ids = ids,
-							ascNeed = ascNeed,
-							secAscNeed = secAscNeed,
-							normalNeed = normalNeed,
-							needsPoints = needsPoints,
-						})
-					end
-				end
-			end
+	local base = node_alloc_stats(b)
+	local list, shared, modes = {}, {}, { [0] = setmetatable({ allocMode = 0 }, { __index = spec }) }
+	for set in pairs(advisor_state.focusSets) do
+		if base.ws1 + base.ws2 + base.ws3 > 0 then
+			modes[set] = setmetatable({ allocMode = set }, { __index = spec })
+		end
+	end
+	local function add(node, mode, view)
+		local root = node.pathRoot
+		if mode == 0 and (node.isOnlyWeaponSet or root and not spec:CanPathThroughAllocMode(0, root)) then return end
+		if mode > 0 and (node.ascendancyName or node.type == "Keystone" or node.type == "Socket" or node.containJewelSocket) then return end
+		local path = view:GetEffectiveAllocationPath(node)
+		if not path or #path == 0 or #path > MAX_PASSIVE_DIST then return end
+		for _, n in ipairs(path) do if n.isFreeAllocate ~= nil then return end end
+		local swapOnly = false
+		if mode > 0 then
+			local free = pts["weaponSet" .. mode .. "Free"]
+			swapOnly = #path > free or free <= pts.weaponSetAvailable and root and root.allocMode == 0 and not node.isOnlyWeaponSet
+			if swapOnly and #path > base["ws" .. mode] then return end
+			local assigned = {}
+			for i, n in ipairs(path) do assigned[i] = setmetatable({ allocMode = mode }, { __index = n }) end
+			path = assigned
+		end
+		local after = node_alloc_stats(b, path)
+		local asc = after.ascUsed - base.ascUsed
+		local sec = after.secAscUsed - base.secAscUsed
+		if asc > pts.ascendancyAvailable or sec > pts.secondaryAscendancyAvailable then return end
+		local cost = after.normalUsed - base.normalUsed
+		local entry = {
+			node = node, path = path, ids = node_ids_sorted(path), mode = mode, swapOnly = swapOnly,
+			key = (mode > 0 and mode .. ":" or "") .. node.id,
+			points = cost + asc + sec, needsPoints = math.max(0, cost - math.max(0, pts.available)),
+		}
+		if mode == 0 then shared[node.id] = entry end
+		table.insert(list, entry)
+	end
+	for id, n in pairs(spec.nodes) do
+		local kind = n.type
+		if not n.alloc and not granted[id] and not n.isOnlyImage and not n.isMultipleChoiceOption and not n.isAttribute and n.isFreeAllocate == nil
+			and (kind == "Notable" or kind == "Keystone" or kind == "Socket" or kind == "Normal" and n.pathDist == 1)
+			and n.path and n.pathDist and n.pathDist > 0 and n.pathDist <= MAX_PASSIVE_DIST
+			and (not n.ascendancyName or n.ascendancyName == spec.curAscendClassName or n.ascendancyName == spec.curSecondaryAscendClassName)
+			and not is_unlock_locked(b, n)
+		then
+			for mode, view in pairs(modes) do add(n, mode, view) end
+		end
+	end
+	for _, entry in ipairs(list) do
+		local common = shared[entry.node.id]
+		if entry.swapOnly and common and table.concat(common.ids, ",") == table.concat(entry.ids, ",") then
+			entry.estimate = common
 		end
 	end
 	table.sort(list, function(a, c)
-		if a.points ~= c.points then
-			return a.points < c.points
-		end
-		return a.node.id < c.node.id
+		if a.needsPoints ~= c.needsPoints then return a.needsPoints < c.needsPoints end
+		if a.node.type ~= c.node.type and (a.node.type == "Socket" or c.node.type == "Socket") then return c.node.type == "Socket" end
+		if #a.path ~= #c.path then return #a.path < #c.path end
+		return a.key < c.key
 	end)
 	return list
 end
@@ -1657,7 +1713,7 @@ local function build_refund_candidates(b)
 			and type(node.depends) == "table" and #node.depends > 0
 		then
 			local group = refund_group(spec, node)
-			if group then
+			if group and #group <= 12 then
 				local ids = node_ids_sorted(group)
 				local key = table.concat(ids, ",")
 				if not seen[key] then
@@ -1665,10 +1721,14 @@ local function build_refund_candidates(b)
 					local afterAlloc = node_alloc_stats(b, nil, ids)
 					local freed = baseAlloc.normalUsed - afterAlloc.normalUsed + baseAlloc.ascUsed - afterAlloc.ascUsed
 						+ baseAlloc.secAscUsed - afterAlloc.secAscUsed
-					if freed > 0 then
+					local mode = node.allocMode or 0
+					for _, dep in ipairs(group) do
+						if dep.allocMode ~= mode then mode = 0 end
+					end
+					if freed > 0 or mode > 0 and advisor_state.focusSets[mode] then
 						table.insert(list, {
 							node = node,
-							depends = group,
+							depends = group, mode = mode,
 							points = freed,
 							ids = ids,
 							key = key,
@@ -1690,20 +1750,122 @@ local function build_refund_candidates(b)
 	return list
 end
 
-local function eval_passive_entry(b, entry, calcFunc, baseOut, baseRawHits, weakest, useFull)
+local function measure_options(b, row, override, weakest, useFull)
+	if not row.conditional or not row.measured or #row.assumes == 0 or not override then return row end
+	if row.dpsPct <= 0 and row.ehpPct <= 0 and row.weakestHitPct <= 0 then return row end
+	local checks, input, saved = {}, b.configTab.input, {}
+	for _, note in ipairs(row.assumes) do
+		local option = advisor_state.cache.assumptions[note]
+		if not option or option.value ~= false then return row end
+		table.insert(checks, option)
+	end
+	local original = { dpsPct = row.dpsPct, ehpPct = row.ehpPct, maxHit = row.maxHit, weakestHitPct = row.weakestHitPct }
+	local low = original
+	local function gain(g) return g.dpsPct + (g.ehpPct + g.weakestHitPct) * 0.5 end
+	local function flipped_calc(change)
+		if not advisor_state.slow and useFull and advisor_state.canSinglePass then
+			local out = call_single_pass_full(b, change, true)
+			if out then return out end
+		end
+		return advisor_state.calcFunc(change, useFull)
+	end
+	local function trial(options)
+		local ids = {}
+		for _, opt in ipairs(options) do
+			saved[opt.id] = input[opt.id]
+			input[opt.id] = true
+			table.insert(ids, opt.id)
+		end
+		b.configTab:BuildModList()
+		local key = table.concat(ids, ",")
+		local base = advisor_state.cache.flipped[key]
+		if not base then
+			base = flipped_calc(nil)
+			advisor_state.cache.flipped[key] = base
+		end
+		local result = flipped_calc(override)
+		local d, e, hits, w, lost = compute_deltas(result, base, raw_max_hits(base), weakest, useFull)
+		local other = { dpsPct = d, ehpPct = e, maxHit = hits, weakestHitPct = w }
+		if #lost > 0 or (original.dpsPct > 0.00001 and d <= 0) or (original.ehpPct > 0.00001 and e <= 0)
+			or (original.weakestHitPct > 0.00001 and w <= 0) or gain(other) <= 0 then return false end
+		if gain(other) < gain(low) - 0.00001 then
+			low = other
+		end
+		for _, opt in ipairs(options) do input[opt.id] = saved[opt.id] end
+		return true, gain(other)
+	end
+	local function measure()
+		local labels = {}
+		for _, opt in ipairs(checks) do
+			local holds, g = trial({ opt })
+			if not holds then return end
+			if math.abs(g - gain(original)) > 0.0001 then
+				table.insert(labels, opt.label:gsub("%?$", "") .. (g > gain(original) and " = yes" or " = no"))
+			end
+		end
+		if #checks > 1 and not trial(checks) then return end
+		if low ~= original then
+			row.original = original
+			for k, v in pairs(low) do row[k] = v end
+		end
+		if #labels > 0 then row.detail = row.detail .. " · more when " .. table.concat(labels, ", ") end
+		row.checkedOptions = checks
+		row.conditional = false
+		row.assumes = {}
+	end
+	local ok, err = pcall(measure)
+	for _, opt in ipairs(checks) do input[opt.id] = saved[opt.id] end
+	b.configTab:BuildModList()
+	if not ok then error(err) end
+	return row
+end
+
+local function passive_result(b, entry, calcFunc, useFull)
+	local cache = advisor_state.cache
+	cache.paths = cache.paths or {}
+	local key = (entry.swapOnly and "estimate:" or "") .. entry.mode .. ":" .. table.concat(entry.ids, ",")
+	if not advisor_state.slow and cache.paths[key] then return cache.paths[key] end
 	local out, env = call_advisor_calc(b, calcFunc, { addNodes = node_set_from_list(entry.path) }, useFull)
-	local leg = capture_legality(b, out, env, { checkWeapons = true })
-	if has_new_legality_problem(advisor_state.baseLegality, leg) then
+	local leg = not entry.swapOnly and capture_legality(b, out, env, { checkWeapons = true })
+	local result = { FullDPS = out.FullDPS, CombinedDPS = out.CombinedDPS, illegal = has_new_legality_problem(advisor_state.baseLegality, leg) }
+	for _, k in ipairs(DEFENCE_SNAPSHOT_FIELDS) do result[k] = out[k] end
+	if not advisor_state.slow then cache.paths[key] = result end
+	return result
+end
+
+local function eval_passive_entry(b, entry, calcFunc, baseOut, baseRawHits, weakest, useFull, out)
+	out = out or passive_result(b, entry, calcFunc, useFull)
+	if out.illegal then
 		advisor_state.droppedLegality = advisor_state.droppedLegality + 1
 		return nil
 	end
 	local dpsPct, ehpPct, maxHit, weakestPct, immLost, immGained = compute_deltas(out, baseOut, baseRawHits, weakest, useFull)
 	local measured = is_row_measured(dpsPct, ehpPct, maxHit, immLost, immGained)
+	if measured and #entry.path > 1 and (dpsPct > 0 or ehpPct > 0 or weakestPct > 0 or entry.swapOnly) then
+		local prefix = { unpack(entry.path, 2) }
+		local kept = copyTable(entry, true)
+		kept.path, kept.node, kept.ids = prefix, prefix[1], node_ids_sorted(prefix)
+		local shorter = passive_result(b, kept, calcFunc, useFull)
+		local d, e, hits, _, lost, gained = compute_deltas(out, shorter, raw_max_hits(shorter), weakest, useFull)
+		if not shorter.illegal and not is_row_measured(d, e, hits, lost, gained) then
+			kept.points = math.max(0, entry.points - 1)
+			kept.needsPoints = math.max(0, entry.needsPoints - 1)
+			kept.key = (entry.mode > 0 and entry.mode .. ":" or "") .. kept.node.id
+			return eval_passive_entry(b, kept, calcFunc, baseOut, baseRawHits, weakest, useFull, shorter)
+		end
+	end
+	if entry.swapOnly then
+		return { measured = measured, addNodes = entry.ids, dpsPct = dpsPct, ehpPct = ehpPct, maxHit = maxHit, points = #entry.ids }
+	end
 	local assumes, seenAssumes = {}, {}
 	unset_config_assumptions_for_nodes(b, entry.path, assumes, seenAssumes)
-	local cond = (#assumes > 0) or check_ehp_discontinuity(out, baseOut, ehpPct, maxHit, assumes, seenAssumes)
+	local cond = check_ehp_discontinuity(out, baseOut, ehpPct, maxHit, assumes, seenAssumes) or #assumes > 0
 	local node = entry.node
 	local detail = tostring(node.type or "Notable")
+	if node.type == "Normal" and node.sd and #node.sd > 0 then detail = table.concat(node.sd, ", ") end
+	if entry.mode > 0 then
+		detail = detail .. " · " .. #entry.path .. " set " .. (#entry.path == 1 and "slot" or "slots")
+	end
 	if node.ascendancyName then
 		detail = tostring(node.ascendancyName) .. " " .. detail
 	end
@@ -1714,10 +1876,11 @@ local function eval_passive_entry(b, entry, calcFunc, baseOut, baseRawHits, weak
 	if not measured then
 		detail = detail .. " · Not measured"
 	end
-	return {
-		id = "passive:" .. tostring(node.id),
+	return measure_options(b, {
+		id = "passive:" .. entry.key,
+		weaponSet = entry.mode > 0 and entry.mode or nil,
 		kind = "passives",
-		title = tostring(node.dn or ("Node " .. tostring(node.id))),
+		title = (entry.mode > 0 and "Weapon set " .. entry.mode .. " · " or "") .. tostring(node.dn or ("Node " .. tostring(node.id))),
 		detail = detail,
 		addNodes = entry.ids,
 		removeNodes = {},
@@ -1733,7 +1896,7 @@ local function eval_passive_entry(b, entry, calcFunc, baseOut, baseRawHits, weak
 		immunityLost = immLost,
 		immunityGained = immGained,
 		cost = {},
-	}
+	}, { addNodes = node_set_from_list(entry.path) }, weakest, useFull)
 end
 
 local function refund_title(entry)
@@ -1744,7 +1907,9 @@ local function refund_title(entry)
 	table.sort(names)
 	if #names == 0 then names[1] = entry.node.dn end
 	local rest = #entry.ids - #names
-	return table.concat(names, ", ") .. (rest > 0 and " +" .. rest or "")
+	local title = table.concat(names, ", ")
+	if rest == 0 then return title end
+	return title .. " and " .. rest .. (rest == 1 and " more node" or " more nodes")
 end
 
 local function eval_refund_entry(b, entry, calcFunc, baseOut, baseRawHits, weakest, useFull)
@@ -1846,7 +2011,7 @@ local function add_connects_after_remove(spec, addPath, removeIdSet)
 	for _, node in ipairs(addPath) do
 		if node.linked then
 			for _, neighbor in ipairs(node.linked) do
-				if neighbor.alloc and spec:CanPathThroughAllocMode(0, neighbor) and not removeIdSet[neighbor.id] then
+				if neighbor.alloc and spec:CanPathThroughAllocMode(node.allocMode or 0, neighbor) and not removeIdSet[neighbor.id] then
 					return true
 				end
 			end
@@ -1880,8 +2045,9 @@ local function build_swap_pairs(b, addEntries, addRows, refundEntries, refundRow
 	local pairsList = {}
 	local seen = {}
 	local baseAlloc = node_alloc_stats(b, nil, nil)
-	local outBase = (b.calcsTab and b.calcsTab.mainOutput) or {}
-	local weaponSetMax = quest_points_for_level(b, tonumber(b.characterLevel) or 1) + woex_num(outBase.PassivePointsToWeaponSetPoints)
+	for i, ref in ipairs(refundEntries) do
+		if ref.mode > 0 and not topRefSet[i] then table.insert(topRefs, i) end
+	end
 	for _, ai in ipairs(topAdds) do
 		local addE = addEntries[ai]
 		local addIdSet = {}
@@ -1899,28 +2065,29 @@ local function build_swap_pairs(b, addEntries, addRows, refundEntries, refundRow
 					break
 				end
 			end
-			if disjoint and add_connects_after_remove(b.spec, addE.path, refIdSet) then
-				local afterAlloc = node_alloc_stats(b, addE.ids, refE.ids)
-				local budgetOk = (afterAlloc.normalUsed <= baseAlloc.normalUsed)
-					and (afterAlloc.ascUsed <= baseAlloc.ascUsed)
-					and (afterAlloc.secAscUsed <= baseAlloc.secAscUsed)
-					and (afterAlloc.ws1 <= weaponSetMax)
-					and (afterAlloc.ws2 <= weaponSetMax)
-					and (afterAlloc.ws3 <= weaponSetMax)
-				if budgetOk and addE.points == refE.points then
-					local pairKey = tostring(addE.node.id) .. ":" .. refE.key
+			if disjoint and addE.mode == refE.mode and #addE.path == #refE.ids and add_connects_after_remove(b.spec, addE.path, refIdSet) then
+				local afterAlloc = node_alloc_stats(b, addE.path, refE.ids)
+				if afterAlloc.normalUsed == baseAlloc.normalUsed and afterAlloc.ascUsed == baseAlloc.ascUsed
+					and afterAlloc.secAscUsed == baseAlloc.secAscUsed and afterAlloc.ws1 == baseAlloc.ws1
+					and afterAlloc.ws2 == baseAlloc.ws2 and afterAlloc.ws3 == baseAlloc.ws3 then
+					local pairKey = addE.key .. ":" .. refE.key
 					if not seen[pairKey] then
 						seen[pairKey] = true
 						table.insert(pairsList, {
 							addEntry = addE,
 							refEntry = refE,
-							key = pairKey,
+							key = pairKey, estimate = balFn(addRows[ai]) + balFn(refundRows[ri]),
 						})
 					end
 				end
 			end
 		end
 	end
+	table.sort(pairsList, function(a, c)
+		if a.estimate ~= c.estimate then return a.estimate > c.estimate end
+		return a.key < c.key
+	end)
+	while #pairsList > 60 do table.remove(pairsList) end
 	return pairsList
 end
 
@@ -2307,7 +2474,7 @@ local function eval_passive_cached(b, entry, calcFunc, baseOut, baseRawHits, wea
 		return eval_passive_entry(b, entry, calcFunc, baseOut, baseRawHits, weakest, useFull), true
 	end
 	local memo = get_row_memo().passives
-	local key = entry.node.id
+	local key = entry.key
 	local cached = memo[key]
 	if cached ~= nil then
 		return cached ~= false and cached or nil, false
@@ -2361,12 +2528,17 @@ local function advise_section_inner(b, section, cursor, reqToken)
 			if not cache then
 				cache = make_section_state()
 				cache.list = build_passive_candidates(b)
+				cache.emitted = {}
 				advisor_state.cache.passives = cache
 			end
 			local idx = cursor + 1
 			while idx <= #cache.list do
-				local row, didCalc = eval_passive_cached(b, cache.list[idx], calcFunc, baseOut, baseRawHits, weakest, useFull)
-				if row then
+				local row, didCalc
+				if not cache.list[idx].swapOnly then
+					row, didCalc = eval_passive_cached(b, cache.list[idx], calcFunc, baseOut, baseRawHits, weakest, useFull)
+				end
+				if row and not cache.emitted[row.id] then
+					cache.emitted[row.id] = true
 					table.insert(rows, row)
 				end
 				if didCalc then
@@ -2395,7 +2567,7 @@ local function advise_section_inner(b, section, cursor, reqToken)
 			local idx = cursor + 1
 			while idx <= #cache.list do
 				local row, didCalc = eval_refund_cached(b, cache.list[idx], calcFunc, baseOut, baseRawHits, weakest, useFull)
-				if row then
+				if row and row.points > 0 then
 					table.insert(rows, row)
 				end
 				if didCalc then
@@ -2418,7 +2590,8 @@ local function advise_section_inner(b, section, cursor, reqToken)
 		else
 			if not st then
 				st = make_section_state()
-				st.phase = "adds"
+				st.phase = "refunds"
+				st.refundSizes = {}
 				st.addEntries = advisor_state.cache.passives and advisor_state.cache.passives.list or build_passive_candidates(b)
 				st.addRows = {}
 				st.addEvalEntries = {}
@@ -2426,7 +2599,7 @@ local function advise_section_inner(b, section, cursor, reqToken)
 				local allRefunds = advisor_state.cache.refunds and advisor_state.cache.refunds.list or build_refund_candidates(b)
 				st.refundEntries = {}
 				for _, ref in ipairs(allRefunds) do
-					if ref.points <= MAX_PASSIVE_DIST then
+					if #ref.ids <= MAX_PASSIVE_DIST then
 						table.insert(st.refundEntries, ref)
 					end
 				end
@@ -2440,11 +2613,15 @@ local function advise_section_inner(b, section, cursor, reqToken)
 			while true do
 				if st.phase == "adds" then
 					if st.addIdx > #st.addEntries then
-						st.phase = "refunds"
+						st.pairs = build_swap_pairs(b, st.addEvalEntries, st.addRows, st.refundEvalEntries, st.refundRows, weakest)
+						st.phase = "pairs"
 					else
 						local entry = st.addEntries[st.addIdx]
-						local row, didCalc = eval_passive_cached(b, entry, calcFunc, baseOut, baseRawHits, weakest, useFull)
-						if row and row.measured ~= false then
+						local row, didCalc
+						if st.refundSizes[entry.mode .. ":" .. #entry.ids] then
+							row, didCalc = eval_passive_cached(b, entry.estimate or entry, calcFunc, baseOut, baseRawHits, weakest, useFull)
+						end
+						if row and row.measured and #row.addNodes == #entry.ids then
 							table.insert(st.addRows, row)
 							table.insert(st.addEvalEntries, entry)
 						end
@@ -2453,19 +2630,19 @@ local function advise_section_inner(b, section, cursor, reqToken)
 							calcs = calcs + 1
 						end
 						if (GetTime() - startMs) >= BUDGET_MS then
-							nextCursor = st.addIdx - 1
+							nextCursor = #st.refundEntries + st.addIdx - 1
 							done = false
 							break
 						end
 					end
 				elseif st.phase == "refunds" then
 					if st.refundIdx > #st.refundEntries then
-						st.pairs = build_swap_pairs(b, st.addEvalEntries, st.addRows, st.refundEvalEntries, st.refundRows, weakest)
-						st.phase = "pairs"
+						st.phase = "adds"
 					else
 						local entry = st.refundEntries[st.refundIdx]
 						local row, didCalc = eval_refund_cached(b, entry, calcFunc, baseOut, baseRawHits, weakest, useFull)
 						if row and row.measured and not row.conditional then
+							st.refundSizes[entry.mode .. ":" .. #entry.ids] = true
 							entry.title = row.title
 							table.insert(st.refundRows, row)
 							table.insert(st.refundEvalEntries, entry)
@@ -2475,7 +2652,7 @@ local function advise_section_inner(b, section, cursor, reqToken)
 							calcs = calcs + 1
 						end
 						if (GetTime() - startMs) >= BUDGET_MS then
-							nextCursor = #st.addEntries + st.refundIdx - 1
+							nextCursor = st.refundIdx - 1
 							done = false
 							break
 						end
@@ -2487,10 +2664,11 @@ local function advise_section_inner(b, section, cursor, reqToken)
 						break
 					end
 					local p = st.pairs[st.pairIdx]
-					local out, env = call_advisor_calc(b, calcFunc, {
+					local override = {
 						addNodes = node_set_from_list(p.addEntry.path),
 						removeNodes = node_set_from_list(p.refEntry.depends),
-					}, useFull)
+					}
+					local out, env = call_advisor_calc(b, calcFunc, override, useFull)
 					local leg = capture_legality(b, out, env, { checkWeapons = true })
 					if has_new_legality_problem(advisor_state.baseLegality, leg) then
 						advisor_state.droppedLegality = advisor_state.droppedLegality + 1
@@ -2500,21 +2678,22 @@ local function advise_section_inner(b, section, cursor, reqToken)
 						local assumes, seenAssumes = {}, {}
 						unset_config_assumptions_for_nodes(b, p.addEntry.path, assumes, seenAssumes)
 						unset_config_assumptions_for_nodes(b, p.refEntry.depends, assumes, seenAssumes)
-						local cond = (#assumes > 0) or check_ehp_discontinuity(out, baseOut, ehpPct, maxHit, assumes, seenAssumes)
+						local cond = check_ehp_discontinuity(out, baseOut, ehpPct, maxHit, assumes, seenAssumes) or #assumes > 0
 						local addTitle = tostring(p.addEntry.node.dn or ("Node " .. tostring(p.addEntry.node.id)))
 						local refTitle = p.refEntry.title
-						local detail = p.addEntry.points .. (p.addEntry.points == 1 and " pt" or " pts") .. " neutral swap"
+						local detail = #p.addEntry.ids .. (#p.addEntry.ids == 1 and " pt" or " pts") .. " neutral swap"
 						if not measured then
 							detail = detail .. " · Not measured"
 						end
-						table.insert(rows, {
+						local swap = {
 							id = "swap:" .. p.key,
 							kind = "swaps",
-							title = addTitle .. " for " .. refTitle,
+							weaponSet = p.addEntry.mode > 0 and p.addEntry.mode or nil,
+							title = (p.addEntry.mode > 0 and "Weapon set " .. p.addEntry.mode .. " · " or "") .. addTitle .. " for " .. refTitle,
 							detail = detail,
 							addNodes = p.addEntry.ids,
 							removeNodes = p.refEntry.ids,
-							points = p.addEntry.points,
+							points = #p.addEntry.ids,
 							needsPoints = 0,
 							dpsPct = dpsPct,
 							ehpPct = ehpPct,
@@ -2526,7 +2705,8 @@ local function advise_section_inner(b, section, cursor, reqToken)
 							immunityLost = immLost,
 							immunityGained = immGained,
 							cost = {},
-						})
+						}
+						table.insert(rows, measure_options(b, swap, override, weakest, useFull))
 					end
 					st.pairIdx = st.pairIdx + 1
 					calcs = calcs + 1
@@ -2623,8 +2803,8 @@ local function advise_section_inner(b, section, cursor, reqToken)
 							if nodeObj then
 								unset_config_assumptions_for_nodes(b, { nodeObj, cache.currentAnointNode }, assumes, seenAssumes)
 							end
-							local cond = (#assumes > 0) or check_ehp_discontinuity(out, baseOut, ehpPct, maxHit, assumes, seenAssumes)
-							table.insert(rows, {
+							local cond = check_ehp_discontinuity(out, baseOut, ehpPct, maxHit, assumes, seenAssumes) or #assumes > 0
+							local anoint = {
 								id = "anoint:" .. tostring(entry.nodeId),
 								kind = "anoints",
 								title = entry.name,
@@ -2645,7 +2825,8 @@ local function advise_section_inner(b, section, cursor, reqToken)
 								immunityLost = immLost,
 								immunityGained = immGained,
 								cost = entry.cost,
-							})
+							}
+							table.insert(rows, measure_options(b, anoint, env.override, weakest, useFull))
 						end
 						calcs = calcs + 1
 					end
@@ -2849,6 +3030,18 @@ local function advise_section_inner(b, section, cursor, reqToken)
 	end
 
 	local meta = get_meta(b)
+	baseline.survivalWeaponSet = woex_effective_weapon_set(b)
+	local focusSet = next(advisor_state.focusSets)
+	if focusSet and next(advisor_state.focusSets, focusSet) then
+		sectionNote = (sectionNote and sectionNote .. " " or "") .. "Survival uses weapon set " .. baseline.survivalWeaponSet .. "."
+	end
+	for _, row in ipairs(rows) do
+		for i, note in ipairs(row.assumes) do
+			if type(note) == "string" then
+				row.assumes[i] = advisor_state.cache.assumptions[note] or { kind = "text", text = note }
+			end
+		end
+	end
 	return {
 		runtimeVersion = tostring((launch and launch.versionNumber) or "?"),
 		treeVersion = meta.treeVersion,

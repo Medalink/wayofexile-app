@@ -232,6 +232,81 @@ const TEST_RING = [
   "",
 ].join("\n");
 
+export const gem = (id, name, level = 1) =>
+  '<Gem gemId="Metadata/Items/Gems/SkillGem' +
+  id +
+  '" variantId="' +
+  id +
+  '" nameSpec="' +
+  name +
+  '" level="' +
+  level +
+  '" quality="0" enabled="true" count="1"/>';
+
+export function proofBuilds() {
+  const staff = (weapon, mods, swap = false, anoint = "") =>
+    baseItemsXml({
+      amuletExtras: (anoint ? "Implicits: 1\n{enchant}Allocates " + anoint + "\n" : "Implicits: 0\n") + mods,
+      extraItems: swap
+        ? '<Item id="5">\nRarity: RARE\nPractice Bow\nGemini Bow\nSockets: S\nRune: Iron Rune\nImplicits: 0\n</Item>'
+        : "",
+      extraSlots: swap ? '<Slot name="Weapon 1 Swap" itemId="5"/>' : "",
+    }).replace("Attuned Wand", weapon);
+  const caster = {
+    level: 90,
+    className: "Sorceress",
+    classId: 7,
+    mainSkill: gem("Spark", "Spark", 20) + gem("ControlledDestructionSupport", "Controlled Destruction"),
+    itemsXml: staff("Attuned Wand", "+160 to Intelligence\n+30 to Dexterity\n+30 to Strength"),
+  };
+  const ws1Nodes = [33053, 17726, 11826];
+  const ws2Nodes = [61312, 21280, 28050, 63888, 35901];
+  const dex = [1140, 15507, 48401, 10909, 16489, 48568, 26786, 42250, 16484, 18923, 24922, 34201];
+  return {
+    melee: syntheticBuildXml({
+      level: 88,
+      className: "Warrior",
+      classId: 6,
+      nodes: [
+        47175, 3936, 13397, 1207, 38323, 6015, 35426, 48631, 22616, 51052, 22558, 20547, 33340, 51267, 11886,
+        34412, 25915, 8916, 14654, 58295, 47263,
+      ],
+      strOverride: "13397,1207,38323,6015,35426,48631,22616,51052,22558,14654,58295,47263",
+      intOverride: "",
+      mainSkill: gem("Sunder", "Sunder", 20) + gem("BrutalitySupport", "Brutality I"),
+      itemsXml: staff("Felled Greatclub", "+160 to Strength\n+50 to Dexterity\n+50 to Intelligence", false, "Bloodthirsty"),
+    }),
+    caster: syntheticBuildXml(caster),
+    minion: syntheticBuildXml({
+      ...caster,
+      className: "Witch",
+      classId: 1,
+      mainSkill: gem("SkeletalArsonist", "Skeletal Arsonist", 18) + gem("MultishotSupportTwo", "Multishot II"),
+      itemsXml: staff("Attuned Wand", "+160 to Intelligence\n+40 to Dexterity\n+40 to Strength\n+200 to Spirit"),
+    }),
+    dual: syntheticBuildXml({
+      level: 89,
+      className: "Huntress",
+      classId: 8,
+      nodes: [50459, 13828, ...dex, 46402, 50342, 5227, 30905, 64140, 3985, ...ws1Nodes, ...ws2Nodes],
+      ws1Nodes,
+      ws2Nodes,
+      dexOverride: dex.join(","),
+      intOverride: "",
+      mainSkill: gem("LightningSpear", "Lightning Spear", 20) + gem("MultishotSupportTwo", "Multishot II"),
+      extraSkills:
+        '<Skill enabled="true" slot="Weapon 1 Swap" set1="false" set2="true" mainActiveSkill="1">' +
+        gem("LightningArrow", "Lightning Arrow", 20) +
+        "</Skill>",
+      itemsXml: staff(
+        "Grand Spear",
+        "+90 to Dexterity\n+50 to Strength\n+50 to Intelligence\n+200 to Evasion Rating",
+        true,
+      ),
+    }).replace('<Skill enabled="true"', '<Skill set1="true" set2="false" enabled="true"'),
+  };
+}
+
 function makePrices() {
   const now = Date.now();
   const freshHour = new Date(now - 2 * 3600_000).toISOString();
@@ -436,16 +511,43 @@ Implicits: 0
     const anoints = await runAdvise(xmlPath, "anoints", ["--objective", "damage", "--prices", pricesPath]);
     expectTrue("anoints evaluated >= 1 candidate", anoints.totalCalcs >= 1);
     expectTrue("anoints returns rows with emotion metadata ids", anoints.advice.rows.length > 0 && anoints.advice.rows.some((r) => r.cost.length > 0 && r.cost[0].itemId.startsWith("Metadata/Items/Currency/")));
-    expectTrue("anoints fresh liquid prices sort before stale/thin/unpriced", (() => {
-      let seenLower = false;
-      for (const row of anoints.advice.rows) {
-        if (row.priceEx == null || row.priceStale || row.priceThin) seenLower = true;
-        else if (seenLower) return false;
+    await check("cli: round 3 rule 7 ranks by gain with a small penalty for thin or stale prices", async () => {
+      const rows = anoints.advice.rows;
+      assert(rows.some((r) => r.priceThin || r.priceStale));
+      for (const [index, row] of rows.entries()) {
+        assert.equal(row.scoreUnit, "pct");
+        assert(Math.abs(row.score - row.dpsPct * (row.priceThin || row.priceStale ? 0.95 : 1)) < 1e-6);
+        if (index) assert(rows[index - 1].score >= row.score);
       }
-      return true;
-    })());
+    });
 
     const runes = await runAdvise(xmlPath, "runes", ["--objective", "damage", "--prices", pricesPath]);
+    await check("cli: round 3 rule 4 groups rune tiers, intersecting refunds and longer paths", async () => {
+      const options = runes.advice.rows.flatMap((r) => r.alternatives || []);
+      assert(options.length > 0);
+      const family = (r) => r.id.replace(/:(Lesser |Greater |Perfect )/, ":");
+      assert.equal(new Set(runes.advice.rows.map(family)).size, runes.advice.rows.length);
+      for (const r of runes.advice.rows) {
+        for (const option of r.alternatives || []) assert.equal(family(r), family(option));
+      }
+      const removed = refunds.advice.rows.flatMap((r) => r.removeNodes);
+      assert.equal(new Set(removed).size, removed.length);
+      assert(refunds.advice.rows.every((r) => r.removeNodes.length <= 12 && !/ \+\d+$/.test(r.title)));
+      const dual = await runAdvise(write("spear.xml", proofBuilds().dual), "passives", ["--objective", "damage"]);
+      const { weaponSetCount, weaponSet1Free, weaponSet2Free, weaponSet3Free } = dual.advice.points;
+      assert.equal(weaponSetCount, 2);
+      assert.equal(weaponSet1Free - weaponSet2Free, 2);
+      assert.equal(weaponSet3Free, 0);
+      assert(dual.advice.rows.some((r) => r.title.startsWith("Weapon set 1") && r.points === 0));
+      const longer = dual.advice.rows.find((r) => r.extends && r.title.includes("Lightning Rod"));
+      assert(longer && longer.detail.includes("Beyond") && longer.detail.includes("DPS"));
+      assert(
+        dual.advice.rows.some(
+          (r) => r.id === longer.extends && r.addNodes.every((n) => longer.addNodes.includes(n)),
+        ),
+      );
+      assert(dual.advice.rows.every((r, i, rows) => !i || rows[i - 1].needsPoints <= r.needsPoints));
+    });
     expectTrue("runes evaluated >= 1 candidate", runes.totalCalcs >= 1);
     expectTrue("runes omit inactive Bonded lines", runes.advice.rows.every((r) => !String(r.detail || "").includes("Bonded:")));
     expectTrue("runes resolve GameData Metadata ids", runes.advice.rows.some((r) => r.cost.length > 0 && r.cost[0].itemId.startsWith("Metadata/")));
@@ -474,7 +576,7 @@ Implicits: 0
     assert(invalid.advice.rows.length && invalid.advice.rows.every((r) => !r.priceEx));
   });
 
-  await check("cli: worker state, build-token cursors, failed-load clearing, and cursor replay", async () => {
+  await check("cli: worker state, build-token cursors, failed-load recovery, and cursor replay", async () => {
     const w = spawnWorkerInteractive(ctx.cli, runtime);
     try {
       const l1 = await w.send({
@@ -513,7 +615,7 @@ Implicits: 0
       const badLoad = await w.send({ cmd: "load", xml: "this is not xml", source: "broken", adviceMode: true });
       expectTrue("broken load fails", !badLoad.ok);
       const afterFail = await w.send({ cmd: "advise", section: "passives", cursor: 0, buildToken: tok2 });
-      expectTrue("advise after failed load rejected", !afterFail.ok);
+      expectTrue("refused load keeps the previous token usable", afterFail.ok);
 
       await w.send({ cmd: "quit" });
     } finally {
@@ -575,7 +677,7 @@ Implicits: 0
     const wsRef = await runAdvise(xmlWs, "refunds", ["--objective", "damage"]);
     expectTrue("weapon set refunds return usable points", [...wsRef.advice.rows, ...wsRef.advice.unmeasuredRows].every(r => r.points > 0 && !(r.removeNodes.length === 1 && r.removeNodes.includes(34520))));
     const wsSwaps = await runAdvise(xmlWs, "swaps", ["--objective", "damage"]);
-    expectTrue("weapon set node is not swapped for a normal node", !wsSwaps.advice.rows.some((r) => r.removeNodes.includes(34520)));
+    expectTrue("weapon set node is not swapped for a normal node", !wsSwaps.advice.rows.some((r) => !r.weaponSet && r.removeNodes.includes(34520)));
 
     const corrupt = await runAdvise(xmlCorrupt, "anoints", ["--objective", "damage"]);
     expectEqual("corrupted amulet has 0 anoint rows", corrupt.advice.rows.length, 0);
@@ -609,7 +711,7 @@ Implicits: 0
     const sad = await runAdvise(xmlSad, "passives", ["--objective", "damage"]);
     const sadRow = sad.advice.conditionalRows.find((r) => r.title === "Stand and Deliver");
     expectTrue("Stand and Deliver is separated into conditionalRows", Boolean(sadRow));
-    expectTrue("Stand and Deliver names Distance to enemy assumption", Boolean(sadRow && sadRow.assumes.some((a) => /distance to enemy/i.test(a))));
+    expectTrue("Stand and Deliver names Distance to enemy assumption", Boolean(sadRow && sadRow.assumes.some((a) => /distance to enemy/i.test(a.text))));
     expectTrue("Stand and Deliver not in main rows", !sad.advice.rows.some((r) => r.title === "Stand and Deliver"));
 
     const w = spawnWorkerInteractive(ctx.cli, runtime);
@@ -705,7 +807,7 @@ export async function workerCases({ cli, runtime, check, twoFocus, rounds = 1 })
       const baseline = await advise(await load());
       const bad = await w.send({ cmd: "load", xml: "this is not xml" });
       assert(!bad.ok);
-      assert(!(await w.send({ cmd: "compare_item", rawText: TEST_RING })).ok);
+      assert((await w.send({ cmd: "compare_item", rawText: TEST_RING })).ok);
       assert.deepEqual((await advise(await load())).rows, baseline.rows);
       assert(
         !fs.existsSync(
@@ -751,6 +853,63 @@ export async function workerCases({ cli, runtime, check, twoFocus, rounds = 1 })
       });
       const plain = (await request("compare_item", { rawText: SYNTHETIC_JEWEL })).compare;
       assert(Math.abs(plain.dpsDeltaPct - delta.dpsDeltaPct) < 0.001);
+    });
+    await check("cli: round 3 rule 5 uses the saved focus set and names the mixed survival set", async () => {
+      const xml = proofBuilds().dual;
+      const explicit = await load({ xml, focusSkills: [2], skillGroup: 2, weaponSet: 2 });
+      const saved = await load({ xml, focusSkills: [2] });
+      assert.equal(saved.calc.weaponSet, 2);
+      assert.equal(saved.calc.mainSocketGroup, 2);
+      assert.equal(saved.calc.ehp, explicit.calc.ehp);
+      const both = await load({ xml, focusSkills: [1, 2] });
+      const mixed = await advise(both);
+      assert.equal(mixed.baseline.survivalWeaponSet, both.calc.weaponSet);
+      assert(mixed.sectionNote.includes("Survival uses weapon set " + both.calc.weaponSet));
+    });
+    await check(
+      "cli: round 3 rule 6 assumptions identify the setting and distinguish explicit false",
+      async () => {
+        const base = await load();
+        const chunk = await advise(base, "passives");
+        const options = chunk.rows
+          .flatMap((r) => [...r.assumes, ...(r.checkedOptions || [])])
+          .filter((a) => a.kind === "bool");
+        assert(
+          options.length > 0 && options.every((a) => a.text && a.id && a.label && typeof a.value === "boolean"),
+        );
+        const { id } = options[0];
+        const answered = await load({ conditions: { [id]: false } });
+        assert(answered.adviceMeta.conditions.some((o) => o.id === id && o.explicit && o.value === false));
+      },
+    );
+    await check("cli: round 3 rule 8 keeps a valid build through refusals and reports bad options", async () => {
+      const prior = await load();
+      for (const bad of ["not xml", "<Other/>", xml.replace('treeVersion="1_0"', 'treeVersion="9_9"')]) {
+        assert(!(await w.send({ cmd: "load", xml: bad })).ok);
+        assert.equal((await advise(prior)).buildToken, prior.adviceMeta.buildToken);
+        await request("compare_item", { rawText: TEST_RING });
+      }
+      const args = {
+        level: "89",
+        focusSkills: [1, -1, 1.5, null, "1"],
+        conditions: { conditionLeeching: null, conditionFullLife: "yes" },
+      };
+      const tolerant = await load(args);
+      for (const reply of [tolerant.adviceMeta, await advise(tolerant)]) {
+        assert.equal(reply.characterLevel, prior.adviceMeta.characterLevel);
+        assert.deepEqual(reply.rejectedFocusSkills, args.focusSkills.slice(1));
+        assert.deepEqual(reply.rejectedConditions, ["conditionFullLife", "conditionLeeching", "level"]);
+      }
+      const short = syntheticBuildXml({
+        nodes: SYNTHETIC_NODES.slice(0, 8),
+        intOverride: SYNTHETIC_NODES.slice(2, 8).join(","),
+      });
+      const attribute = (value) =>
+        load({ xml: short, passiveDelta: { added: [40783], attributes: { 40783: value } } });
+      const chosen = await attribute("Str");
+      assert.equal(chosen.calc.strength, (await attribute("Strength")).calc.strength);
+      assert(!chosen.adviceMeta.unknownAttributeNodes.length);
+      assert((await attribute("unknown")).adviceMeta.rejectedConditions.includes("passiveDelta.attributes.40783"));
     });
     await check("cli: engine 6 rejects another process's first build token", async () => {
       const second = spawnWorkerInteractive(cli, runtime);

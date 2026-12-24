@@ -554,14 +554,7 @@ function __woex_ping()
 	})
 end
 
-function __woex_load_build(reqJson)
-	local req, _, decErr = dkjson.decode(reqJson)
-	if not req or decErr then
-		return dkjson.encode({ ok = false, error = "invalid load request JSON: " .. tostring(decErr) })
-	end
-	if type(req.xml) ~= "string" or req.xml == "" then
-		return dkjson.encode({ ok = false, error = "missing PoB2 XML payload" })
-	end
+local function load_build(req)
 	if launch then
 		launch.promptMsg = nil
 	end
@@ -569,11 +562,6 @@ function __woex_load_build(reqJson)
 		_G.__woex_advisor.begin_load()
 	end
 	local ok, err = pcall(function()
-		for version in req.xml:gmatch('<Spec%s+[^>]-treeVersion%s*=%s*["\']([^"\']+)') do
-			if not treeVersions[version] then
-				error("PoB2 " .. tostring(launch.versionNumber) .. " does not know tree version " .. version .. ". Update PoB2.", 0)
-			end
-		end
 		launch.main:SetMode("BUILD", false, "WayOfExile", req.xml, true)
 		runCallback("OnFrame")
 		if launch and launch.promptMsg then
@@ -664,7 +652,7 @@ function __woex_load_build(reqJson)
 		if _G.__woex_advisor and _G.__woex_advisor.reset_cache then
 			_G.__woex_advisor.reset_cache()
 		end
-		return dkjson.encode({ ok = false, error = tostring(err) })
+		return nil, tostring(err)
 	end
 	if _G.__woex_advisor and _G.__woex_advisor.mark_loaded then
 		_G.__woex_advisor.mark_loaded(req.buildToken)
@@ -701,6 +689,44 @@ function __woex_load_build(reqJson)
 		calc = woex_build_summary(b, req.source),
 		adviceMeta = meta,
 	})
+end
+
+local lastGoodLoad
+
+function __woex_load_build(reqJson)
+	local function refuse(reason)
+		return dkjson.encode({ ok = false, error = tostring(reason) })
+	end
+	local req, _, err = dkjson.decode(reqJson)
+	if not req or err then return refuse(err or "Invalid load request") end
+	if type(req.xml) ~= "string" or req.xml == "" then return refuse("Missing PoB2 XML payload") end
+	local parsed, doc, parseErr = pcall(common.xml.ParseXML, req.xml)
+	if not parsed or parseErr or not doc or not doc[1] or doc[1].elem ~= "PathOfBuilding2" then
+		return refuse(parseErr or "Expected a PathOfBuilding2 XML document")
+	end
+	for _, tree in ipairs(doc[1]) do
+		if type(tree) == "table" and tree.elem == "Tree" then
+			for _, spec in ipairs(tree) do
+				local version = type(spec) == "table" and spec.elem == "Spec" and spec.attrib.treeVersion
+				if version and not treeVersions[version] then
+					return refuse("PoB2 " .. tostring(launch.versionNumber) .. " does not know tree version " .. version .. ". Update PoB2.")
+				end
+			end
+		end
+	end
+	local ok, reply, reason = pcall(load_build, req)
+	if ok and reply then
+		lastGoodLoad = req
+		return reply
+	end
+	if lastGoodLoad then
+		local restored, result = pcall(load_build, lastGoodLoad)
+		if not restored or not result then
+			lastGoodLoad = nil
+			return refuse("Load failed and PoB2 could not restore the previous build")
+		end
+	end
+	return refuse(reason or reply)
 end
 
 local function woex_slot_is_shown(slot)

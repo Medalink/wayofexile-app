@@ -2,90 +2,15 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { findHostPobRuntime, spawnWorkerInteractive, syntheticBuildXml, baseItemsXml } from "./pob-advisor.mjs";
+import { findHostPobRuntime, spawnWorkerInteractive, proofBuilds, gem } from "./pob-advisor.mjs";
 
-const sections = ["passives", "refunds", "swaps", "anoints", "runes", "supports"];
+const sections = ["passives", "refunds", "swaps", "runes", "anoints", "supports"];
 const attr = (tag, key) => tag.match(new RegExp(" " + key + '="([^"]*)"'))?.[1];
 const setAttr = (tag, key, value) =>
   tag
     .replace(new RegExp(" " + key + '="[^"]*"'), "")
     .replace(/^<\w+/, (head) => head + " " + key + '="' + value + '"');
 const ids = (list) => (list || "").split(",").filter(Boolean).map(Number);
-const gem = (id, name, level = 1) =>
-  '<Gem gemId="Metadata/Items/Gems/SkillGem' +
-  id +
-  '" variantId="' +
-  id +
-  '" nameSpec="' +
-  name +
-  '" level="' +
-  level +
-  '" quality="0" enabled="true" count="1"/>';
-
-export function proofBuilds() {
-  const staff = (weapon, mods, swap = false) =>
-    baseItemsXml({
-      amuletExtras: "Implicits: 0\n" + mods,
-      extraItems: swap
-        ? '<Item id="5">\nRarity: RARE\nPractice Bow\nGemini Bow\nSockets: S\nRune: Iron Rune\nImplicits: 0\n</Item>'
-        : "",
-      extraSlots: swap ? '<Slot name="Weapon 1 Swap" itemId="5"/>' : "",
-    }).replace("Attuned Wand", weapon);
-  const caster = {
-    level: 90,
-    className: "Sorceress",
-    classId: 7,
-    mainSkill: gem("Spark", "Spark", 20) + gem("ControlledDestructionSupport", "Controlled Destruction"),
-    itemsXml: staff("Attuned Wand", "+160 to Intelligence\n+30 to Dexterity\n+30 to Strength"),
-  };
-  const ws1Nodes = [33053, 17726, 11826];
-  const ws2Nodes = [61312, 21280, 28050, 63888, 35901];
-  const dex = [1140, 15507, 48401, 10909, 16489, 48568, 26786, 42250, 16484, 18923, 24922, 34201];
-  return {
-    melee: syntheticBuildXml({
-      level: 88,
-      className: "Warrior",
-      classId: 6,
-      nodes: [
-        47175, 3936, 13397, 1207, 38323, 6015, 35426, 48631, 22616, 51052, 22558, 20547, 33340, 51267, 11886,
-        34412, 25915, 8916, 14654, 58295, 47263,
-      ],
-      strOverride: "13397,1207,38323,6015,35426,48631,22616,51052,22558,14654,58295,47263",
-      intOverride: "",
-      mainSkill: gem("Sunder", "Sunder", 20) + gem("BrutalitySupport", "Brutality I"),
-      itemsXml: staff("Felled Greatclub", "+160 to Strength\n+50 to Dexterity\n+50 to Intelligence"),
-    }),
-    caster: syntheticBuildXml(caster),
-    minion: syntheticBuildXml({
-      ...caster,
-      className: "Witch",
-      classId: 1,
-      mainSkill: gem("SkeletalArsonist", "Skeletal Arsonist", 18) + gem("MultishotSupportTwo", "Multishot II"),
-      itemsXml: staff("Attuned Wand", "+160 to Intelligence\n+40 to Dexterity\n+40 to Strength\n+200 to Spirit"),
-    }),
-    dual: syntheticBuildXml({
-      level: 89,
-      className: "Huntress",
-      classId: 8,
-      nodes: [50459, 13828, ...dex, 46402, 50342, 5227, 30905, 64140, 3985, ...ws1Nodes, ...ws2Nodes],
-      ws1Nodes,
-      ws2Nodes,
-      dexOverride: dex.join(","),
-      intOverride: "",
-      mainSkill: gem("LightningSpear", "Lightning Spear", 20) + gem("MultishotSupportTwo", "Multishot II"),
-      extraSkills:
-        '<Skill enabled="true" slot="Weapon 1 Swap" set1="false" set2="true" mainActiveSkill="1">' +
-        gem("LightningArrow", "Lightning Arrow", 20) +
-        "</Skill>",
-      itemsXml: staff(
-        "Grand Spear",
-        "+90 to Dexterity\n+50 to Strength\n+50 to Intelligence\n+200 to Evasion Rating",
-        true,
-      ),
-    }).replace('<Skill enabled="true"', '<Skill set1="true" set2="false" enabled="true"'),
-  };
-}
-
 function activePart(xml, container, child, indexKey, change) {
   const id = attr(xml.match(new RegExp("<" + container + " [^>]*>"))?.[0] || "", indexKey) || "1";
   let index = 0,
@@ -165,13 +90,15 @@ function applyRow(xml, focus, row) {
     assert(edited, "missing equipped item");
     return copy;
   }
-  return activePart(xml, "Tree", "Spec", "activeSpec", (part) =>
-    part.replace(/<(Spec|WeaponSet\d)\b[^>]*>/g, (tag, name) => {
+  return activePart(xml, "Tree", "Spec", "activeSpec", (part) => {
+    if (row.weaponSet && !part.includes("<WeaponSet" + row.weaponSet + " "))
+      part = part.replace("</Spec>", "<WeaponSet" + row.weaponSet + ' nodes=""/></Spec>');
+    return part.replace(/<(Spec|WeaponSet\d)\b[^>]*>/g, (tag, name) => {
       const keep = ids(attr(tag, "nodes")).filter((id) => !row.removeNodes.includes(id));
-      if (name === "Spec") keep.push(...row.addNodes);
+      if (name === "Spec" || name === "WeaponSet" + row.weaponSet) keep.push(...row.addNodes);
       return setAttr(tag, "nodes", keep);
-    }),
-  );
+    });
+  });
 }
 const pct = (a, b) => (a > 0 ? 100 * (b / a - 1) : 0);
 
@@ -184,7 +111,7 @@ function problems(before, after, row, primary, build, tree) {
   const expected = { ...old.allocatedNodes };
   const adds = row.kind === "passives" || row.kind === "swaps" ? row.addNodes : [];
   for (const id of row.removeNodes) delete expected[id];
-  for (const id of adds) expected[id] = 0;
+  for (const id of adds) expected[id] = row.weaponSet || 0;
   if (next.allocatedNodes && JSON.stringify(expected) !== JSON.stringify(next.allocatedNodes))
     errors.push("allocation");
   const p = old.points,
@@ -203,6 +130,13 @@ function problems(before, after, row, primary, build, tree) {
       q.secondaryAscendancyUsed - p.secondaryAscendancyUsed ||
     (row.needsPoints || 0) !== Math.max(0, normal - Math.max(0, p.available)) ||
     q.weaponSetAvailable - p.weaponSetAvailable !== max(p) - max(q) ||
+    [p, q].some((counts) =>
+      modes.some(
+        (key, i) =>
+          counts["weaponSet" + (i + 1) + "Free"] !==
+          (i >= counts.weaponSetCount ? 0 : Math.max(0, counts.weaponSetAvailable + max(counts) - counts[key])),
+      ),
+    ) ||
     (next.allocatedNodes &&
       modes.some((key, i) => q[key] !== Object.values(expected).filter((n) => n === i + 1).length))
   )
@@ -221,7 +155,10 @@ function problems(before, after, row, primary, build, tree) {
     errors.push("reservation");
   if (
     next.warnings?.some(
-      (w) => !old.warnings.includes(w) && !(row.needsPoints && /too many passive points/.test(w)),
+      (w) =>
+        !old.warnings.includes(w) &&
+        !/^You have \d+ Weapon set \d+ passives available$/.test(w) &&
+        !(row.needsPoints && /too many passive points/.test(w)),
     )
   )
     errors.push("warning");
@@ -230,8 +167,9 @@ function problems(before, after, row, primary, build, tree) {
   if (["Mana Burst", "Mana Flare", "Fiery Death"].includes(row.title)) errors.push("trigger");
   if (row.title === "Inexorable Critical") errors.push("timer");
   if (primary) {
-    const metrics = { fullDps: row.dpsPct, ehp: row.ehpPct };
-    for (const [name, val] of Object.entries(row.maxHit))
+    const natural = row.original ?? row;
+    const metrics = { fullDps: natural.dpsPct, ehp: natural.ehpPct };
+    for (const [name, val] of Object.entries(natural.maxHit))
       metrics[(name === "physical" ? "phys" : name) + "MaxHit"] = val;
     for (const [stat, claimed] of Object.entries(metrics)) {
       const change = pct(a[stat], b[stat]);
@@ -246,6 +184,209 @@ async function send(w, req) {
   const reply = await w.send(req);
   if (!reply.ok) throw Error(reply.error || req.cmd);
   return reply;
+}
+
+function withOption(xml, id, value) {
+  const input =
+    '<Input name="' + id + '" ' + (typeof value === "boolean" ? "boolean" : "number") + '="' + value + '"/>';
+  if (!xml.includes("<Config "))
+    return xml.replace(
+      "</PathOfBuilding2>",
+      '<Config activeConfigSet="1"><ConfigSet id="1">' + input + "</ConfigSet></Config></PathOfBuilding2>",
+    );
+  return activePart(xml, "Config", "ConfigSet", "activeConfigSet", (part) =>
+    part
+      .replace(/<Input\b[^>]*\/>/g, (tag) => (attr(tag, "name") === id ? "" : tag))
+      .replace("</ConfigSet>", input + "</ConfigSet>"),
+  );
+}
+
+function adjacent(tree, nodes) {
+  const out = new Set();
+  for (const [id, n] of Object.entries(tree))
+    for (const edge of n.connections || []) {
+      if (nodes.has(+edge.id)) out.add(+id);
+      if (nodes.has(+id)) out.add(+edge.id);
+    }
+  return [...out].filter((i) => !nodes.has(i) && tree[i] && !tree[i].ascendancyName);
+}
+
+function measured(before, after, weakest) {
+  const hit = weakest === "physical" ? "physMaxHit" : weakest + "MaxHit";
+  return {
+    dpsPct: pct(before.fullDps, after.fullDps),
+    ehpPct: pct(before.ehp, after.ehp),
+    maxHit: { [weakest]: pct(before[hit], after[hit]) },
+  };
+}
+
+async function optionGains(worker, base, xml, focus, row, id, values, weakest) {
+  const gains = [];
+  for (const value of values) {
+    const copy = withOption(xml, id, value);
+    const before = await send(worker, { ...base.args, xml: copy });
+    const after = await send(worker, { ...base.args, xml: applyRow(copy, focus, row) });
+    gains.push(measured(before.calc, after.calc, weakest));
+  }
+  return gains;
+}
+
+async function checkMissed({
+  worker,
+  build,
+  bases,
+  tree,
+  xml,
+  focus,
+  section,
+  raw,
+  main,
+  weakest,
+  gain,
+  score,
+  full,
+}) {
+  const issues = [];
+  const [base] = bases;
+  const old = base.before.adviceMeta;
+  if (section === "passives") {
+    const shared = new Set(
+      Object.entries(old.allocatedNodes)
+        .filter(([, m]) => m === 0)
+        .map(([id]) => +id),
+    );
+    const candidates = adjacent(tree, shared).filter(
+      (id) =>
+        !(id in old.allocatedNodes) &&
+        tree[id].stats?.length &&
+        !tree[id].isKeystone &&
+        !tree[id].isJewelSocket &&
+        tree[id].stats.every((s) =>
+          /^(\+?\d+%? (increased|to) (maximum |Melee |Spell |Minion |Projectile |Physical |Attack |Elemental |Fire |Cold |Lightning )*(Damage|Life|Armour|Evasion Rating|Energy Shield|Cast Speed|Attack Speed|Speed|Intelligence|Dexterity|Strength)|Minions deal \d+% increased Damage)$/i.test(
+            s,
+          ),
+        ) &&
+        !main.some((r) => r.addNodes.length === 1 && r.addNodes.includes(id) && !r.weaponSet),
+    );
+    const seed = build.length * 173;
+    const sample = candidates
+      .sort((a, b) => ((a * 48271 + seed) % 65537) - ((b * 48271 + seed) % 65537))
+      .slice(0, full ? 10 : 2);
+    const trials = sample.map((id) => ({ addNodes: [id], weaponSet: 0 }));
+    if (!trials.length) {
+      const twoSteps = [];
+      for (const id of adjacent(tree, shared).filter(
+        (i) =>
+          !(i in old.allocatedNodes) &&
+          !tree[i].isJewelSocket &&
+          !tree[i].isKeystone &&
+          tree[i].stats?.length &&
+          tree[i].stats.every((s) => /^\d+% increased [a-z ]+$/i.test(s)),
+      )) {
+        for (const last of adjacent(tree, new Set([id]))) {
+          if (
+            last in old.allocatedNodes ||
+            !tree[last].stats?.length ||
+            tree[last].isNotable ||
+            !tree[last].stats.every((s) => /^\d+% increased [a-z ]+$/i.test(s))
+          )
+            continue;
+          if (
+            !raw.some(
+              (row) => row.addNodes.length === 2 && row.addNodes.includes(last) && row.addNodes.includes(id),
+            )
+          )
+            twoSteps.push({ addNodes: [id, last], weaponSet: 0 });
+        }
+      }
+      trials.push(
+        ...twoSteps
+          .sort((a, b) => ((a.addNodes[1] * 48271 + seed) % 65537) - ((b.addNodes[1] * 48271 + seed) % 65537))
+          .slice(0, 2),
+      );
+    }
+    if (build === "dual") {
+      const modes = old.allocatedNodes,
+        set = base.args.weaponSet;
+      const roots = new Set(
+        Object.keys(modes)
+          .filter((id) => !modes[id] || modes[id] === set)
+          .map(Number),
+      );
+      if (set === 1 && !main.some((r) => r.weaponSet === 1 && r.points === 0 && r.addNodes.includes(35987)))
+        issues.push(["0 missing free Blur"]);
+      const neighbors = adjacent(tree, roots).filter((id) => !(id in modes));
+      for (const target of [35987, 56651, 38895]) {
+        const first = neighbors.includes(target)
+          ? target
+          : neighbors.find((i) => adjacent(tree, new Set([i])).includes(target));
+        if (first && !main.some((r) => r.weaponSet === set && r.addNodes.includes(target)))
+          trials.push({ addNodes: first === target ? [target] : [first, target], weaponSet: set });
+      }
+    }
+    for (const trial of trials) {
+      const row = { kind: section, removeNodes: [], ...trial };
+      const changed = applyRow(xml, focus, row);
+      const after = await send(worker, { ...base.args, xml: changed });
+      const points = after.adviceMeta.points.used - old.points.used;
+      const actual = { ...row, ...measured(base.before.calc, after.calc, weakest), points, needsPoints: 0 };
+      if (
+        points > old.points.available ||
+        gain(actual) <= 0 ||
+        problems(base.before, after, actual, false, build, tree).length
+      )
+        continue;
+      let legal = true;
+      for (const other of bases.slice(1)) {
+        const edited = await send(worker, { ...other.args, xml: changed });
+        if (problems(other.before, edited, actual, false, build, tree).length) legal = false;
+      }
+      if (!legal) continue;
+      const fifth = main.filter((r) => !r.needsPoints && gain(r) > 0)[4];
+      if (!fifth || score(actual) > score(fifth) + 0.001 || (row.weaponSet && points === 0))
+        issues.push([
+          row.weaponSet ? "0 missing free weapon-set path" : "3 missing affordable node",
+          row.addNodes,
+          points,
+          gain(actual).toFixed(2),
+        ]);
+    }
+    console.log(build, "unlisted changes checked", trials.length);
+  }
+  const cases = [];
+  if (build === "melee" && section === "passives")
+    cases.push([45363, "conditionEnemyHeavyStunned", [false, true]]);
+  if (build === "melee" && section === "anoints") {
+    const replacement = main.find(
+      (row) => row.replaces === "Bloodthirsty" && row.checkedOptions?.some((o) => o.id === "conditionLeeching"),
+    );
+    if (!replacement) issues.push(["1 missing measured replacement"]);
+    else cases.push([replacement.title, "conditionLeeching", [false, true]]);
+  }
+  if (build === "caster" && section === "anoints") cases.push([44293, "conditionFullLife", [false, true]]);
+  if (build === "dual" && section === "supports") cases.push(["Close Combat II", "enemyDistance", [5, 80]]);
+  for (const [key, id, values] of cases) {
+    const row = raw.find((r) =>
+      typeof key === "number" ? r.addNodes.includes(key) && r.title.includes(tree[key].name) : r.title === key,
+    );
+    if (!row) {
+      issues.push(["missing condition example", key]);
+      continue;
+    }
+    const gs = await optionGains(worker, base, xml, focus, row, id, values, weakest);
+    const low = Math.min(...gs.map(gain));
+    console.log(
+      build,
+      row.title,
+      id,
+      gs.map((g) => gain(g).toFixed(2)),
+    );
+    if (id === "enemyDistance") {
+      if (!row.conditional || Math.abs(gs[0].dpsPct - gs[1].dpsPct) < 0.1) issues.push(["2 distance", key]);
+    } else if (low > 0.01 && (row.conditional || Math.abs(low - gain(row)) > 0.15))
+      issues.push(["1 hidden guaranteed gain", key, low.toFixed(2)]);
+  }
+  return issues;
 }
 
 function sample(rows, full, seed) {
@@ -267,11 +408,13 @@ async function sectionRows(advice, buildToken, section) {
     cursor = 0,
     weakest,
     chunks = 0,
+    firstRows,
     longest = 0;
   const start = performance.now();
   do {
     const t = performance.now();
     const { advice: chunk } = await send(advice, { cmd: "advise", section, buildToken, cursor });
+    if (firstRows == null && chunk.rows.length) firstRows = Math.round(performance.now() - start);
     calcs += chunk.calcs;
     chunks++;
     longest = Math.max(longest, performance.now() - t);
@@ -280,7 +423,7 @@ async function sectionRows(advice, buildToken, section) {
     cursor = chunk.done ? null : chunk.nextCursor;
   } while (cursor != null);
   const ms = Math.round(performance.now() - start);
-  return { raw, weakest, ms, chunks, longest, calcs };
+  return { raw, weakest, ms, chunks, longest, calcs, firstRows };
 }
 
 function compareRows(fast, slow) {
@@ -303,7 +446,19 @@ function compareRows(fast, slow) {
   return different;
 }
 
-async function verifyBuild({ cli, runtime, xml, build, full, focusSkills, slow, timeOnly, parity, weaponSet }) {
+async function verifyBuild({
+  cli,
+  runtime,
+  xml,
+  build,
+  full,
+  focusSkills,
+  slow,
+  timeOnly,
+  parity,
+  weaponSet,
+  sectionFilter,
+}) {
   const advice = spawnWorkerInteractive(cli, runtime);
   const workers = Array.from({ length: timeOnly ? 0 : build === "snapshot" && full ? 3 : 1 }, () =>
     spawnWorkerInteractive(cli, runtime),
@@ -326,6 +481,7 @@ async function verifyBuild({ cli, runtime, xml, build, full, focusSkills, slow, 
     const results = new Map();
     if (weaponSet) assert.equal(load.calc.weaponSet, weaponSet);
     const { buildToken, focusSkills: focus, treeVersion } = load.adviceMeta;
+    if (build === "snapshot") console.log(load.adviceMeta.points);
     const tree = JSON.parse(
       fs.readFileSync(path.join(runtime, "TreeData", treeVersion, "tree.json"), "utf8"),
     ).nodes;
@@ -360,9 +516,18 @@ async function verifyBuild({ cli, runtime, xml, build, full, focusSkills, slow, 
       focus,
       bases.map(({ before: b }) => [b.calc.weaponSet, b.adviceMeta.points.used, b.calc.fullDps, b.calc.dexterity]),
     );
-    for (const section of sections) {
-      const { raw, weakest, ms, chunks, longest, calcs } = await sectionRows(advice, buildToken, section);
+    const requested = sections.filter((name) => !sectionFilter || sectionFilter.includes(name));
+    assert(requested.length, "no sections selected");
+    let firstPage = 0;
+    const altBases = new Map();
+    let prefetched;
+    for (const [index, section] of requested.entries()) {
+      const { raw, weakest, ms, chunks, longest, calcs, firstRows } =
+        prefetched ?? (await sectionRows(advice, buildToken, section));
       if (parity) results.set(section, raw);
+      firstPage += ms;
+      if (section === "passives") console.log(build, "first passive rows", firstRows, "ms");
+      if (!sectionFilter && section === "runes") console.log(build, "first page", firstPage, "ms");
       const gain = (row) => row.dpsPct + 0.5 * (row.ehpPct + (row.maxHit[weakest] || 0));
       const score = (row) => gain(row) / Math.max(1, row.points);
       const ranked = raw
@@ -373,6 +538,7 @@ async function verifyBuild({ cli, runtime, xml, build, full, focusSkills, slow, 
         )
         .sort(
           (a, b) =>
+            a.needsPoints - b.needsPoints ||
             score(b) - score(a) ||
             gain(b) - gain(a) ||
             a.points - b.points ||
@@ -382,13 +548,28 @@ async function verifyBuild({ cli, runtime, xml, build, full, focusSkills, slow, 
       const main = ranked.filter((r) => !r.conditional && !r.assumes.length);
       const conditional = !main.length && section === "anoints";
       const listed = conditional ? ranked.slice(0, 5) : main;
-      if (build === "snapshot")
+      if (build === "snapshot") {
+        const seen = new Set();
+        const display = listed
+          .filter((r) => section === "refunds" || (gain(r) > 0 && !r.immunityLost.length))
+          .filter((row) => {
+            const keys =
+              section === "refunds"
+                ? row.removeNodes
+                : section === "runes"
+                  ? [row.id.replace(/:(Perfect |Lesser |Greater )/, ":")]
+                  : [row.id];
+            if (keys.some((k) => seen.has(k))) return false;
+            keys.forEach((k) => seen.add(k));
+            return true;
+          });
         console.log(
+          "shown",
+          display.length,
           load.adviceMeta.focusNames,
           weakest,
           JSON.stringify(
-            listed
-              .filter((r) => section === "refunds" || (gain(r) > 0 && !r.immunityLost.length))
+            display
               .slice(0, 5)
               .map((r) => [
                 r.title,
@@ -400,11 +581,32 @@ async function verifyBuild({ cli, runtime, xml, build, full, focusSkills, slow, 
                 r.ehpPct.toFixed(2),
                 r.maxHit[weakest]?.toFixed(2),
                 r.id,
-                r.assumes,
+                r.assumes.map((a) => a.text || a),
               ]),
           ),
         );
+      }
       const chosen = timeOnly ? [] : sample(listed, full, 73 + sections.indexOf(section));
+      const missed =
+        verifier && build !== "snapshot"
+          ? await checkMissed({
+              worker: verifier,
+              build,
+              bases,
+              tree,
+              xml: baseXml,
+              focus,
+              section,
+              raw,
+              main,
+              weakest,
+              gain,
+              score,
+              full,
+            })
+          : [];
+      failed += missed.length;
+      if (missed.length) console.error(build, section, "missed", JSON.stringify(missed));
       const failures = [];
       const counts = {};
       const pendingRows = [...chosen];
@@ -419,13 +621,55 @@ async function verifyBuild({ cli, runtime, xml, build, full, focusSkills, slow, 
             for (const problem of problems(before, after, row, args.weaponSet === sets[0], build, tree))
               errors.add(problem);
           }
+          if (full && conditional) {
+            for (const option of row.assumes.filter((o) => o.kind === "bool")) {
+              const states = await optionGains(
+                worker,
+                bases[0],
+                baseXml,
+                focus,
+                row,
+                option.id,
+                [false, true],
+                weakest,
+              );
+              if (Math.abs(gain(states[Number(option.value)]) - gain(row)) > 0.15) errors.add("stated condition");
+              console.log(
+                build,
+                row.id,
+                option.id,
+                "off/on",
+                states.map((g) => gain(g).toFixed(2)),
+              );
+            }
+          }
+          if (full && row.checkedOptions?.length) {
+            const results = [gain(row.original ?? row)];
+            const tests = row.checkedOptions.map((o) => [o]);
+            if (tests.length > 1) tests.push(row.checkedOptions);
+            for (const options of tests) {
+              const trial = options.reduce((doc, option) => withOption(doc, option.id, !option.value), baseXml);
+              const { args } = bases[0];
+              const key = options.map((o) => o.id).join(",");
+              if (!altBases.has(key)) altBases.set(key, send(worker, { ...args, xml: trial }));
+              const baseline = await altBases.get(key);
+              const after = await send(worker, { ...args, xml: applyRow(trial, focus, row) });
+              results.push(gain(measured(baseline.calc, after.calc, weakest)));
+            }
+            if (Math.abs(Math.min(...results) - gain(row)) > 0.15)
+              errors.add("condition=" + results.map((n) => n.toFixed(2)).join("/"));
+          }
           if (errors.size) {
             failures.push([row.id, row.title, ...errors]);
             for (const e of errors) counts[e.split("=")[0]] = (counts[e.split("=")[0]] || 0) + 1;
           }
         }
       }
-      await Promise.all(workers.map(verifyRows));
+      const next = requested[index + 1];
+      [prefetched] = await Promise.all([
+        next && !full && !timeOnly && build !== "snapshot" ? sectionRows(advice, buildToken, next) : undefined,
+        ...workers.map(verifyRows),
+      ]);
       failed += failures.length;
       console.log(
         build,
@@ -464,7 +708,18 @@ async function verifyBuild({ cli, runtime, xml, build, full, focusSkills, slow, 
   return failed;
 }
 
-export async function adviceProof({ cli, file, full, focusSkills, slow, timeOnly, parity, only, weaponSet }) {
+export async function adviceProof({
+  cli,
+  file,
+  full,
+  focusSkills,
+  slow,
+  timeOnly,
+  parity,
+  only,
+  weaponSet,
+  sectionFilter,
+}) {
   const runtime = findHostPobRuntime();
   if (!runtime) return console.log("skip advice proof (PoB2 unavailable)");
   const builds = file ? { snapshot: fs.readFileSync(file, "utf8") } : proofBuilds();
@@ -486,13 +741,18 @@ export async function adviceProof({ cli, file, full, focusSkills, slow, timeOnly
         timeOnly,
         parity,
         weaponSet,
+        sectionFilter,
       });
     }
     return failed;
   }
   const failures = await Promise.all([lane(), lane()]);
   console.log("advice proof", Math.round(performance.now() - start) + "ms");
-  assert.equal(failures.reduce((sum, count) => sum + count, 0), 0, "rows that did not hold");
+  assert.equal(
+    failures.reduce((sum, count) => sum + count, 0),
+    0,
+    "rows that did not hold",
+  );
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
@@ -508,5 +768,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     slow: args.includes("--slow"),
     timeOnly: args.includes("--time-only"),
     only: option("--only"),
+    sectionFilter: option("--sections")?.split(","),
   });
 }
