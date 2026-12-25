@@ -8,7 +8,8 @@ use wayofexile_core::game_data::GameDataView;
 use wayofexile_core::grader;
 use wayofexile_core::model::{
     AppSnapshot, BuildSummary, DiscoveredPaths, ItemGrade, LootFilterReport, OverlayConfig,
-    PobCalcOptions, PobEngineStatus, PobItemImpact, SettingsPatch, UpdaterStatus,
+    PobCalcOptions, PobEngineStatus, PobItemImpact, SettingsPatch, SnapshotHistoryItem,
+    UpdaterStatus,
 };
 use wayofexile_core::upload::{UploadStatusView, WebsiteCharactersView, validate_server};
 use wayofexile_core::{GameData, Workspace};
@@ -839,6 +840,39 @@ pub fn unlink_poeninja_character(
     state: State<'_, Workspace>,
 ) -> Result<AppSnapshot, String> {
     finish_context_change(&app, state.unlink_poeninja_character())
+}
+
+#[tauri::command(async)]
+pub fn set_page_link(
+    app: AppHandle,
+    state: State<'_, Workspace>,
+    url: Option<String>,
+) -> Result<AppSnapshot, String> {
+    publish_after(&app, state.set_page_link(url.as_deref()))
+}
+
+#[tauri::command(async)]
+pub fn snapshot_history(
+    state: State<'_, Workspace>,
+    character: Option<String>,
+) -> Result<Vec<SnapshotHistoryItem>, String> {
+    state.snapshot_history(character.as_deref()).map_err(text)
+}
+
+#[tauri::command(async)]
+pub fn open_character_page(state: State<'_, Workspace>) -> Result<(), String> {
+    crate::page::open(
+        state.character_page().map_err(text)?,
+        "No web page is saved for this character.",
+    )
+}
+
+#[tauri::command(async)]
+pub fn open_friend_page(state: State<'_, Workspace>, friend_id: String) -> Result<(), String> {
+    crate::page::open(
+        state.friend_page(&friend_id).map_err(text)?,
+        "No web page is saved for this friend.",
+    )
 }
 
 #[tauri::command(async)]

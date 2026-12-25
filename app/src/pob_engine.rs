@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
@@ -15,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
 use wayofexile_core::advice::{AdviceLoadMeta, AdviceLoadOptions, AdviceResponse, AdviceSection};
 use wayofexile_core::model::{
-    PobCalcOptions, PobCalcSummary, PobEngineStatus, PobItemImpact, SettingsPatch,
+    ActivePobXml, PobCalcOptions, PobCalcSummary, PobEngineStatus, PobItemImpact, SettingsPatch,
 };
 use wayofexile_core::pob_calc::WorkerResponse;
 use wayofexile_core::pob_calc::normalize_boss_mode;
@@ -496,6 +497,7 @@ fn status_from_workspace(app: &AppHandle) -> PobEngineStatus {
         has_snapshot_xml: active_xml.is_some(),
         source: active_xml.map(|(source, _)| source),
         error,
+        calculating: cache.calculating,
         calc,
     }
 }
@@ -624,6 +626,10 @@ pub fn restore_equipment(
             cache.last_summary = Some(saved.summary.clone());
         }
     }
+    let workspace = app.state::<Workspace>();
+    if let Ok(char_key) = workspace.active_character_key() {
+        drop(workspace.attach_history_calc(&char_key, xml, &saved.options, &saved.summary));
+    }
     emit_status(app, &status_from_workspace(app));
     true
 }
@@ -734,11 +740,11 @@ fn ensure_loaded_locked(
     app: &AppHandle,
     io_slot: &mut Option<WorkerHandle>,
     runtime_dir: &Path,
-    source: &str,
-    xml: &str,
+    active: &ActivePobXml,
     options: &PobCalcOptions,
     expected_gen: u64,
 ) -> Result<(String, Option<PobCalcSummary>), String> {
+    let (source, xml) = (active.source.as_str(), active.xml.as_str());
     let engine = app.state::<PobEngine>();
     if engine.shutting_down.load(Ordering::Acquire) {
         return Err("PoB2 calculation superseded".to_owned());
@@ -842,6 +848,25 @@ fn ensure_loaded_locked(
     }
     let version = resp.runtime_version.unwrap_or_default();
     let calc = resp.calc;
+    if source == "character" {
+        let history_result = if advice.is_none() {
+            calc.clone().map(|summary| (options.clone(), summary))
+        } else {
+            resp.advice_meta
+                .as_ref()
+                .and_then(|meta| meta.plain_summary.as_deref())
+                .filter(|_| equipment.needs_summary)
+                .map(|plain| {
+                    (
+                        equipment.options.clone(),
+                        wayofexile_core::pob_calc::sanitize_summary(plain.clone()),
+                    )
+                })
+        };
+        if let Some((used, summary)) = history_result {
+            keep_in_history(app, runtime_dir, active, &used, &summary);
+        }
+    }
     let mut cache = engine.cache.lock().unwrap_or_else(PoisonError::into_inner);
     if cache.generation != expected_gen || engine.shutting_down.load(Ordering::Acquire) {
         return Err("PoB2 calculation superseded".to_owned());
@@ -871,13 +896,130 @@ fn ensure_loaded_locked(
     Ok((version, calc))
 }
 
+fn keep_in_history(
+    app: &AppHandle,
+    runtime_dir: &Path,
+    active: &ActivePobXml,
+    used: &PobCalcOptions,
+    summary: &PobCalcSummary,
+) {
+    let workspace = app.state::<Workspace>();
+    if used.is_default() {
+        drop(workspace.attach_history_calc(&active.char_key, &active.xml, used, summary));
+    } else if workspace.history_needs_numbers(&active.char_key, &active.xml) {
+        calculate_defaults_for_history(app, runtime_dir.to_path_buf(), active.clone());
+    }
+}
+
+static DEFAULTS_TRIED: Mutex<BTreeSet<(String, String)>> = Mutex::new(BTreeSet::new());
+
+fn first_defaults_try(active: &ActivePobXml) -> bool {
+    DEFAULTS_TRIED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert((
+            active.char_key.clone(),
+            wayofexile_core::upload::payload_hash(&active.xml),
+        ))
+}
+
+fn calculate_defaults_for_history(app: &AppHandle, runtime_dir: PathBuf, active: ActivePobXml) {
+    let handle = app.clone();
+    let _ = thread::Builder::new()
+        .name("pob-history-calc".to_owned())
+        .spawn(move || {
+            let engine = handle.state::<PobEngine>();
+            let mut io_slot = engine.lock_io();
+            let workspace = handle.state::<Workspace>();
+            let advice_active = engine
+                .cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .advice_options
+                .is_some();
+            if engine.shutting_down.load(Ordering::Acquire)
+                || advice_active
+                || !workspace.history_needs_numbers(&active.char_key, &active.xml)
+                || !first_defaults_try(&active)
+            {
+                return;
+            }
+            if io_slot
+                .as_ref()
+                .is_some_and(|handle| handle.runtime_dir != runtime_dir)
+                && let Some(old) = io_slot.take()
+            {
+                old.shutdown(true);
+            }
+            if io_slot.is_none() {
+                match WorkerHandle::spawn(&runtime_dir) {
+                    Ok(worker) => *io_slot = Some(worker.stop_when_idle(&handle)),
+                    Err(_) => return,
+                }
+            }
+            let Some(worker) = io_slot.as_mut() else {
+                return;
+            };
+            let defaults = PobCalcOptions::default();
+            let req = serde_json::json!({
+                "cmd": "load",
+                "xml": active.xml,
+                "source": active.source,
+                "weaponSet": defaults.weapon_set,
+                "skillGroup": defaults.skill_group,
+                "bossMode": normalize_boss_mode(&defaults.boss_mode),
+            });
+            let outcome = worker.send(&req, LOAD_TIMEOUT);
+            engine
+                .cache
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .loaded_key = None;
+            match outcome {
+                Ok(resp) if resp.ok => {
+                    if let Some(summary) = resp.calc {
+                        drop(workspace.attach_history_calc(
+                            &active.char_key,
+                            &active.xml,
+                            &defaults,
+                            &summary,
+                        ));
+                    }
+                }
+                _ => {
+                    if let Some(dead) = io_slot.take() {
+                        dead.shutdown(false);
+                    }
+                }
+            }
+        });
+}
+
+pub fn calculate_missing_history_at_start(app: &AppHandle) {
+    let workspace = app.state::<Workspace>();
+    let Some(runtime_dir) = workspace.resolved_pob_runtime() else {
+        return;
+    };
+    let version = wayofexile_core::pob_calc::runtime_version(&runtime_dir).unwrap_or_default();
+    let needs = workspace.active_pob().ok().flatten().is_some_and(|active| {
+        active.source == "character"
+            && workspace.history_needs_numbers(&active.char_key, &active.xml)
+            && workspace
+                .claim_start_history_calc(&active.char_key, &active.xml, &version)
+                .unwrap_or(false)
+    });
+    if needs {
+        trigger_background_calc(app);
+    }
+}
+
 pub fn calculate(app: &AppHandle, required_gen: Option<u64>) -> Result<PobEngineStatus, String> {
     let initial_gen = required_gen.unwrap_or_else(|| current_generation(app));
     let workspace = app.state::<Workspace>();
     let runtime_dir = workspace.resolved_pob_runtime().ok_or_else(|| {
         "PoB2 runtime not found. Install it or set the folder in Settings.".to_owned()
     })?;
-    let Some((source, xml)) = workspace.active_pob_xml().map_err(text)? else {
+    let Some(active) = workspace.active_pob().map_err(text)? else {
         return Err("Load a character snapshot or select a PoB2 build first.".to_owned());
     };
     let engine = app.state::<PobEngine>();
@@ -900,8 +1042,7 @@ pub fn calculate(app: &AppHandle, required_gen: Option<u64>) -> Result<PobEngine
         app,
         &mut io_slot,
         &runtime_dir,
-        &source,
-        &xml,
+        &active,
         &chosen_options,
         my_gen,
     );
@@ -1007,7 +1148,7 @@ pub fn compare_item(
     let Some(runtime_dir) = workspace.resolved_pob_runtime() else {
         return Ok(None);
     };
-    let Some((source, xml)) = workspace.active_pob_xml().map_err(text)? else {
+    let Some(active) = workspace.active_pob().map_err(text)? else {
         return Ok(None);
     };
     let engine = app.state::<PobEngine>();
@@ -1027,8 +1168,7 @@ pub fn compare_item(
         app,
         &mut io_slot,
         &runtime_dir,
-        &source,
-        &xml,
+        &active,
         &options,
         initial_gen,
     )?;

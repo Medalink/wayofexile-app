@@ -65,7 +65,7 @@ mod imp {
     }
 
     fn alloc_unicode_block(text: &str) -> Option<HANDLE> {
-        let units: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let units = crate::platform::wide(text);
         let bytes = units.len().saturating_mul(std::mem::size_of::<u16>());
         if bytes == 0 || bytes > MAX_BYTES {
             return None;

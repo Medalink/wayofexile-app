@@ -83,6 +83,17 @@ export function tauriInvoke(cmd, args) {
   return invoke(cmd, args);
 }
 
+export function pageButton(link, { id, command, args = {}, onError }) {
+  if (!link?.url || !link?.host) return null;
+  return h("button", {
+    class: "sd-btn sd-btn-sm",
+    type: "button",
+    id,
+    title: link.url,
+    onclick: () => tauriInvoke(command, args).catch((err) => onError(errorText(err))),
+  }, `Open on ${link.host}`);
+}
+
 export async function tauriListen(event, handler) {
   const listen = window.__TAURI__?.event?.listen;
   if (!listen) return () => {};

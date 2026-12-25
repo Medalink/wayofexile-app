@@ -108,6 +108,7 @@ pub fn snapshot(app: &AppHandle) -> Result<AppSnapshot, String> {
     snapshot.health.watching = snapshot.health.watching && watch::is_active();
     snapshot.health.hotkey_errors = hotkey::errors();
     snapshot.health.xp_bar_reads = xp_reader::reads();
+    snapshot.health.opened_pages = crate::page::opened();
     let _ = TOWN_STATE.compare_exchange(
         0,
         if snapshot.run.in_town { 2 } else { 1 },

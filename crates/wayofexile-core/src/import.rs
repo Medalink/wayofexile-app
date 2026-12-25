@@ -2804,6 +2804,7 @@ pub fn parse_poeninja_character_snapshot(
         level,
         fetched_ts_ms: meta.fetched_ts_ms,
         source: None,
+        page_url: None,
         passive_graph_ids,
         passive_weapon_sets,
         passive_variant_overrides,

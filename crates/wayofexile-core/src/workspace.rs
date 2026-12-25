@@ -13,15 +13,18 @@ use crate::error::{Error, Result};
 use crate::filter;
 use crate::game_data::GameData;
 use crate::grader;
+use crate::history;
 use crate::import::{self, ImportSource, ImportedMaxrollBuild};
 use crate::model::{
-    ActiveBuild, AppSnapshot, BuildFormat, BuildSummary, CharacterConfidence, CharacterPick,
-    CharacterProfile, CharacterSummary, DeathCause, DiscoveredPaths, FriendProfile, FriendWebStats,
-    GateHolder, GuildMemberSummary, GuildSummary, HealthInfo, ItemGrade, LinkedCharacter, LogEvent,
-    LogEventKind, LootFilterRef, LootFilterReport, OverlayConfig, PassiveChanges, PassiveDelta,
-    PobCalcSummary, ProgressState, RunState, Settings, SettingsPatch, SnapshotOffer, StepKind,
-    UnmatchedLine, UpdaterStatus, VendorRegex, VettingEntry, VettingReport,
+    ActiveBuild, ActivePobXml, AppSnapshot, BuildFormat, BuildSummary, CharacterConfidence,
+    CharacterPick, CharacterProfile, CharacterSummary, DeathCause, DiscoveredPaths, FriendProfile,
+    FriendWebStats, GateHolder, GuildMemberSummary, GuildSummary, HealthInfo, ItemGrade,
+    LinkedCharacter, LogEvent, LogEventKind, LootFilterRef, LootFilterReport, OverlayConfig,
+    PageLink, PassiveChanges, PassiveDelta, PobCalcOptions, PobCalcSummary, ProgressState,
+    RunState, Settings, SettingsPatch, SnapshotHistoryItem, SnapshotOffer, SnapshotOrigin,
+    StepKind, UnmatchedLine, UpdaterStatus, VendorRegex, VettingEntry, VettingReport,
 };
+use crate::page_link;
 use crate::reducer;
 use crate::store::{self, Paths};
 use crate::tail::{self, IngestReport, TailState};
@@ -80,6 +83,20 @@ pub fn client_log_path(settings: &Settings) -> Option<PathBuf> {
         .game_dir
         .as_deref()
         .map(|dir| Path::new(dir).join("logs").join("Client.txt"))
+}
+
+fn friend_page(friend: &FriendProfile) -> Option<PageLink> {
+    friend
+        .source_url
+        .as_deref()
+        .and_then(page_link::link)
+        .or_else(|| {
+            friend
+                .linked_character
+                .as_ref()?
+                .page()
+                .and_then(page_link::link)
+        })
 }
 
 fn system_now_ms() -> i64 {
@@ -963,6 +980,7 @@ impl Workspace {
             last_read_ts_ms: state.last_line_ts,
             hotkey_errors: std::collections::BTreeMap::new(),
             xp_bar_reads: 0,
+            opened_pages: Vec::new(),
         }
     }
 
@@ -1190,6 +1208,15 @@ impl Workspace {
                 character_candidates.push(name.clone());
             }
         }
+        let character_page = linked_character
+            .as_ref()
+            .and_then(LinkedCharacter::page)
+            .and_then(page_link::link);
+        let friend_pages = progress
+            .friends
+            .iter()
+            .filter_map(|friend| Some((friend.id.clone(), friend_page(friend)?)))
+            .collect();
         Ok(AppSnapshot {
             sequence,
             character_candidates,
@@ -1209,6 +1236,9 @@ impl Workspace {
             characters,
             linked_poeninja_url,
             linked_character,
+            snapshot_history_count: history::count(&self.paths, &char_key),
+            character_page,
+            friend_pages,
             allocated_passive_graph_ids,
             allocated_passive_weapon_sets,
             passive_changes,
@@ -2421,6 +2451,7 @@ impl Workspace {
         linked: LinkedCharacter,
         xml: Option<&str>,
         only_if_url_matches: Option<&str>,
+        origin: SnapshotOrigin,
     ) -> Result<bool> {
         let _guard = self.guard();
         let mut progress = self.load_progress()?;
@@ -2447,6 +2478,36 @@ impl Workspace {
             && progress.poeninja_links.get(&target_key).map(String::as_str) != Some(expected_url)
         {
             return Ok(false);
+        }
+        let mut linked = linked;
+        let raw_xml = xml.filter(|text| !text.trim().is_empty());
+        linked.page_url = if linked.url.trim().is_empty() {
+            self.carried_page(&progress, &target_key, raw_xml)
+        } else {
+            Some(linked.url.clone())
+        };
+        if let Some(raw_xml) = raw_xml {
+            let existing = progress.linked_characters.get(&target_key);
+            existing
+                .map_or(Ok(false), |existing| {
+                    history::seed(&self.paths, &target_key, existing)
+                })
+                .and_then(|_| {
+                    history::record(
+                        &self.paths,
+                        &target_key,
+                        &linked,
+                        raw_xml,
+                        origin,
+                        system_now_ms(),
+                    )
+                })
+                .map_err(|_| {
+                    Error::message(format!(
+                        "The character was not loaded because its snapshot history could not be saved in {}.",
+                        history::dir(&self.paths, &target_key).display()
+                    ))
+                })?;
         }
         let trimmed_name = linked.character_name.trim();
         if !trimmed_name.is_empty() {
@@ -2482,11 +2543,35 @@ impl Workspace {
         progress
             .linked_characters
             .insert(target_key.clone(), linked);
-        if let Some(raw_xml) = xml.filter(|text| !text.trim().is_empty()) {
+        if let Some(raw_xml) = raw_xml {
             store::write_atomic(&self.paths.snapshot_xml(&target_key), raw_xml.as_bytes())?;
         }
         self.save_progress(&progress)?;
         Ok(true)
+    }
+
+    fn carried_page(
+        &self,
+        progress: &ProgressState,
+        char_key: &str,
+        xml: Option<&str>,
+    ) -> Option<String> {
+        let existing = progress.linked_characters.get(char_key);
+        if char_key != "_default" {
+            return match existing {
+                Some(existing) => existing.page().map(str::to_owned),
+                None => history::newest(&self.paths, char_key).and_then(|entry| entry.page_url),
+            };
+        }
+        let new_hash = history::xml_hash(xml?);
+        let same_in_use = existing.filter(|_| {
+            history::snapshot_hash(&self.paths, char_key).as_deref() == Some(new_hash.as_str())
+        });
+        match same_in_use {
+            Some(existing) => existing.page().map(str::to_owned),
+            None => history::with_hash(&self.paths, char_key, &new_hash)
+                .and_then(|entry| entry.page_url),
+        }
     }
 
     pub fn detect_snapshot_offer(
@@ -2675,7 +2760,13 @@ impl Workspace {
             active_build.as_ref(),
         )?;
         linked.source = Some("local_xml".to_owned());
-        self.save_linked_character(&char_key, linked, Some(&xml), None)?;
+        self.save_linked_character(
+            &char_key,
+            linked,
+            Some(&xml),
+            None,
+            SnapshotOrigin::LocalFile,
+        )?;
         let mut stored = self
             .last_offer
             .lock()
@@ -2704,7 +2795,99 @@ impl Workspace {
         Ok(progress)
     }
 
+    pub fn set_page_link(&self, url: Option<&str>) -> Result<ProgressState> {
+        let page_url = url
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+            .map(page_link::checked)
+            .transpose()?;
+        let _guard = self.guard();
+        let mut progress = self.load_progress()?;
+        let char_key = self.current_char_key(&progress)?;
+        let linked = progress
+            .linked_characters
+            .get_mut(&char_key)
+            .ok_or_else(|| Error::message("Load a character first."))?;
+        if !linked.url.trim().is_empty() {
+            return Err(Error::message(
+                "This character's page is the link it was loaded from.",
+            ));
+        }
+        linked.page_url.clone_from(&page_url);
+        self.save_progress(&progress)?;
+        history::set_page(&self.paths, &char_key, page_url.as_deref())?;
+        Ok(progress)
+    }
+
+    pub fn seed_snapshot_history(&self) -> Result<usize> {
+        let _guard = self.guard();
+        let progress = self.load_progress()?;
+        let mut seeded = 0;
+        for (char_key, linked) in &progress.linked_characters {
+            if history::seed(&self.paths, char_key, linked)? {
+                seeded += 1;
+            }
+        }
+        Ok(seeded)
+    }
+
+    pub fn snapshot_history(&self, character: Option<&str>) -> Result<Vec<SnapshotHistoryItem>> {
+        let char_key = match character.map(str::trim).filter(|name| !name.is_empty()) {
+            Some(name) => name.to_owned(),
+            None => self.current_char_key(&self.load_progress()?)?,
+        };
+        Ok(history::items(&self.paths, &char_key))
+    }
+
+    pub fn attach_history_calc(
+        &self,
+        char_key: &str,
+        xml: &str,
+        options: &PobCalcOptions,
+        summary: &PobCalcSummary,
+    ) -> Result<bool> {
+        let _guard = self.guard();
+        history::attach_calc(&self.paths, char_key, xml, options, summary)
+    }
+
+    pub fn history_needs_numbers(&self, char_key: &str, xml: &str) -> bool {
+        history::needs_numbers(&self.paths, char_key, xml)
+    }
+
+    pub fn claim_start_history_calc(
+        &self,
+        char_key: &str,
+        xml: &str,
+        runtime_version: &str,
+    ) -> Result<bool> {
+        let _guard = self.guard();
+        history::claim_start_calc(&self.paths, char_key, xml, runtime_version)
+    }
+
+    pub fn character_page(&self) -> Result<Option<PageLink>> {
+        let progress = self.load_progress()?;
+        let char_key = self.current_char_key(&progress)?;
+        Ok(progress
+            .linked_characters
+            .get(&char_key)
+            .and_then(LinkedCharacter::page)
+            .and_then(page_link::link))
+    }
+
+    pub fn friend_page(&self, friend_id: &str) -> Result<Option<PageLink>> {
+        let progress = self.load_progress()?;
+        Ok(progress
+            .friends
+            .iter()
+            .find(|friend| friend.id == friend_id.trim())
+            .and_then(friend_page))
+    }
+
     pub fn active_pob_xml(&self) -> Result<Option<(String, String)>> {
+        Ok(self.active_pob()?.map(|active| (active.source, active.xml)))
+    }
+
+    pub fn active_pob(&self) -> Result<Option<ActivePobXml>> {
         let settings = self.load_settings()?;
         let journal = self.load_events_cached()?;
         let (events, other_players) = (&journal.events, &journal.other_players);
@@ -2722,7 +2905,11 @@ impl Workspace {
             && let Ok(xml) = fs::read_to_string(&snap_path)
             && !xml.trim().is_empty()
         {
-            return Ok(Some(("character".to_owned(), xml)));
+            return Ok(Some(ActivePobXml {
+                source: "character".to_owned(),
+                xml,
+                char_key,
+            }));
         }
         let builds = self.refresh_builds_for(&settings);
         if let Some(build_id) = selected_build_for(&progress, &char_key)
@@ -2731,7 +2918,11 @@ impl Workspace {
             && let Ok(xml) = fs::read_to_string(&summary.path)
             && !xml.trim().is_empty()
         {
-            return Ok(Some(("build".to_owned(), xml)));
+            return Ok(Some(ActivePobXml {
+                source: "build".to_owned(),
+                xml,
+                char_key,
+            }));
         }
         Ok(None)
     }

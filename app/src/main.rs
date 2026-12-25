@@ -11,6 +11,7 @@ mod disk_ui;
 mod home;
 mod hotkey;
 mod overlay;
+mod page;
 mod platform;
 mod pob_engine;
 mod runtime;
@@ -133,6 +134,7 @@ fn main() {
         return;
     }
     discover_first_run(&workspace);
+    best_effort(workspace.seed_snapshot_history());
 
     #[cfg(debug_assertions)]
     let context = tauri::generate_context!(assets = disk_ui::DiskUi::new());
@@ -198,6 +200,10 @@ fn main() {
             commands::link_poeninja_character,
             commands::refresh_poeninja_character,
             commands::unlink_poeninja_character,
+            commands::set_page_link,
+            commands::snapshot_history,
+            commands::open_character_page,
+            commands::open_friend_page,
             commands::accept_snapshot_offer,
             commands::inspect_loot_filters,
             commands::write_level_loot_filter,
@@ -236,6 +242,7 @@ fn main() {
             watch::start(app.handle().clone());
             clipboard::start(app.handle().clone());
             updater::spawn(app.handle().clone());
+            pob_engine::calculate_missing_history_at_start(app.handle());
             Ok(())
         })
         .build(context);

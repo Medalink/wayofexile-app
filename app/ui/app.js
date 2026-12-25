@@ -2,7 +2,7 @@ import { bindWebsiteDeletion } from "./delete-website.js";
 import { experienceField } from "./experience.js";
 import { init, openDialog, closeDialog, place, toast } from "./signal/signal.js";
 import {
-  experienceAge, causeChoices, isOlderState, WIDGETS, PRESETS, GEM_ROW_LIMIT, XPRISK_DEFAULT_Y, XPRISK_WIDTH_MIN, XPRISK_WIDTH_MAX, isXpriskAuto, fitXprisk, clampXpriskWidth, gemCount, h, icon, choiceItem, errorText, tauriInvoke, tauriListen, num, finite, compact, fmtDateTime, duration,
+  experienceAge, causeChoices, isOlderState, WIDGETS, PRESETS, GEM_ROW_LIMIT, XPRISK_DEFAULT_Y, XPRISK_WIDTH_MIN, XPRISK_WIDTH_MAX, isXpriskAuto, fitXprisk, clampXpriskWidth, gemCount, h, icon, choiceItem, errorText, tauriInvoke, tauriListen, num, finite, compact, fmtDateTime, duration, pageButton,
   indexGame, partForRun, stepLists, primaryVendorRegex, filterAdvice, pobImpactSummary, pobImpactDeltas, applyPreset, applyOverlayStyle, withWidget, ignoresClicks, bundledArtUrl, createWidgetNode, fillWidget, placeWidgetNode, attachDrag,
 } from "./shared.js";
 import { initTitlebar } from "./titlebar.js";
@@ -84,6 +84,7 @@ let filterEditBuildId = null;
 let removeArmed = null;
 let lastInTown = false;
 let gearFormOpen = false;
+let pageFormOpen = false;
 let lastGearKey = "";
 let pobStatus = null;
 let pobGeneration = 0;
@@ -3631,6 +3632,7 @@ function renderGear() {
   if (gearKey !== lastGearKey) {
     lastGearKey = gearKey;
     gearFormOpen = false;
+    pageFormOpen = false;
   }
   syncInput("gr-url", url);
   const badge = $("gr-badge");
@@ -3677,7 +3679,17 @@ function renderGear() {
 
   const savedAt = fmtDateTime(linked.fetchedTsMs);
   const isLocalXml = linked.source === "local_xml";
+  const page = snap.characterPage ?? null;
+  const savedPage = linked.pageUrl || "";
+  const fromLink = Boolean(linked.url);
+  const editingPage = pageFormOpen && !fromLink;
   summary.hidden = false;
+  if (!summary.querySelector(":scope > .gr-char-meta")) {
+    summary.replaceChildren(h("div", { class: "gr-char-meta" }), h("div", { class: "sd-actions" }));
+    sigs.delete("gear-summary");
+    sigs.delete("gear-summary-actions");
+  }
+  const [meta, actions] = summary.children;
   renderIf("gear-summary", JSON.stringify([linked.url, linked.source, linked.characterName, linked.level, linked.className, linked.ascendancy, linked.account, linked.league, linked.fetchedTsMs, snap.allocatedPassiveGraphIds.length, linked.equippedItems.length, linked.equippedSkills.length]), () => {
     const heading = hasName
       ? `${linked.characterName} — Level ${linked.level} ${linked.ascendancy || linked.className}`.trim()
@@ -3694,14 +3706,25 @@ function renderGear() {
       `${linked.equippedSkills.length} skill${linked.equippedSkills.length === 1 ? "" : "s"}`,
       sourceText,
     ].filter(Boolean);
-    summary.replaceChildren(
-      h("div", { class: "gr-char-meta" },
-        h("b", null, heading),
-        h("span", null, summaryParts.join(" · "))),
-      h("div", { class: "sd-actions" },
-        h("a", { class: "sd-btn sd-btn-sm", href: "#tree" }, "View passives on Tree")),
+    meta.replaceChildren(h("b", null, heading), h("span", null, summaryParts.join(" · ")));
+  });
+  renderIf("gear-summary-actions", JSON.stringify([page, savedPage, fromLink, editingPage]), () => {
+    actions.replaceChildren(
+      pageButton(page, { id: "gr-page-open", command: "open_character_page", onError: (msg) => toast(msg, { tone: "danger" }) }) ?? "",
+      fromLink ? "" : h("button", {
+        class: "sd-btn sd-btn-ghost sd-btn-sm",
+        type: "button",
+        id: "gr-page-edit",
+        "aria-expanded": String(editingPage),
+        "aria-controls": "gr-page-form",
+        onclick: () => togglePageForm(!pageFormOpen),
+      }, savedPage ? "Change page link" : "Add page link"),
+      h("a", { class: "sd-btn sd-btn-sm", href: "#tree" }, "View passives on Tree"),
     );
   });
+  const form = $("gr-page-form");
+  if (editingPage && !form) summary.append(pageLinkForm(savedPage, Boolean(savedPage)));
+  else if (!editingPage && form) form.remove();
 
   setText($("gr-items-meta"), `${items.length} equipped ${items.length === 1 ? "slot" : "slots"}`);
   const activeBuild = snap.activeBuild ?? null;
@@ -3719,6 +3742,57 @@ function renderGear() {
   });
 
   renderSkillsDps(linked, calc, activeBuild, charLevel);
+}
+
+function togglePageForm(open) {
+  pageFormOpen = open;
+  if (snap) renderGear();
+  (open ? $("gr-page-url") : $("gr-page-edit"))?.focus();
+}
+
+function pageLinkForm(value, saved) {
+  const input = h("input", { class: "sd-input", id: "gr-page-url", type: "text", inputmode: "url", spellcheck: "false", autocomplete: "off", placeholder: "https://", value });
+  const error = h("p", { class: "gr-page-error", id: "gr-page-error", role: "alert", hidden: true });
+  const save = async (url) => {
+    try {
+      const next = await tauriInvoke("set_page_link", { url });
+      pageFormOpen = false;
+      applySnapshot(next);
+      ($("gr-page-open") ?? $("gr-page-edit"))?.focus();
+    } catch (err) {
+      error.textContent = errorText(err);
+      error.hidden = false;
+      input.focus();
+    }
+  };
+  return h("form", {
+    class: "gr-page-form",
+    id: "gr-page-form",
+    novalidate: true,
+    onsubmit: (event) => {
+      event.preventDefault();
+      const url = input.value.trim();
+      if (url) save(url);
+      else {
+        error.textContent = "Paste the page's link.";
+        error.hidden = false;
+        input.focus();
+      }
+    },
+    onkeydown: (event) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        togglePageForm(false);
+      }
+    },
+  },
+  h("label", { class: "sd-field-label", for: "gr-page-url" }, "Page link"),
+  h("div", { class: "gr-page-row" },
+    input,
+    h("button", { class: "sd-btn sd-btn-primary sd-btn-sm", type: "submit", id: "gr-page-save" }, "Save"),
+    saved ? h("button", { class: "sd-btn sd-btn-ghost sd-btn-sm", type: "button", id: "gr-page-remove", onclick: () => save(null) }, "Remove") : null,
+    h("button", { class: "sd-btn sd-btn-ghost sd-btn-sm", type: "button", id: "gr-page-cancel", onclick: () => togglePageForm(false) }, "Cancel")),
+  error);
 }
 
 function renderPaperDoll(container, items, { activeBuild = null, charLevel = null, ws = 1, allowGuide = true, onSwitchWs = switchEquipmentWeaponSet } = {}) {

@@ -1169,6 +1169,10 @@ function pobShareCode(xml) {
   return zlib.deflateSync(Buffer.from(xml, "utf8")).toString("base64url");
 }
 
+function bloodMageCode(level) {
+  return pobShareCode(pobXmlWithAscendancy("Blood Mage").replace('<Build level="40"', `<Build level="${level}"`));
+}
+
 function makeZip(entries) {
   const locals = [];
   const centrals = [];
@@ -1720,6 +1724,15 @@ function mockUploadServer() {
 const text = (selector) => `document.querySelector(${js(selector)})?.textContent.trim()`;
 const count = (selector) => `document.querySelectorAll(${js(selector)}).length`;
 const click = (selector) => `(() => { document.querySelector(${js(selector)}).click(); return true; })()`;
+const appState = `window.__TAURI__.core.invoke("app_state")`;
+const lastOpenedPageIs = (url) => `${appState}.then((s) => (s.health.openedPages ?? []).at(-1) === ${js(url)})`;
+const historyOf = (character) => `window.__TAURI__.core.invoke("snapshot_history", ${JSON.stringify(character == null ? {} : { character })})`;
+const historyFiles = (home) => {
+  const root = path.join(home, "snapshot-history");
+  if (!fs.existsSync(root)) return [];
+  return fs.readdirSync(root).flatMap((dir) => fs.readdirSync(path.join(root, dir)).filter((name) => name.endsWith(".json")).map((name) => path.join(root, dir, name)));
+};
+const invokeOutcome = (cmd, args) => `window.__TAURI__.core.invoke(${js(cmd)}, ${JSON.stringify(args)}).then(() => "done", (err) => String(err?.message ?? err))`;
 
 async function readyOverlay(app, level) {
   const overlay = await app.attach(/overlay\.html/, 10_000);
@@ -1764,6 +1777,7 @@ async function appLane(ctx, lane) {
   const buildSrv = await mockBuildServer();
   const uploadSrv = await mockUploadServer();
   let app = null;
+  let pastedCode = null;
   const shot = async (name) => {
     if (ctx.shots) await app.screenshot(path.join(ctx.shots, `${name}.png`));
   };
@@ -1785,6 +1799,24 @@ async function appLane(ctx, lane) {
   };
   const noProblems = (where) => expectEqual(`${where}: console errors, exceptions and failed requests`, app.problems, []);
   const noWindowOnDesktopInUse = (where) => expectTrue(`${where}: the launcher found a window of the app on the desktop in use (exit code ${app.exitCode()})`, app.exitCode() !== EXIT_WINDOW_ON_ACTIVE_DESKTOP);
+  const captureSummary = async (name) => {
+    try {
+      for (const width of [1280, 720]) {
+        await app.send("Emulation.setDeviceMetricsOverride", { width, height: 860, deviceScaleFactor: 1, mobile: false });
+        await app.evaluate(`document.getElementById("gr-summary").scrollIntoView({ block: "center", behavior: "instant" })`);
+        await app.until(`(() => { const el = document.getElementById("gr-summary"); const r = el.getBoundingClientRect(); return r.width > 0 && r.left >= 0 && r.right <= innerWidth && el.scrollWidth <= el.clientWidth + 1 && [...el.querySelectorAll("*")].every((kid) => kid.getBoundingClientRect().right <= r.right + 1); })()`, `${name}: the summary box fits at ${width} px`);
+        const sizes = await app.evaluate(`[...document.querySelectorAll("#gr-summary button, #gr-summary a, #gr-summary label, #gr-summary input")].map((el) => parseFloat(getComputedStyle(el).fontSize))`);
+        expectTrue(`${name}: buttons, fields and labels are at least 14 px at ${width} px (${sizes})`, sizes.length > 0 && sizes.every((size) => size >= 14));
+        expectEqual(`${name}: the summary box shows no stray null or undefined`, /\b(null|undefined)\b/.test(await app.evaluate(text("#gr-summary"))), false);
+        if (!ctx.shots) continue;
+        const box = await app.evaluate(`(() => { const r = document.getElementById("gr-summary").getBoundingClientRect(); return { x: r.x, y: r.y, width: r.width, height: r.height }; })()`);
+        const { result } = await app.send("Page.captureScreenshot", { format: "png", clip: { x: Math.max(0, box.x - 12), y: Math.max(0, box.y - 12), width: Math.min(width, box.width + 24), height: box.height + 24, scale: 1 } });
+        fs.writeFileSync(path.join(ctx.shots, `${name}-${width}.png`), Buffer.from(result.data, "base64"));
+      }
+    } finally {
+      await app.send("Emulation.clearDeviceMetricsOverride");
+    }
+  };
   const progress = () => readJson(path.join(home, "progress.json"));
   const overlayFile = () => readJson(path.join(home, "overlay.json"));
   const setOverlayVisible = async (visible) => {
@@ -1829,6 +1861,109 @@ async function appLane(ctx, lane) {
       const winGeo = readJson(winPath);
       expectTrue("window.json records valid dimensions and monitor", winGeo.width >= 960 && winGeo.height >= 620 && winGeo.monitorWidth >= 640);
     });
+
+    if (builds) {
+      await check("app: page links and snapshot history survive restarts, a damaged history file loses only itself, and older data folders load and get their first entry", async () => {
+        const relaunch = async (what) => {
+          app = await launch({ exe: ctx.appExe, home, env: { WAYOFEXILE_UPDATE_BASE: feed.base, ...buildSrv.env } });
+          await app.until(`document.body.dataset.view === "journey"`, what, STARTUP_MS);
+          await app.evaluate(`window.__TAURI__.core.invoke("clear_active_character")`);
+          await view("gear");
+        };
+        const closeApp = async (what) => {
+          const pid = app.pid;
+          expectEqual(`${what} close exit code`, await app.close(), 0);
+          app = null;
+          await waitFile(() => !processAlive(pid), `${what}: the app process is gone`, 2000);
+        };
+        await relaunch("the app starts to save a page link before a restart");
+        await app.evaluate(`window.__TAURI__.core.invoke("select_character", { name: ${js(CHARACTER)} })`);
+        await app.evaluate(`window.__TAURI__.core.invoke("link_poeninja_character", { url: "https://pobb.in/demo-pob" })`);
+        await app.until(`${text("#gr-summary")}.includes("Blood Mage") && ${text("#gr-page-open")} === "Open on pobb.in"`, "the named character loads from a pobb.in link before a restart", 10_000);
+        const namedPage = "https://pobb.in/demo-pob";
+        const afterCode = await app.evaluate(`window.__TAURI__.core.invoke("link_poeninja_character", { url: ${js(bloodMageCode(41))} })`);
+        expectEqual("a named character keeps its link when a newer code follows, without Refresh", [afterCode.linkedCharacter.pageUrl, afterCode.linkedPoeninjaUrl], [namedPage, null]);
+        const clearAndLoad = async (level, what) => {
+          await app.evaluate(click("#gr-unlink-btn"));
+          await app.until(`document.getElementById("gr-summary").hidden === true`, `${what}: Clear unloads the named character`);
+          return app.evaluate(`window.__TAURI__.core.invoke("link_poeninja_character", { url: ${js(bloodMageCode(level))} })`);
+        };
+        const sameAfterClear = await clearAndLoad(41, "same code after Clear");
+        expectEqual("after Clear the same code takes the link back from history", sameAfterClear.linkedCharacter.pageUrl, namedPage);
+        await app.until(`${text("#gr-page-open")} === "Open on pobb.in"`, "the button comes back after Clear and the same code");
+        expectEqual("loading the same code after Clear keeps the link in its history entry", (await app.evaluate(historyOf(CHARACTER)))[0].pageUrl, namedPage);
+        const newerAfterClear = await clearAndLoad(42, "newer code after Clear");
+        expectEqual("after Clear a newer code takes the link back from history", newerAfterClear.linkedCharacter.pageUrl, namedPage);
+        await app.until(`${text("#gr-page-open")} === "Open on pobb.in"`, "the button comes back after Clear and a newer code");
+        await app.evaluate(click("#gr-page-edit"));
+        await app.until(`Boolean(document.getElementById("gr-page-remove"))`, "the named character's page link can be removed");
+        await app.evaluate(click("#gr-page-remove"));
+        await app.until(`${text("#gr-page-edit")} === "Add page link"`, "Remove takes the named character's link away");
+        const afterRemove = await clearAndLoad(42, "code after Remove and Clear");
+        expectEqual("a link the player removed stays removed after Clear", afterRemove.linkedCharacter.pageUrl ?? null, null);
+        await app.evaluate(`window.__TAURI__.core.invoke("link_poeninja_character", { url: ${js(namedPage)} })`);
+        await app.until(`${text("#gr-summary")}.includes("Blood Mage") && ${text("#gr-page-open")} === "Open on pobb.in"`, "the named character is loaded from its link again", 10_000);
+        await app.evaluate(`window.__TAURI__.core.invoke("clear_active_character")`);
+        await app.evaluate(`window.__TAURI__.core.invoke("link_poeninja_character", { url: ${js(pastedCode)} })`);
+        await app.evaluate(`window.__TAURI__.core.invoke("set_page_link", { url: "https://pobb.in/demo-later" })`);
+        await app.until(`${text("#gr-page-open")} === "Open on pobb.in"`, "a pasted code with a saved page link before a restart", 10_000);
+        const historyBeforeRestart = { waiting: await app.evaluate(historyOf("_default")), named: await app.evaluate(historyOf(CHARACTER)) };
+        await closeApp("page link saved");
+        expectEqual("the waiting-mode snapshot was closed with its page link", progress().linkedCharacters?._default?.pageUrl, "https://pobb.in/demo-later");
+        await relaunch("the app starts again with a saved page link");
+        await app.until(`${text("#gr-page-open")} === "Open on pobb.in"`, "the saved page link is offered after a restart", 10_000);
+        expectEqual("the saved page link is unchanged after a restart", (await app.evaluate(appState)).linkedCharacter?.pageUrl, "https://pobb.in/demo-later");
+        expectEqual("waiting-mode history is unchanged after a restart", await app.evaluate(historyOf("_default")), historyBeforeRestart.waiting);
+        expectEqual("the named character's history is unchanged after a restart", await app.evaluate(historyOf(CHARACTER)), historyBeforeRestart.named);
+        const waitingDir = path.dirname(historyFiles(home).find((file) => path.basename(file) === `${historyBeforeRestart.waiting[0].id}.json`));
+        fs.renameSync(waitingDir, `${waitingDir}.moved`);
+        fs.writeFileSync(waitingDir, "not a folder");
+        const refusedLoad = await app.evaluate(invokeOutcome("link_poeninja_character", { url: bloodMageCode(44) }));
+        expectTrue(`a load whose history cannot be written is refused with a plain message naming the history folder (saw ${refusedLoad})`, refusedLoad.includes("snapshot history could not be saved") && refusedLoad.includes(path.basename(waitingDir)));
+        expectEqual("a refused load changes nothing", [(await app.evaluate(appState)).linkedCharacter?.level, (await app.evaluate(appState)).linkedCharacter?.pageUrl], [72, "https://pobb.in/demo-later"]);
+        fs.rmSync(waitingDir);
+        fs.renameSync(`${waitingDir}.moved`, waitingDir);
+        await closeApp("page link restart");
+        const damaged = historyBeforeRestart.waiting[1];
+        const damagedFile = historyFiles(home).find((file) => path.basename(file) === `${damaged.id}.json`);
+        fs.writeFileSync(damagedFile, "{ this is not json");
+
+        const older = progress();
+        for (const linked of Object.values(older.linkedCharacters ?? {})) delete linked.pageUrl;
+        fs.writeFileSync(path.join(home, "progress.json"), JSON.stringify(older, null, 2));
+        await relaunch("the app starts with a progress.json from before page links");
+        await app.until(`${text("#gr-summary")}.includes("Master at Arms") && ${text("#gr-page-edit")} === "Add page link"`, "a pasted snapshot from an older progress.json loads and offers Add page link", 10_000);
+        await app.evaluate(`window.__TAURI__.core.invoke("select_character", { name: ${js(CHARACTER)} })`);
+        await app.until(`${text("#gr-summary")}.includes("Blood Mage") && ${text("#gr-page-open")} === "Open on pobb.in"`, "a link-loaded snapshot from an older progress.json offers its link", 10_000);
+        expectEqual("a damaged history file loses only its own entry", await app.evaluate(historyOf("_default")), historyBeforeRestart.waiting.filter((entry) => entry.id !== damaged.id));
+        expectEqual("the other character's history is untouched by the damaged file", await app.evaluate(historyOf(CHARACTER)), historyBeforeRestart.named);
+        await closeApp("older progress.json");
+
+        fs.rmSync(path.join(home, "snapshot-history"), { recursive: true, force: true });
+        const beforeHistory = progress();
+        const oldDates = { _default: 1_700_000_000_000, [CHARACTER]: Date.now() + 365 * 24 * 3600 * 1000 };
+        for (const [key, ts] of Object.entries(oldDates)) beforeHistory.linkedCharacters[key].fetchedTsMs = ts;
+        fs.writeFileSync(path.join(home, "progress.json"), JSON.stringify(beforeHistory, null, 2));
+        await relaunch("the app starts with a data folder from before snapshot history");
+        for (const [key, ts] of Object.entries(oldDates)) {
+          const seeded = await app.evaluate(historyOf(key));
+          expectEqual(`${key}: the loaded snapshot becomes the first history entry, dated when it was loaded`, seeded.map((entry) => [entry.character, entry.loadedTsMs, entry.level]), [[key, ts, beforeHistory.linkedCharacters[key].level]]);
+        }
+        expectEqual("a link-loaded snapshot from before history keeps its origin and link", (await app.evaluate(historyOf(CHARACTER))).map((entry) => [entry.origin, entry.pageUrl]), [["link", "https://pobb.in/demo-pob"]]);
+        expectEqual("a pasted snapshot from before history is marked as such", (await app.evaluate(historyOf("_default")))[0].origin, "before_history");
+        await app.evaluate(`window.__TAURI__.core.invoke("select_character", { name: ${js(CHARACTER)} })`);
+        await app.evaluate(`window.__TAURI__.core.invoke("link_poeninja_character", { url: ${js(bloodMageCode(43))} })`);
+        const afterFuture = await app.evaluate(historyOf(CHARACTER));
+        expectEqual("a new entry sorts after an entry dated in the future", afterFuture.map((entry) => entry.level), [43, 40]);
+        await app.evaluate(`window.__TAURI__.core.invoke("link_poeninja_character", { url: ${js(bloodMageCode(43))} })`);
+        expectEqual("the same code again is judged against the snapshot in use and adds nothing", (await app.evaluate(historyOf(CHARACTER))).length, 2);
+        await closeApp("history seeding");
+        await relaunch("the app starts again after seeding");
+        expectEqual("seeding happens once", (await app.evaluate(historyOf("_default"))).length, 1);
+        noProblems("page link and history restarts");
+        await closeApp("after seeding");
+      });
+    }
 
     if (!builds) {
       await check("app: dragging xprisk sets manual position that survives a restart and Fit to game bar restores automatic fit", async () => {
@@ -2678,6 +2813,9 @@ async function appLane(ctx, lane) {
       expectEqual("chatMessages never present when gear off", "chatMessages" in payloadGearOff.parsed, false);
 
       await app.evaluate(`window.__TAURI__.core.invoke("link_poeninja_character", { url: ${js(pobShareCode(pobXmlWithAscendancy("Stormweaver")))} })`);
+      await app.evaluate(`window.__TAURI__.core.invoke("set_page_link", { url: "https://pobb.in/kept-on-this-pc" })`);
+      const uploadHistory = await app.evaluate(historyOf(null));
+      expectEqual("the pasted snapshot is in its history with its page link", uploadHistory[0]?.pageUrl, "https://pobb.in/kept-on-this-pc");
       await app.evaluate(click("#set-up-gear"));
       await app.until(`document.getElementById("set-up-gear").checked && window.__TAURI__.core.invoke("app_state").then(s=>s.settings.upload.groups.gear)`, "#set-up-gear saved");
       await app.until(`!document.getElementById("sy-sync").disabled`, "sync button ready");
@@ -2688,6 +2826,7 @@ async function appLane(ctx, lane) {
       await waitFile(() => uploadSrv.payloads.length > gearOnCount, "sync with gear on sent payload");
       const payloadGearOn = uploadSrv.payloads[uploadSrv.payloads.length - 1];
       expectTrue("gear group sent when #set-up-gear is checked", Boolean(payloadGearOn.parsed.gear));
+      expectAbsent("gear upload payload", payloadGearOn.raw, ["kept-on-this-pc", "pageUrl", "snapshotHistory", "xmlHash", "loadedTsMs", uploadHistory[0].id]);
       expectEqual("chatMessages never present when gear on", "chatMessages" in payloadGearOn.parsed, false);
 
       const socialLog = logWriter();
@@ -2743,6 +2882,18 @@ async function appLane(ctx, lane) {
       await app.until(`document.getElementById("tr-inspect-banner").hidden`, "Return to my tree clears inspect banner", 5000);
 
       await view("group");
+      await app.evaluate(`window.__TAURI__.core.invoke("upsert_friend", { name: "PageFriend", note: null, webSlug: null, sourceUrl: "https://pobb.in/demo-friend", guildTag: null })`);
+      await app.until(`[...document.querySelectorAll("#gp-friends-list .gp-friend-card")].some((card) => card.textContent.includes("PageFriend"))`, "a friend with a page link is listed");
+      await app.evaluate(`([...[...document.querySelectorAll("#gp-friends-list .gp-friend-card")].find((card) => card.textContent.includes("PageFriend")).querySelectorAll("button")].find((b) => b.textContent.trim() === "Inspect").click(), true)`);
+      await app.until(`${text("#gp-insp-name")} === "PageFriend" && ${text("#gp-insp-open")} === "Open on pobb.in"`, "the friend inspector offers the friend's page");
+      await app.evaluate(click("#gp-insp-open"));
+      await app.until(lastOpenedPageIs("https://pobb.in/demo-friend"), "Open on pobb.in opens exactly the friend's page");
+      await app.evaluate(`window.__TAURI__.core.invoke("upsert_friend", { name: "PageFriend", note: null, webSlug: null, sourceUrl: "javascript:alert(1)", guildTag: null })`);
+      await app.until(`${text("#gp-insp-name")} === "PageFriend" && !document.getElementById("gp-insp-open")`, "a friend link that is not https shows no open button");
+      const friendRefused = await app.evaluate(invokeOutcome("open_friend_page", { friendId: "pagefriend" }));
+      expectTrue(`open_friend_page refuses a javascript: friend link (saw ${friendRefused})`, friendRefused === "No web page is saved for this friend.");
+      expectEqual("a refused friend link opens nothing", (await app.evaluate(appState)).health.openedPages.at(-1), "https://pobb.in/demo-friend");
+      await app.evaluate(`window.__TAURI__.core.invoke("remove_friend", { id: "pagefriend" })`);
       if (await app.evaluate(`!document.getElementById("gp-inspector").hidden`)) await app.evaluate(click("#gp-insp-close"));
       await app.evaluate(click("#gp-tab-guilds"));
       await app.until(`!document.getElementById("gp-guilds").hidden`, "Guilds sub-tab opens");
@@ -3299,6 +3450,14 @@ async function appLane(ctx, lane) {
       expectTrue("Gear badge shows character name", (await app.evaluate(text("#gr-badge"))).includes("DemoProfileExile"));
       expectTrue("Gear renders equipped skills", (await app.evaluate(count("#gr-skills .gr-skill"))) >= 1);
       await shot("gear");
+      const ninjaLoaded = (await app.evaluate(appState)).linkedCharacter;
+      expectTrue(`a poe.ninja character keeps its https page address (saw ${ninjaLoaded.url})`, ninjaLoaded.url.startsWith("https://poe.ninja/poe2/"));
+      expectEqual("a link load saves the link as the page link", ninjaLoaded.pageUrl, ninjaLoaded.url);
+      expectEqual("a character loaded from a poe.ninja link offers its page", await app.evaluate(text("#gr-page-open")), "Open on poe.ninja");
+      expectEqual("a character loaded from a link has no Add page link", await app.evaluate(`document.getElementById("gr-page-edit")`), null);
+      await captureSummary("page-from-link");
+      await app.evaluate(click("#gr-page-open"));
+      await app.until(lastOpenedPageIs(ninjaLoaded.url), "Open on poe.ninja opens exactly the loaded address and starts no browser in an isolated home");
 
       await view("tree");
       await app.until(`document.getElementById("tr-empty").hidden === true`, "Passive tree graph loads into canvas", 10_000);
@@ -3437,6 +3596,7 @@ ${set3Mods}
       const duelistXml = makeDuelistXml("+40 to maximum Life\n+18% to Fire Resistance", true);
       const duelistBuildXml = makeDuelistXml("+99 to Armour\n+30% to Chaos Resistance", true);
       const duelistCode = encodePob(duelistXml);
+      pastedCode = duelistCode;
       const wsBuildJson = JSON.stringify({
         name: "Demo Duelist Sets",
         author: "Fixture Author",
@@ -3499,6 +3659,8 @@ ${set3Mods}
       expectEqual("anonymous PoB2 XML paste keeps Refresh hidden", await app.evaluate(`document.getElementById("gr-refresh-btn").hidden`), true);
       expectEqual("anonymous PoB2 XML paste shows Clear button", await app.evaluate(`document.getElementById("gr-unlink-btn").hidden`), false);
       expectEqual("anonymous PoB2 XML paste clears input box", await app.evaluate(`document.getElementById("gr-url").value`), "");
+      expectEqual("a pasted PoB2 XML offers Add page link", await app.evaluate(text("#gr-page-edit")), "Add page link");
+      expectEqual("a pasted PoB2 XML has no page to open yet", await app.evaluate(`document.getElementById("gr-page-open")`), null);
       expectTrue("raw PoB2 XML parsed item mods cleanly", (await app.evaluate(count("#gr-items .gr-mods li"))) >= 6);
       const gearSummary = await app.evaluate(text("#gr-summary"));
       expectTrue(`Gear summary notes PoB2 paste (saw ${gearSummary})`, gearSummary.includes("PoB2 paste") && gearSummary.includes("Level 72 Master at Arms"));
@@ -3520,17 +3682,108 @@ ${set3Mods}
       await app.evaluate(`window.__TAURI__.core.invoke("clear_active_character")`);
       await app.until(`${text("#gr-summary")}.includes("Master at Arms")`, "returning to waiting mode restores _default snapshot", 8000);
 
+      const requestsBeforePage = buildSrv.requests.length;
+      const uploadRequestsBeforePage = uploadSrv.requests.length;
+      const savedPage = "https://poe.ninja/poe2/profile/demo-account-0001/forbiddenrites/character/DemoProfileExile";
+      await captureSummary("page-code-no-link");
+      await app.evaluate(click("#gr-page-edit"));
+      await app.until(`document.activeElement?.id === "gr-page-url"`, "Add page link opens one field with the cursor in it");
+      await captureSummary("page-field-open");
+      expectEqual("the page link field is labelled", await app.evaluate(`document.querySelector('label[for="gr-page-url"]')?.textContent.trim()`), "Page link");
+      expectEqual("Add page link reports the field as open", await app.evaluate(`document.getElementById("gr-page-edit").getAttribute("aria-expanded")`), "true");
+      const refusedAddresses = ["http://poe.ninja/poe2/pob/demo", "file:///C:/Windows/notepad.exe", "javascript:alert(1)", "https://user:secret@poe.ninja/poe2/pob/demo", "https://@poe.ninja/x", "https://poe.ninja/a b", "https:///no-host", "https://poe.ninja:99999/x", "https://localhost/x", "https://0x7f.1/x", "https://poe.ninja./x", "https://poe.ninja/x\"--flag", "https://poe.ninja/<b>", "https://poe.ninja/\u202egnp.exe", "https://poe.ninja/x\u200b", "https:poe.ninja/x", "localhost/x"];
+      for (const refused of refusedAddresses) {
+        const outcome = await app.evaluate(invokeOutcome("set_page_link", { url: refused }));
+        expectTrue(`set_page_link refuses ${JSON.stringify(refused)} (saw ${outcome})`, outcome !== "done" && outcome.length > 0);
+      }
+      const backslash = await app.evaluate(invokeOutcome("set_page_link", { url: "https:\\\\poe.ninja\\x" }));
+      expectTrue(`a backslash is refused by name (saw ${backslash})`, backslash.includes("backslash"));
+      await app.evaluate(`(() => { const input = document.getElementById("gr-page-url"); input.value = "javascript:alert(1)"; document.getElementById("gr-page-form").requestSubmit(); return true; })()`);
+      await app.until(`!document.getElementById("gr-page-error").hidden && ${text("#gr-page-error")}.includes("https://")`, "the field gives the app's own message, not the browser's");
+      expectEqual("a refused address saves nothing", (await app.evaluate(appState)).linkedCharacter.pageUrl ?? null, null);
+      await app.evaluate(`(() => { const input = document.getElementById("gr-page-url"); input.focus(); input.setSelectionRange(3, 7); return true; })()`);
+      const metaBefore = await app.evaluate(text("#gr-summary .gr-char-meta"));
+      await app.evaluate(`window.__TAURI__.core.invoke("toggle_passive_node", { graphId: 1913, allocated: true })`);
+      await app.until(`${text("#gr-summary .gr-char-meta")} !== ${js(metaBefore)}`, "a live update redraws the summary box while the field is open");
+      expectEqual("typed text, caret, focus and the shown error survive a live update", await app.evaluate(`(() => { const input = document.getElementById("gr-page-url"); return [input.value, input.selectionStart, input.selectionEnd, document.activeElement === input, !document.getElementById("gr-page-error").hidden]; })()`), ["javascript:alert(1)", 3, 7, true, true]);
+      await app.evaluate(`window.__TAURI__.core.invoke("clear_manual_passives")`);
+      const barePage = savedPage.slice("https://".length);
+      await app.evaluate(`(() => { document.getElementById("gr-page-url").value = ${js(barePage)}; document.getElementById("gr-page-form").requestSubmit(); return true; })()`);
+      await app.until(`${text("#gr-page-open")} === "Open on poe.ninja" && !document.getElementById("gr-page-form")`, "a bare poe.ninja address typed in the field is saved with https:// in front");
+      expectEqual("focus moves to the open button after saving", await app.evaluate(`document.activeElement?.id`), "gr-page-open");
+      expectEqual("a saved page link can be changed", await app.evaluate(text("#gr-page-edit")), "Change page link");
+      await captureSummary("page-code-saved-link");
+      const withPage = await app.evaluate(appState);
+      expectEqual("the page link is saved with the snapshot", withPage.linkedCharacter.pageUrl, savedPage);
+      expectEqual("Rust gives the page its checked address and host", withPage.characterPage, { url: savedPage, host: "poe.ninja" });
+      expectEqual("a saved page link does not link the character for Refresh", withPage.linkedPoeninjaUrl, null);
+      expectEqual("Refresh stays hidden with a saved page link", await app.evaluate(`document.getElementById("gr-refresh-btn").hidden`), true);
+      expectEqual("progress.json keeps the page link out of poeninjaLinks", Object.values(progress().poeninjaLinks ?? {}).includes(savedPage), false);
+      expectEqual("progress.json stores the page link with the waiting-mode snapshot", progress().linkedCharacters?._default?.pageUrl, savedPage);
+      await app.evaluate(click("#gr-page-open"));
+      await app.until(lastOpenedPageIs(savedPage), "Open on poe.ninja opens exactly the saved page link");
+      const loadCode = async (code, what) => {
+        const before = (await app.evaluate(appState)).linkedCharacter?.fetchedTsMs ?? 0;
+        await app.evaluate(`window.__TAURI__.core.invoke("link_poeninja_character", { url: ${js(code)} })`);
+        await app.until(`${appState}.then((s) => (s.linkedCharacter?.fetchedTsMs ?? 0) > ${before})`, what, 10_000);
+        return app.evaluate(appState);
+      };
+      const sameAsCode = await loadCode(duelistCode, "the same snapshot as a share code loads in waiting mode");
+      expectEqual("waiting mode keeps the link for the same XML", sameAsCode.linkedCharacter.pageUrl, savedPage);
+      expectEqual("a share code keeps Refresh off", sameAsCode.linkedPoeninjaUrl, null);
+      const newerCode = encodePob(duelistXml.replace('<Build level="72"', '<Build level="73"'));
+      const afterNewerCode = await loadCode(newerCode, "a different share code replaces the waiting-mode snapshot");
+      expectEqual("in waiting mode a different XML starts without a link", afterNewerCode.linkedCharacter.pageUrl ?? null, null);
+      await app.until(`${text("#gr-page-edit")} === "Add page link" && !document.getElementById("gr-page-open")`, "a different XML in waiting mode offers Add page link");
+      await loadCode(duelistCode, "the first XML comes back in waiting mode");
+      await app.until(`${text("#gr-page-open")} === "Open on poe.ninja"`, "the same XML in waiting mode takes its link back from history");
+      const waitingHistory = await app.evaluate(historyOf("_default"));
+      expectEqual("waiting-mode history: the returning XML, the different code without a link, then the XML with the saved link", waitingHistory.slice(0, 3).map((entry) => [entry.origin, entry.level, entry.pageUrl]), [["code", 72, savedPage], ["code", 73, null], ["xml", 72, savedPage]]);
+      expectTrue("history entries hold no XML and no full summary", waitingHistory.every((entry) => !("xml" in entry) && !("calc" in entry) && typeof entry.xmlHash === "string"));
+      expectEqual("app_state counts the history without sending it", [(await app.evaluate(appState)).snapshotHistoryCount, "snapshotHistory" in afterNewerCode], [waitingHistory.length, false]);
+      await app.evaluate(`window.__TAURI__.core.invoke("link_poeninja_character", { url: ${js(duelistCode)} })`);
+      expectEqual("the same share code twice adds no entry", (await app.evaluate(historyOf("_default"))).length, waitingHistory.length);
+      const namedHistory = await app.evaluate(historyOf(CHARACTER));
+      expectTrue(`the named character has its own history (${namedHistory.length})`, namedHistory.length >= 1 && namedHistory.every((entry) => entry.character === CHARACTER));
+      expectTrue("waiting-mode history holds only waiting-mode snapshots", waitingHistory.every((entry) => entry.character === "_default"));
+      expectEqual("the named character's pobb.in entry keeps its link", [namedHistory[0]?.origin, namedHistory[0]?.pageUrl], ["link", "https://pobb.in/demo-pob"]);
+      await sleep(300);
+      expectEqual("saving, opening and keeping a page link sends no request", [buildSrv.requests.slice(requestsBeforePage), uploadSrv.requests.slice(uploadRequestsBeforePage)], [[], []]);
+      await app.evaluate(`window.__TAURI__.core.invoke("select_character", { name: ${js(CHARACTER)} })`);
+      await app.until(`${text("#gr-summary")}.includes("Blood Mage") && ${text("#gr-page-open")} === "Open on pobb.in"`, "the named character keeps its own pobb.in page", 8000);
+      await app.evaluate(`window.__TAURI__.core.invoke("clear_active_character")`);
+      await app.until(`${text("#gr-summary")}.includes("Master at Arms") && ${text("#gr-page-open")} === "Open on poe.ninja"`, "waiting mode keeps its own page link", 8000);
+      await app.evaluate(click("#gr-page-edit"));
+      await app.until(`document.getElementById("gr-page-url")?.value === ${js(savedPage)}`, "Change page link opens the field with the saved link");
+      await app.evaluate(`document.getElementById("gr-page-url").dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }))`);
+      await app.until(`!document.getElementById("gr-page-form") && document.activeElement?.id === "gr-page-edit"`, "Escape closes the field and returns focus");
+      await app.evaluate(click("#gr-page-edit"));
+      await app.until(`Boolean(document.getElementById("gr-page-remove"))`, "a saved page link offers Remove");
+      await app.evaluate(click("#gr-page-remove"));
+      await app.until(`${text("#gr-page-edit")} === "Add page link" && !document.getElementById("gr-page-open")`, "Remove takes the page link away");
+
       await app.evaluate(click("#gr-change-btn"));
       await app.until(`!document.getElementById("gr-link-form").hidden`, "Change opens Gear input for bare host link");
       await app.evaluate(`(() => { const el = document.getElementById("gr-url"); el.value = "pobb.in/demo-pob"; el.dispatchEvent(new Event("input", { bubbles: true })); el.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })); return true; })()`);
       await app.until(`document.getElementById("gr-link-form").hidden && ${text("#gr-summary")}.includes("Blood Mage")`, "bare pobb.in link submits via Enter and loads into Gear", 10_000);
       expectEqual("bare pobb.in link keeps Refresh visible", await app.evaluate(`document.getElementById("gr-refresh-btn").hidden`), false);
+      expectEqual("a pobb.in link load offers its page", await app.evaluate(text("#gr-page-open")), "Open on pobb.in");
+      const pobbinPage = (await app.evaluate(appState)).linkedCharacter.url;
+      await app.evaluate(`window.__TAURI__.core.invoke("link_poeninja_character", { url: ${js(duelistCode)} })`);
+      await app.until(`${text("#gr-summary")}.includes("Master at Arms") && document.getElementById("gr-refresh-btn").hidden`, "a share code after a link load turns Refresh off", 10_000);
+      expectEqual("in waiting mode a code of another character does not take the link of the one before", (await app.evaluate(appState)).linkedCharacter.pageUrl ?? null, null);
+      expectEqual("and offers Add page link", await app.evaluate(text("#gr-page-edit")), "Add page link");
+      const historyBeforeClear = await app.evaluate(historyOf("_default"));
       await app.evaluate(click("#gr-unlink-btn"));
       await app.until(`document.getElementById("gr-summary").hidden === true`, "Clear removes _default snapshot cleanly");
+      const historyAfterClear = await app.evaluate(historyOf("_default"));
+      expectEqual("Clear only unloads: every history entry stays", historyAfterClear, historyBeforeClear);
+      expectEqual("Clear keeps the link in its history entry", [historyAfterClear[0]?.origin, historyAfterClear[0]?.pageUrl ?? null, historyAfterClear[1]?.origin, historyAfterClear[1]?.pageUrl], ["code", null, "link", pobbinPage]);
 
       await app.evaluate(`(() => { const el = document.getElementById("gr-url"); el.value = ${js(duelistCode)}; el.dispatchEvent(new Event("input", { bubbles: true })); return true; })()`);
       await app.evaluate(click("#gr-link-btn"));
       await app.until(`!document.getElementById("gr-summary").hidden && ${text("#gr-summary")}.includes("Master at Arms")`, "Duelist PoB2 share code reloads into waiting mode", 10_000);
+      expectEqual("Clear removed the page link", await app.evaluate(text("#gr-page-edit")), "Add page link");
 
       const nonDuelistBuild = await app.evaluate(`window.__TAURI__.core.invoke("import_build", { source: ${js(JSON.stringify({ name: "Demo Witch Plain", author: "Fixture Author", ascendancy: "Witch1", skills: [{ id: "Metadata/Items/Gems/SkillGemIceNova", level_interval: [1, 80], support_skills: [] }], inventory_slots: [], passives: [{ id: "strength102" }] }))}, name: "Demo Witch Plain" })`);
       await view("tree");
@@ -5066,6 +5319,117 @@ async function pobAppLane(ctx) {
       const scratchAfter = listWorkerScratchDirs(launchedPids);
       const leaked = [...scratchAfter].filter((name) => !scratchBefore.has(name));
       expectEqual("no leftover worker scratch dirs created by pob lane", leaked, []);
+    });
+
+    await check("app: every loaded snapshot keeps its own PoB2 numbers in the character's history, through Clear, restarts and an older data folder", async () => {
+      const env = { APPDATA: emptyAppData, LOCALAPPDATA: emptyLocalAppData, ...releaseSrv.env };
+      const start = async (what) => {
+        app = await launch({ exe: ctx.appExe, home, env });
+        launchedPids.add(app.pid);
+        await app.until(`document.body.dataset.view === "journey"`, what, STARTUP_MS);
+      };
+      const stop = async (what) => {
+        const pid = app.pid;
+        expectEqual(`${what}: the app closes with exit 0`, await app.close(), 0);
+        app = null;
+        await waitFile(() => !processAlive(pid), `${what}: the app process is gone`, 3000);
+      };
+      const atLevel = (level) => encodePobShareCode(syntheticPob2BuildXml().replace('level="75"', `level="${level}"`));
+      const paste = (level) => app.evaluate(`window.__TAURI__.core.invoke("link_poeninja_character", { url: ${js(atLevel(level))} })`);
+      const history = () => app.evaluate(historyOf(null));
+      const numbersFor = (level, what) => app.until(`${historyOf(null)}.then((list) => list.some((entry) => entry.level === ${level}) && list.filter((entry) => entry.level === ${level}).every((entry) => entry.numbers))`, what, 60_000);
+      const calcNow = async () => (await app.evaluate(`window.__TAURI__.core.invoke("pob_status")`)).calc;
+      const defaults = { skillGroup: null, weaponSet: null, bossMode: "" };
+
+      await start("the PoB2 history check starts");
+      const before = (await history()).length;
+      await paste(76);
+      await numbersFor(76, "the level 76 paste gets its PoB2 numbers");
+      await app.until(`window.__TAURI__.core.invoke("pob_status").then((s) => s.calc != null)`, "PoB2 shows the level 76 numbers", 30_000);
+      const calc76 = await calcNow();
+      await paste(76);
+      await paste(77);
+      await numbersFor(77, "the level 77 paste gets its PoB2 numbers");
+      await app.until(`window.__TAURI__.core.invoke("pob_status").then((s) => s.calc != null)`, "PoB2 shows the level 77 numbers", 30_000);
+      const calc77 = await calcNow();
+      const list = await history();
+      expectEqual("two different pastes add two entries and the same paste twice adds none", list.length, before + 2);
+      const [e77, e76] = list;
+      expectEqual("the newest entries are the two pastes", [e77.level, e76.level, e77.origin, e76.origin], [77, 76, "code", "code"]);
+      expectEqual("each entry keeps the numbers PoB2 calculated for it (level 76)", [e76.numbers.life, e76.numbers.ehp, e76.numbers.fullDps], [calc76.life, calc76.ehp, calc76.fullDps]);
+      expectEqual("each entry keeps the numbers PoB2 calculated for it (level 77)", [e77.numbers.life, e77.numbers.ehp, e77.numbers.fullDps], [calc77.life, calc77.ehp, calc77.fullDps]);
+      expectTrue(`the two snapshots have different numbers (life ${e76.numbers.life} and ${e77.numbers.life})`, e76.numbers.life !== e77.numbers.life);
+      expectEqual("history numbers use the default settings and say so", e77.numbers.options, defaults);
+      expectTrue(`history numbers name the PoB2 version, main skill, skill group, weapon set and boss setting (${JSON.stringify([e77.numbers.runtimeVersion, e77.numbers.activeSkillName, e77.numbers.mainSocketGroup, e77.numbers.weaponSet, e77.numbers.bossMode])})`, Boolean(e77.numbers.runtimeVersion) && Boolean(e77.numbers.activeSkillName) && Number.isInteger(e77.numbers.mainSocketGroup) && Number.isInteger(e77.numbers.weaponSet) && typeof e77.numbers.bossMode === "string");
+      expectEqual("app_state counts the entries", (await app.evaluate(appState)).snapshotHistoryCount, list.length);
+
+      await paste(78);
+      await app.until(`window.__TAURI__.core.invoke("pob_status").then((s) => s.calculating)`, "the level 78 calculation is running", 10_000);
+      await paste(79);
+      await numbersFor(78, "the calculation running when the level 79 code was pasted lands on the level 78 entry");
+      await numbersFor(79, "the level 79 paste gets its own numbers");
+      const raced = await history();
+      const e79 = raced.find((entry) => entry.level === 79);
+      const e78 = raced.find((entry) => entry.level === 78);
+      expectTrue(`the level 78 numbers arrived after the level 79 paste (computed ${e78.numbers.computedTsMs}, pasted ${e79.loadedTsMs})`, e78.numbers.computedTsMs >= e79.loadedTsMs);
+      await paste(78);
+      await numbersFor(78, "the level 78 code pasted alone gets numbers");
+      const alone78 = (await history())[0];
+      expectEqual("the late numbers are the level 78 numbers, not the newest paste's", [e78.numbers.life, e78.numbers.ehp], [alone78.numbers.life, alone78.numbers.ehp]);
+      expectTrue("the level 79 entry has its own numbers", e79.numbers.life !== e78.numbers.life);
+
+      await app.evaluate(`location.hash = "#gear"`);
+      await app.until(`document.body.dataset.view === "gear" && !document.getElementById("gr-pob-kpis").hidden && !document.getElementById("gr-pob-recalc").disabled`, "Equipment shows PoB2 numbers before the boss setting changes", 30_000);
+      await app.evaluate(`(() => { const sel = document.getElementById("gr-pob-boss"); sel.value = "Boss"; sel.dispatchEvent(new Event("change", { bubbles: true })); return true; })()`);
+      await app.until(`window.__TAURI__.core.invoke("pob_status").then((s) => s.calc?.bossMode === "Boss")`, "Equipment recalculates with the Map Boss setting", 30_000);
+      await paste(81);
+      await app.until(`window.__TAURI__.core.invoke("pob_status").then((s) => s.calc?.bossMode === "Boss")`, "the next paste is shown with the player's Map Boss setting", 30_000);
+      await numbersFor(81, "a paste shown with the Map Boss setting still gets default numbers in its history");
+      const e81 = (await history())[0];
+      expectEqual("history numbers for a paste shown with Map Boss come from the default settings", [e81.level, e81.numbers.options], [81, defaults]);
+      await sleep(300);
+      expectEqual("the history calculation leaves what Equipment shows and the player's choice alone", [(await calcNow()).bossMode, await app.evaluate(`document.getElementById("gr-pob-boss").value`)], ["Boss", "Boss"]);
+
+      const beforeClear = await history();
+      await app.evaluate(`window.__TAURI__.core.invoke("unlink_poeninja_character", {})`);
+      expectEqual("Clear keeps every history entry", await history(), beforeClear);
+      await stop("history before restart");
+      await start("the app starts again with history");
+      expectEqual("a restart keeps every history entry", await history(), beforeClear);
+
+      await paste(80);
+      await numbersFor(80, "the level 80 paste gets its numbers before the folder is made older");
+      await stop("history before the older data folder");
+      fs.rmSync(path.join(home, "snapshot-history"), { recursive: true, force: true });
+      const older = readJson(path.join(home, "progress.json"));
+      const key = Object.keys(older.linkedCharacters).find((name) => older.linkedCharacters[name].level === 80);
+      older.linkedCharacters[key].fetchedTsMs = 1_700_000_000_000;
+      fs.writeFileSync(path.join(home, "progress.json"), JSON.stringify(older, null, 2));
+      await start("the app starts with a data folder from before snapshot history");
+      const seeded = await history();
+      expectEqual("the loaded snapshot becomes the first entry with its own date", seeded.map((entry) => [entry.loadedTsMs, entry.level, entry.origin]), [[1_700_000_000_000, 80, "before_history"]]);
+      await numbersFor(80, "the first start calculates the first entry's numbers once in the background");
+      await stop("history seeding");
+      await start("the app starts again with numbers for the shown snapshot");
+      await sleep(2000);
+      const quiet = await app.evaluate(`window.__TAURI__.core.invoke("pob_status")`);
+      expectEqual("a later start with numbers in place calculates nothing", [quiet.calc, quiet.calculating], [null, false]);
+      await stop("later start");
+
+      const [folder] = fs.readdirSync(path.join(home, "snapshot-history"));
+      fs.rmSync(path.join(home, "snapshot-history"), { recursive: true, force: true });
+      fs.writeFileSync(path.join(home, "snapshots", `${folder}.xml`), "<PathOfBuilding2><Build level=\"80\"/></PathOfBuilding2");
+      for (const attempt of [1, 2]) {
+        await start(`start ${attempt} with a snapshot PoB2 cannot calculate`);
+        await app.until(`window.__TAURI__.core.invoke("pob_status").then((s) => Boolean(s.error) && !s.calculating)`, `start ${attempt} tries the snapshot PoB2 cannot calculate`, 30_000);
+        await stop(`failed start ${attempt}`);
+      }
+      await start("start 3 with a snapshot PoB2 cannot calculate");
+      await sleep(2000);
+      const givenUp = await app.evaluate(`window.__TAURI__.core.invoke("pob_status")`);
+      expectEqual("after two failed starts the app start leaves the snapshot alone", [givenUp.error ?? null, givenUp.calculating], [null, false]);
+      expectEqual("pob history check problems", app.problems, []);
+      await stop("start after two failures");
     });
   } finally {
     if (app) await app.close().catch(() => null);

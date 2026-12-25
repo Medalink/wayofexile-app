@@ -149,6 +149,9 @@ commands! {
         let snapshot = host.ws.load_snapshot().map_err(text)?;
         val!(snapshot)
     }
+    Plain "snapshot_history" (host, args) {
+        val!(host.ws.snapshot_history(arg!(args, "character", Option<String>).as_deref()).map_err(text)?)
+    }
     Plain "read_local_art" (host, args) {
         let key = arg!(args, "key", String);
         val!(host.ws.read_local_art(&key).ok().flatten())
@@ -275,6 +278,9 @@ commands! {
     }
     Snapshot "clear_manual_passives" (host, _args) { done(host.ws.clear_manual_passives()) }
     Snapshot "unlink_poeninja_character" (host, _args) { done(host.ws.unlink_poeninja_character()) }
+    Snapshot "set_page_link" (host, args) {
+        done(host.ws.set_page_link(arg!(args, "url", Option<String>).as_deref()))
+    }
     Snapshot "accept_snapshot_offer" (host, _args) { done(host.ws.accept_snapshot_offer()) }
     Snapshot "upsert_friend" (host, args) {
         done(host.ws.upsert_friend(
@@ -337,6 +343,8 @@ commands! {
     Desktop "pob_compare_item" (_host, _args) { desktop_only("PoB2 item comparison") }
     Desktop "install_pob_runtime" (_host, _args) { desktop_only("Installing PoB2 runtime") }
     Desktop "refresh_friend" (_host, _args) { desktop_only("Refreshing a friend profile") }
+    Desktop "open_character_page" (_host, _args) { desktop_only("Opening a web page") }
+    Desktop "open_friend_page" (_host, _args) { desktop_only("Opening a web page") }
     Desktop "import_friend_source" (_host, _args) { desktop_only("Importing a friend build") }
     Desktop "sync_guilds" (_host, _args) { desktop_only("Syncing guilds") }
     Desktop "create_guild" (_host, _args) { desktop_only("Creating a guild") }
@@ -429,6 +437,7 @@ pub fn run(args: &[String]) -> CliResult {
     let host = Arc::new(Host {
         ws: open_workspace(&flags)?,
     });
+    drop(host.ws.seed_snapshot_history());
     spawn_watcher(Arc::clone(&host));
     for line in io::stdin().lock().lines() {
         let line = line?;

@@ -11,7 +11,7 @@ use tauri::{AppHandle, Manager};
 use wayofexile_core::import::{
     self, ImportSource, MOBALYTICS_EXPORT_MSG, MaxrollGuide, MaxrollProfileInfo,
 };
-use wayofexile_core::model::{AppSnapshot, BuildSummary};
+use wayofexile_core::model::{AppSnapshot, BuildSummary, SnapshotOrigin};
 use wayofexile_core::upload::payload_hash;
 use wayofexile_core::{Workspace, builds, store};
 
@@ -602,6 +602,14 @@ pub async fn run(
     }
 }
 
+fn link_origin(only_if_url_matches: Option<&str>) -> SnapshotOrigin {
+    if only_if_url_matches.is_some() {
+        SnapshotOrigin::Refresh
+    } else {
+        SnapshotOrigin::Link
+    }
+}
+
 fn now_epoch_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -656,6 +664,7 @@ pub async fn crawl_poeninja_character(
                 "",
                 char_name,
                 only_if_url_matches.as_deref(),
+                link_origin(only_if_url_matches.as_deref()),
             )
         }
         ImportSource::PobbinUrl { id, url } => {
@@ -674,6 +683,7 @@ pub async fn crawl_poeninja_character(
                 "",
                 char_name,
                 only_if_url_matches.as_deref(),
+                link_origin(only_if_url_matches.as_deref()),
             )
         }
         ImportSource::InlinePobCode(code) => {
@@ -683,7 +693,17 @@ pub async fn crawl_poeninja_character(
             } else {
                 &char_key
             };
-            save_poeninja_snapshot(app, &char_key, &xml, "", "", "", char_name, None)
+            save_poeninja_snapshot(
+                app,
+                &char_key,
+                &xml,
+                "",
+                "",
+                "",
+                char_name,
+                None,
+                SnapshotOrigin::Code,
+            )
         }
         ImportSource::InlinePobXml(xml) => {
             let char_name = if char_key == "_default" {
@@ -691,7 +711,17 @@ pub async fn crawl_poeninja_character(
             } else {
                 &char_key
             };
-            save_poeninja_snapshot(app, &char_key, &xml, "", "", "", char_name, None)
+            save_poeninja_snapshot(
+                app,
+                &char_key,
+                &xml,
+                "",
+                "",
+                "",
+                char_name,
+                None,
+                SnapshotOrigin::Xml,
+            )
         }
         _ => Err(
             "Paste a PoB2 share code, PoB2 XML, pobb.in/<id> link, poe.ninja/poe2/pob/<id> link, or poe.ninja/poe2/profile/... / poe.ninja/poe2/builds/... character URL."
@@ -772,7 +802,11 @@ async fn crawl_poeninja_for_key(
         &account,
         &name,
         only_if_url_matches.as_deref(),
-        is_auto,
+        if is_auto {
+            SnapshotOrigin::AutoRefresh
+        } else {
+            link_origin(only_if_url_matches.as_deref())
+        },
     )
 }
 
@@ -789,6 +823,7 @@ fn save_poeninja_snapshot(
     account: &str,
     character_name: &str,
     only_if_url_matches: Option<&str>,
+    origin: SnapshotOrigin,
 ) -> Result<AppSnapshot, String> {
     save_poeninja_snapshot_inner(
         app,
@@ -799,13 +834,13 @@ fn save_poeninja_snapshot(
         account,
         character_name,
         only_if_url_matches,
-        false,
+        origin,
     )
 }
 
 #[allow(
     clippy::too_many_arguments,
-    reason = "internal helper carries snapshot metadata, target character key, and auto-refresh flag"
+    reason = "internal helper carries snapshot metadata, target character key, and snapshot origin"
 )]
 fn save_poeninja_snapshot_inner(
     app: &AppHandle,
@@ -816,8 +851,9 @@ fn save_poeninja_snapshot_inner(
     account: &str,
     character_name: &str,
     only_if_url_matches: Option<&str>,
-    is_auto: bool,
+    origin: SnapshotOrigin,
 ) -> Result<AppSnapshot, String> {
+    let is_auto = origin == SnapshotOrigin::AutoRefresh;
     let workspace = app.state::<Workspace>();
     let prev_xml = if is_auto {
         fs::read_to_string(workspace.paths().snapshot_xml(char_key)).ok()
@@ -846,7 +882,7 @@ fn save_poeninja_snapshot_inner(
     )
     .map_err(text)?;
     let saved = workspace
-        .save_linked_character(char_key, linked, Some(xml), only_if_url_matches)
+        .save_linked_character(char_key, linked, Some(xml), only_if_url_matches, origin)
         .map_err(text)?;
     if !saved {
         return crate::state::snapshot(app);

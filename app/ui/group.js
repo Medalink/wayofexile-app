@@ -1,4 +1,4 @@
-import { h, finite, compact, num, errorText, tauriInvoke } from "./shared.js";
+import { h, finite, compact, num, errorText, tauriInvoke, pageButton } from "./shared.js";
 
 const $ = (id) => document.getElementById(id);
 const setText = (node, text) => {
@@ -301,6 +301,16 @@ export function createGroupController({ call, applySnapshot, toast, renderPaperD
     } else {
       srcEl.hidden = true;
     }
+
+    const friendPage = snap?.friendPages?.[friend.id] ?? null;
+    renderIf("gp-insp-page", JSON.stringify([friend.id, friendPage]), () => {
+      $("gp-insp-page").replaceChildren(pageButton(friendPage, {
+        id: "gp-insp-open",
+        command: "open_friend_page",
+        args: { friendId: friend.id },
+        onError: (msg) => toast(msg, { tone: "danger" }),
+      }) ?? "");
+    });
 
     const passiveIds = lc?.passiveGraphIds ?? [];
     const treeBtn = $("gp-insp-tree");

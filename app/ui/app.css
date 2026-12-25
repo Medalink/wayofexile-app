@@ -1238,6 +1238,12 @@ span.pw-socket-art { inline-size: 80%; block-size: 80%; border-radius: 50%; back
 .gr-char-meta { display: grid; gap: 4px; }
 .gr-char-meta b { font-size: var(--text-lg); color: var(--sd-fg); }
 .gr-char-meta span { font-size: var(--text-sm); color: var(--sd-fg-muted); }
+.gr-page-form { display: grid; gap: 6px; flex: 1 1 100%; max-inline-size: 52rem; }
+.gr-page-row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.gr-page-row .sd-input { flex: 1 1 18rem; min-inline-size: 0; font-size: var(--text-base); }
+.gr-page-error { margin: 0; font-size: var(--text-base); color: var(--sd-danger); }
+.gr-page-error[hidden] { display: none; }
+.gp-insp-page { display: contents; }
 
 .eq-workspace { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; align-items: start; }
 @media (min-width: 1080px) {

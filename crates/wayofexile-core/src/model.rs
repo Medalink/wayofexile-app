@@ -148,6 +148,8 @@ pub struct HealthInfo {
     pub hotkey_errors: BTreeMap<String, String>,
     #[serde(default)]
     pub xp_bar_reads: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub opened_pages: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -841,6 +843,8 @@ pub struct LinkedCharacter {
     pub fetched_ts_ms: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_url: Option<String>,
     #[serde(default)]
     pub passive_graph_ids: Vec<u32>,
     #[serde(default)]
@@ -851,6 +855,169 @@ pub struct LinkedCharacter {
     pub equipped_items: Vec<LinkedGearItem>,
     #[serde(default)]
     pub equipped_skills: Vec<LinkedSkillGroup>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnapshotOrigin {
+    Code,
+    Xml,
+    Link,
+    Refresh,
+    AutoRefresh,
+    LocalFile,
+    BeforeHistory,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotHistoryCalc {
+    pub options: PobCalcOptions,
+    pub summary: PobCalcSummary,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotHistoryEntry {
+    pub id: String,
+    pub character: String,
+    pub loaded_ts_ms: i64,
+    pub origin: SnapshotOrigin,
+    #[serde(default)]
+    pub page_url: Option<String>,
+    pub xml_hash: String,
+    pub character_name: String,
+    pub level: u8,
+    pub class_name: String,
+    pub ascendancy: String,
+    pub league: String,
+    #[serde(default)]
+    pub calc: Option<SnapshotHistoryCalc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotNumbers {
+    pub options: PobCalcOptions,
+    pub runtime_version: String,
+    pub main_socket_group: usize,
+    pub weapon_set: u8,
+    pub boss_mode: String,
+    pub computed_ts_ms: i64,
+    pub active_skill_name: String,
+    pub dps_metric_label: String,
+    pub full_dps: f64,
+    pub combined_dps: f64,
+    pub total_dps: f64,
+    pub ehp: f64,
+    pub life: f64,
+    pub energy_shield: f64,
+    pub mana: f64,
+    pub spirit: f64,
+    pub fire_res: f64,
+    pub cold_res: f64,
+    pub lightning_res: f64,
+    pub chaos_res: f64,
+    pub phys_max_hit: f64,
+    pub fire_max_hit: f64,
+    pub cold_max_hit: f64,
+    pub lightning_max_hit: f64,
+    pub chaos_max_hit: f64,
+}
+
+impl From<&SnapshotHistoryCalc> for SnapshotNumbers {
+    fn from(calc: &SnapshotHistoryCalc) -> Self {
+        let summary = &calc.summary;
+        Self {
+            options: calc.options.clone(),
+            runtime_version: summary.runtime_version.clone(),
+            main_socket_group: summary.main_socket_group,
+            weapon_set: summary.weapon_set,
+            boss_mode: summary.boss_mode.clone(),
+            computed_ts_ms: summary.computed_ts_ms,
+            active_skill_name: summary.active_skill_name.clone(),
+            dps_metric_label: summary.dps_metric_label.clone(),
+            full_dps: summary.full_dps,
+            combined_dps: summary.combined_dps,
+            total_dps: summary.total_dps,
+            ehp: summary.ehp,
+            life: summary.life,
+            energy_shield: summary.energy_shield,
+            mana: summary.mana,
+            spirit: summary.spirit,
+            fire_res: summary.fire_res,
+            cold_res: summary.cold_res,
+            lightning_res: summary.lightning_res,
+            chaos_res: summary.chaos_res,
+            phys_max_hit: summary.phys_max_hit,
+            fire_max_hit: summary.fire_max_hit,
+            cold_max_hit: summary.cold_max_hit,
+            lightning_max_hit: summary.lightning_max_hit,
+            chaos_max_hit: summary.chaos_max_hit,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotHistoryItem {
+    pub id: String,
+    pub character: String,
+    pub loaded_ts_ms: i64,
+    pub origin: SnapshotOrigin,
+    pub page_url: Option<String>,
+    pub xml_hash: String,
+    pub character_name: String,
+    pub level: u8,
+    pub class_name: String,
+    pub ascendancy: String,
+    pub league: String,
+    pub numbers: Option<SnapshotNumbers>,
+}
+
+impl From<&SnapshotHistoryEntry> for SnapshotHistoryItem {
+    fn from(entry: &SnapshotHistoryEntry) -> Self {
+        Self {
+            id: entry.id.clone(),
+            character: entry.character.clone(),
+            loaded_ts_ms: entry.loaded_ts_ms,
+            origin: entry.origin,
+            page_url: entry.page_url.clone(),
+            xml_hash: entry.xml_hash.clone(),
+            character_name: entry.character_name.clone(),
+            level: entry.level,
+            class_name: entry.class_name.clone(),
+            ascendancy: entry.ascendancy.clone(),
+            league: entry.league.clone(),
+            numbers: entry.calc.as_ref().map(SnapshotNumbers::from),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PageLink {
+    pub url: String,
+    pub host: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActivePobXml {
+    pub source: String,
+    pub xml: String,
+    pub char_key: String,
+}
+
+impl LinkedCharacter {
+    pub fn page(&self) -> Option<&str> {
+        [
+            self.page_url.as_deref().unwrap_or_default(),
+            self.url.as_str(),
+        ]
+        .into_iter()
+        .map(str::trim)
+        .find(|url| !url.is_empty())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1376,6 +1543,14 @@ pub struct PobCalcOptions {
     pub boss_mode: String,
 }
 
+impl PobCalcOptions {
+    pub fn is_default(&self) -> bool {
+        self.skill_group.is_none()
+            && self.weapon_set.is_none()
+            && crate::pob_calc::normalize_boss_mode(&self.boss_mode).is_empty()
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct PobSkillOption {
@@ -1554,6 +1729,8 @@ pub struct PobEngineStatus {
     pub has_snapshot_xml: bool,
     pub source: Option<String>,
     pub error: Option<String>,
+    #[serde(default)]
+    pub calculating: bool,
     pub calc: Option<PobCalcSummary>,
 }
 
@@ -1704,6 +1881,12 @@ pub struct AppSnapshot {
     pub linked_poeninja_url: Option<String>,
     #[serde(default)]
     pub linked_character: Option<LinkedCharacter>,
+    #[serde(default)]
+    pub snapshot_history_count: u32,
+    #[serde(default)]
+    pub character_page: Option<PageLink>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub friend_pages: BTreeMap<String, PageLink>,
     #[serde(default)]
     pub allocated_passive_graph_ids: Vec<u32>,
     #[serde(default)]
