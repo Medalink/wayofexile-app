@@ -1,13 +1,10 @@
-import { spawn } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
-import net from "node:net";
 import path from "node:path";
 import zlib from "node:zlib";
-import { js } from "./cdp.mjs";
+import { js, launchApp } from "./cdp.mjs";
 import { MINUTE, logWriter, areaLines, writeFixture } from "./fixture.mjs";
 
-const LAUNCHER = path.join(import.meta.dirname, "hidden-desktop.ps1");
 const LONG_NAME = "ValeriaStormbreakerRune";
 const HOUR = 60 * MINUTE;
 
@@ -52,15 +49,6 @@ const RARE_HELMET_TEXT = [
 ].join("\n");
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-
-const freePort = () =>
-  new Promise((resolve) => {
-    const server = net.createServer();
-    server.listen(0, "127.0.0.1", () => {
-      const { port } = server.address();
-      server.close(() => resolve(port));
-    });
-  });
 
 function encodePobShareCode(xml) {
   return zlib.deflateSync(Buffer.from(xml, "utf8")).toString("base64").replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
@@ -226,52 +214,8 @@ function mockPoeNinjaServer() {
   }));
 }
 
-async function launchWithViewport({ exe, home, env = {} }) {
-  const port = await freePort();
-  const closeFile = path.join(home, "e2e-close-request");
-  fs.rmSync(closeFile, { force: true });
-  const inherited = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(WAYOFEXILE_.*|WEBVIEW2_.*)$/i.test(name)));
-  const launcher = spawn("pwsh", ["-NoProfile", "-File", LAUNCHER, "-Parent", String(process.pid), "-CloseFile", closeFile, "-Exe", exe], {
-    env: {
-      ...inherited,
-      WAYOFEXILE_HOME: home,
-      WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port} --lang=en-US --force-prefers-reduced-motion`,
-      ...env,
-    },
-    stdio: ["ignore", "pipe", "pipe"],
-    windowsHide: true,
-  });
-  let exitCode = null;
-  let stderr = "";
-  const exited = new Promise((resolve) => {
-    launcher.on("exit", (code) => {
-      exitCode = code;
-      resolve(code);
-    });
-  });
-  launcher.stderr.on("data", (d) => { stderr += d; });
-  await new Promise((resolve, reject) => {
-    launcher.stdout.on("data", (d) => {
-      const m = /pid (\d+)/.exec(String(d));
-      if (m) resolve(Number(m[1]));
-    });
-    exited.then((code) => reject(new Error(`launcher ended with exit ${code}: ${stderr.trim()}`)));
-  });
-
-  let page = null;
-  const deadline = Date.now() + 20_000;
-  while (!page && Date.now() < deadline) {
-    page = await fetch(`http://127.0.0.1:${port}/json`, { signal: AbortSignal.timeout(2000) })
-      .then((res) => res.json())
-      .then((targets) => targets.find((target) => target.type === "page" && !/overlay\.html/.test(target.url)) ?? null, () => null);
-    if (!page) await sleep(25);
-  }
-  if (!page) {
-    launcher.kill();
-    throw new Error("no main WebView2 page found within 20 s");
-  }
-
-  const socket = new WebSocket(page.webSocketDebuggerUrl);
+const launchWithViewport = (options) => launchApp(options, async (app) => {
+  const socket = new WebSocket(app.target.webSocketDebuggerUrl);
   await new Promise((resolve, reject) => {
     socket.onopen = resolve;
     socket.onerror = () => reject(new Error("CDP websocket failed"));
@@ -332,19 +276,12 @@ async function launchWithViewport({ exe, home, env = {} }) {
     fs.writeFileSync(file, Buffer.from(result.data, "base64"));
   };
   const close = async () => {
-    fs.writeFileSync(closeFile, "close");
-    const late = new Promise((resolve) => setTimeout(resolve, 10_000, "late").unref());
-    const code = await Promise.race([exited, late]);
-    if (code === "late") {
-      launcher.kill();
-      await exited;
-    }
+    const code = await app.close();
     socket.close();
-    fs.rmSync(closeFile, { force: true });
-    return code === "late" ? null : code;
+    return code;
   };
   return { evaluate, until, setViewport, screenshot, close, problems };
-}
+});
 
 function writeAppShellLog(now) {
   const log = logWriter();

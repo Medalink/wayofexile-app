@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
+import os from "node:os";
 import path from "node:path";
 
 export const EXIT_WINDOW_ON_ACTIVE_DESKTOP = 3;
@@ -8,6 +9,8 @@ export const EXIT_WINDOW_ON_ACTIVE_DESKTOP = 3;
 const LAUNCHER = path.join(import.meta.dirname, "hidden-desktop.ps1");
 const LAUNCH_ATTEMPTS = 2;
 const RETRY_PAUSE_MS = 2500;
+const LOG_TAIL_LINES = 20;
+const MAIN_PAGE = /^(?!.*overlay\.html)/;
 
 class LauncherError extends Error {
   constructor(message, launcherExit) {
@@ -67,16 +70,26 @@ const ownEnvironment = (home, port) => {
   return { ...inherited, WAYOFEXILE_HOME: home, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port} --lang=en-US --force-prefers-reduced-motion` };
 };
 
-async function connect(port, wanted, giveUpAfter, fail) {
-  let page = null;
+const targetsAt = (port) => fetch(`http://127.0.0.1:${port}/json`, { signal: AbortSignal.timeout(ANSWER_MS) }).then((answer) => answer.json());
+
+async function findPage(port, wanted, giveUpAfter) {
   const giveUp = performance.now() + giveUpAfter;
-  while (!page && performance.now() < giveUp) {
-    page = await fetch(`http://127.0.0.1:${port}/json`, { signal: AbortSignal.timeout(ANSWER_MS) })
-      .then((answer) => answer.json())
-      .then((targets) => targets.find((target) => target.type === "page" && wanted.test(target.url)) ?? null, () => null);
-    if (!page) await pause(25);
+  for (;;) {
+    const page = await targetsAt(port).then((targets) => targets.find((target) => target.type === "page" && wanted.test(target.url)) ?? null, () => null);
+    if (page || performance.now() >= giveUp) return page;
+    await pause(25);
   }
-  if (!page) throw fail(`no page matching ${wanted} to attach to within ${giveUpAfter / 1000} s`);
+}
+
+const noPage = (wanted, giveUpAfter) => `no page matching ${wanted} to attach to within ${giveUpAfter / 1000} s`;
+
+async function connect(port, wanted, giveUpAfter, fail) {
+  const page = await findPage(port, wanted, giveUpAfter);
+  if (!page) throw fail(noPage(wanted, giveUpAfter));
+  return session(page, fail);
+}
+
+async function session(page, fail) {
   const socket = new WebSocket(page.webSocketDebuggerUrl);
   await new Promise((resolve, reject) => {
     const late = setTimeout(() => reject(fail(`the DevTools socket did not open within ${ANSWER_MS / 1000} s`)), ANSWER_MS);
@@ -162,22 +175,64 @@ async function connect(port, wanted, giveUpAfter, fail) {
   return { evaluate, until, screenshot, send, problems, detach: () => socket.close() };
 }
 
-export async function launch(options) {
-  let last = null;
-  for (let attempt = 0; attempt < LAUNCH_ATTEMPTS; attempt++) {
-    if (attempt) await pause(RETRY_PAUSE_MS);
-    try {
-      return await start(options);
-    } catch (error) {
-      last = error;
-      const retryable = error instanceof LauncherError && error.launcherExit !== null && error.launcherExit !== EXIT_WINDOW_ON_ACTIVE_DESKTOP;
-      if (!retryable) throw error;
-    }
+const running = (pid) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error.code === "EPERM";
   }
-  throw last;
+};
+
+const devtoolsAnswer = (port) =>
+  targetsAt(port).then(
+    (targets) => [`DevTools port ${port} answered with ${targets.length} targets`, ...targets.map((target) => `  ${target.type} ${target.url.slice(0, 120)}`)],
+    (error) => [`DevTools port ${port} did not answer: ${error.cause?.code ?? error.name}`],
+  );
+
+function logTail(file) {
+  let text;
+  try {
+    text = fs.readFileSync(file, "utf8").trimEnd();
+  } catch (error) {
+    return [`launcher log ${error.code}`];
+  }
+  if (!text) return ["launcher log empty"];
+  return [`launcher log, last ${LOG_TAIL_LINES} lines`, ...text.split(/\r?\n/).slice(-LOG_TAIL_LINES).map((line) => `  ${line}`)];
 }
 
-async function start({ exe, home, env = {} }) {
+export async function launchApp(options, attachTo) {
+  const reasons = [];
+  for (let attempt = 1; ; attempt++) {
+    let app = null;
+    try {
+      app = await openApp(options);
+      return await attachTo(app);
+    } catch (error) {
+      await app?.abandon();
+      const retryable = error instanceof LauncherError && error.launcherExit !== EXIT_WINDOW_ON_ACTIVE_DESKTOP;
+      if (!retryable) throw error;
+      reasons.push(error.message);
+      if (attempt === LAUNCH_ATTEMPTS) throw new LauncherError(reasons.map((reason, i) => `attempt ${i + 1}: ${reason}`).join("\n"), error.launcherExit);
+      process.stdout.write(`launch-retry ${error.message.replace(/\s*\n\s*/g, " | ")}\n`);
+      await pause(RETRY_PAUSE_MS);
+    }
+  }
+}
+
+export const launch = (options) =>
+  launchApp(options, async (app) => {
+    const main = await session(app.target, app.fail);
+    const attach = (urlPattern, ms = 5000) => connect(app.port, urlPattern, ms, (message) => new Error(message));
+    const close = async () => {
+      const code = await app.close();
+      main.detach();
+      return code;
+    };
+    return { ...main, attach, close, pid: app.pid, launcherPid: app.launcherPid, exitCode: app.exitCode };
+  });
+
+async function openApp({ exe, home, env = {} }) {
   const port = await freePort();
   const closeFile = path.join(home, "e2e-close-request");
   fs.rmSync(closeFile, { force: true });
@@ -186,6 +241,7 @@ async function start({ exe, home, env = {} }) {
     stdio: ["ignore", "pipe", "pipe"],
     windowsHide: true,
   });
+  const launcherLog = path.join(os.tmpdir(), `wayofexile-e2e-${launcher.pid}.log`);
   let exitCode = null;
   let stderr = "";
   const exited = new Promise((resolve) => {
@@ -199,30 +255,45 @@ async function start({ exe, home, env = {} }) {
       resolve(exitCode);
     });
   });
-  const startFailed = (message) => new LauncherError(`${message} (launcher exit code ${exitCode})${stderr ? `: ${stderr.trim()}` : ""}`, exitCode);
+  const fail = (message) => new LauncherError(`${message} (launcher exit code ${exitCode})${stderr ? `: ${stderr.trim()}` : ""}`, exitCode);
   launcher.stderr.on("data", (d) => (stderr += d));
   const killLauncher = () => {
     if (exitCode === null) launcher.kill();
   };
   process.on("exit", killLauncher);
-
-  const pid = await new Promise((resolve, reject) => {
-    launcher.stdout.on("data", (d) => {
-      const m = /pid (\d+)/.exec(String(d));
-      if (m) resolve(Number(m[1]));
-    });
-    exited.then((code) => reject(startFailed(`the launcher ended with exit code ${code} before the app started`)));
-  });
-
-  let main;
-  try {
-    main = await connect(port, /^(?!.*overlay\.html)/, ATTACH_MS, startFailed);
-  } catch (error) {
+  const abandon = async () => {
     killLauncher();
+    await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, CLOSE_MS).unref())]);
+    process.off("exit", killLauncher);
+    try {
+      fs.rmSync(launcherLog, { force: true });
+    } catch {}
+  };
+
+  let pid;
+  try {
+    pid = await new Promise((resolve, reject) => {
+      launcher.stdout.on("data", (d) => {
+        const m = /pid (\d+)/.exec(String(d));
+        if (m) resolve(Number(m[1]));
+      });
+      exited.then((code) => reject(fail(`the launcher ended with exit code ${code} before the app started`)));
+    });
+  } catch (error) {
+    await abandon();
     throw error;
   }
 
-  const attach = (urlPattern, ms = 5000) => connect(port, urlPattern, ms, (message) => new Error(message));
+  const target = await findPage(port, MAIN_PAGE, ATTACH_MS);
+  if (!target) {
+    if (exitCode !== null) {
+      await abandon();
+      throw fail(noPage(MAIN_PAGE, ATTACH_MS));
+    }
+    const seen = [`app pid ${pid} ${running(pid) ? "still running" : "gone"}`, ...(await devtoolsAnswer(port)), ...logTail(launcherLog)];
+    await abandon();
+    throw new LauncherError(`${noPage(MAIN_PAGE, ATTACH_MS)} while the launcher was still running\n  ${seen.join("\n  ")}`, null);
+  }
 
   const close = async () => {
     fs.writeFileSync(closeFile, "close");
@@ -232,11 +303,10 @@ async function start({ exe, home, env = {} }) {
       killLauncher();
       await exited;
     }
-    main.detach();
     process.off("exit", killLauncher);
     fs.rmSync(closeFile, { force: true });
     return code === "late" ? null : code;
   };
 
-  return { ...main, attach, close, pid, launcherPid: launcher.pid, exitCode: () => exitCode };
+  return { port, pid, target, launcherPid: launcher.pid, exitCode: () => exitCode, fail, abandon, close };
 }
