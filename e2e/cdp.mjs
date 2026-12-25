@@ -209,12 +209,12 @@ export async function launchApp(options, attachTo) {
       app = await openApp(options);
       return await attachTo(app);
     } catch (error) {
-      await app?.abandon();
+      const leftover = (await app?.abandon()) ?? [];
       const retryable = error instanceof LauncherError && error.launcherExit !== EXIT_WINDOW_ON_ACTIVE_DESKTOP;
       if (!retryable) throw error;
-      reasons.push(error.message);
+      reasons.push([error.message, ...leftover].join("\n  "));
       if (attempt === LAUNCH_ATTEMPTS) throw new LauncherError(reasons.map((reason, i) => `attempt ${i + 1}: ${reason}`).join("\n"), error.launcherExit);
-      process.stdout.write(`launch-retry ${error.message.replace(/\s*\n\s*/g, " | ")}\n`);
+      process.stdout.write(`launch-retry ${reasons.at(-1).replace(/\s*\n\s*/g, " | ")}\n`);
       await pause(RETRY_PAUSE_MS);
     }
   }
@@ -261,6 +261,7 @@ async function openApp({ exe, home, env = {} }) {
     if (exitCode === null) launcher.kill();
   };
   process.on("exit", killLauncher);
+  let pid;
   const abandon = async () => {
     killLauncher();
     await Promise.race([exited, new Promise((resolve) => setTimeout(resolve, CLOSE_MS).unref())]);
@@ -268,9 +269,11 @@ async function openApp({ exe, home, env = {} }) {
     try {
       fs.rmSync(launcherLog, { force: true });
     } catch {}
+    const giveUp = performance.now() + CLOSE_MS;
+    while (pid && running(pid) && performance.now() < giveUp) await pause(100);
+    return pid && running(pid) ? [`app pid ${pid} still running ${CLOSE_MS / 1000} s after its launcher was ended`] : [];
   };
 
-  let pid;
   try {
     pid = await new Promise((resolve, reject) => {
       launcher.stdout.on("data", (d) => {
@@ -291,7 +294,7 @@ async function openApp({ exe, home, env = {} }) {
       throw fail(noPage(MAIN_PAGE, ATTACH_MS));
     }
     const seen = [`app pid ${pid} ${running(pid) ? "still running" : "gone"}`, ...(await devtoolsAnswer(port)), ...logTail(launcherLog)];
-    await abandon();
+    seen.push(...(await abandon()));
     throw new LauncherError(`${noPage(MAIN_PAGE, ATTACH_MS)} while the launcher was still running\n  ${seen.join("\n  ")}`, null);
   }
 
