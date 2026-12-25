@@ -377,11 +377,7 @@ function whereContent(snap, game) {
 }
 
 function penaltyText(run) {
-  if (!finite(run.xpPenaltyPct) || run.xpPenaltyPct >= 100) return null;
-  const level = finite(run.level) ? run.level : null;
-  const area = finite(run.areaLevel) ? run.areaLevel : null;
-  if (level == null || area == null) return `${run.xpPenaltyPct}% XP here`;
-  return `${run.xpPenaltyPct}% XP here: ${level > area ? "over-levelled, move on" : "under-levelled"}`;
+  return finite(run.xpPenaltyPct) && run.xpPenaltyPct < 100 ? `${run.xpPenaltyPct}% XP here` : null;
 }
 
 function xpContent(snap) {

@@ -2884,6 +2884,7 @@ async function appLane(ctx, lane) {
   }
 
   async function buildChecks() {
+    let lastLogMs = 0;
     await check("app: Import build imports Maxroll profiles with caching, pobb.in codes, handles Mobalytics, and removes imported builds", async () => {
       await view("journey");
       await app.until(`${text("#jx-level")} === "14" && ${count("#jx-donow .jx-mini")} > 0`, "level 14 has due steps before importing builds");
@@ -3085,6 +3086,33 @@ async function appLane(ctx, lane) {
       try {
         await mapOverlay.until(`document.querySelector('#hud [data-widget="xp"] .pw-xp-lost') !== null`, "overlay XP widget shows .pw-xp-lost after map death", 8000);
         expectEqual("overlay XP widget shows -1.44M lost", await mapOverlay.evaluate(text('#hud [data-widget="xp"] .pw-xp-lost')), "· -1.44M lost");
+        const xpLineFits = async (scale) => {
+          const seen = await mapOverlay.evaluate(`(() => {
+            const widget = document.querySelector('#hud [data-widget="xp"]');
+            const meta = widget.querySelector(".pw-xp-meta");
+            const probe = meta.cloneNode(false);
+            probe.textContent = "XP";
+            meta.after(probe);
+            const oneLine = probe.getBoundingClientRect().height;
+            probe.remove();
+            const box = widget.getBoundingClientRect();
+            return { text: meta.textContent, height: meta.getBoundingClientRect().height, oneLine, penalty: meta.querySelector(".pw-xp-penalty:not(.pw-xp-lost)")?.textContent.trim() ?? "", lost: meta.querySelector(".pw-xp-lost")?.textContent.trim() ?? "", left: box.left, right: box.right, screen: innerWidth };
+          })()`);
+          expectTrue(`XP line at ${scale}% font shows a combat penalty and a loss (saw ${JSON.stringify(seen)})`, seen.penalty.includes("% XP here") && seen.lost === "· -1.44M lost");
+          expectTrue(`XP line at ${scale}% font is one line (saw ${JSON.stringify(seen)})`, seen.height <= seen.oneLine + 1);
+          expectTrue(`XP penalty at ${scale}% font is the short form (saw ${JSON.stringify(seen)})`, /^· \d+% XP here$/.test(seen.penalty));
+          expectTrue(`XP widget at ${scale}% font stays on screen (saw ${JSON.stringify(seen)})`, seen.left >= 0 && seen.right <= seen.screen);
+        };
+        const fontScale = async (value) => {
+          await app.evaluate(`(() => { const el = document.getElementById("ov-font-scale"); el.value = ${js(String(value))}; el.dispatchEvent(new Event("input", { bubbles: true })); return true; })()`);
+          await waitFile(() => overlayFile().fontScale === Number(value), `overlay.json saves fontScale ${value}`);
+          await mapOverlay.until(`document.getElementById("hud").style.getPropertyValue("--ov-scale") === ${js(String(Number(value) / 100))}`, `overlay applies ${value}% font scale`, 5000);
+        };
+        const fontBefore = await app.evaluate(`document.getElementById("ov-font-scale").value`);
+        await xpLineFits(fontBefore);
+        await fontScale(150);
+        await xpLineFits(150);
+        await fontScale(fontBefore);
         await mapOverlay.until(`!document.querySelector('#hud [data-widget="xprisk"]').hidden`, "xprisk overlay shows outside edit mode during endgame map", 8000);
         const riskInfo = await mapOverlay.evaluate(`(() => {
           const root = document.querySelector('#hud [data-widget="xprisk"]');
@@ -3127,6 +3155,61 @@ async function appLane(ctx, lane) {
         if (ctx.shots) await mapOverlay.screenshot(path.join(ctx.shots, "xp-risk-set.png"));
         await app.evaluate(click('#xp-form [type="button"]'));
         await mapOverlay.until(`Math.abs(parseFloat(document.querySelector('#hud .pw-xprisk-band')?.style.width) - ${riskInfo.width}) < 0.01`, "Use estimate restores the original band");
+
+        const levelUpMs = baseMs - 1000;
+        const deathActiveMs = baseMs + 50_000 - levelUpMs;
+        const readingActiveMs = 11 * MINUTE + 1000;
+        const laterMs = 5 * MINUTE;
+        const runState = `window.__TAURI__.core.invoke("app_state").then((s) => s.run)`;
+        const inLevelSecs = (secs) => `${runState}.then((run) => !run.gameFocused && run.levelTimes.at(-1)?.level === ${mapLevel} && run.levelTimes.at(-1)?.secs === ${secs})`;
+        const autoHide = async (on) => {
+          await view("overlay");
+          if (await app.evaluate(`document.getElementById("ov-autohide").checked`) !== on) await app.evaluate(click("#ov-autohide"));
+          await waitFile(() => (overlayFile().autoHideUnfocused !== false) === on, `overlay.json saves autoHideUnfocused ${on}`);
+          await view("journey");
+        };
+        await autoHide(false);
+        const paceLog = logWriter();
+        paceLog.at(levelUpMs + readingActiveMs, `Generating level 78 area "MapBackwash" with seed 882233`);
+        paceLog.at(levelUpMs + readingActiveMs, "[WINDOW] Lost focus");
+        fs.appendFileSync(fx.clientTxt, paceLog.text());
+        await app.until(inLevelSecs(readingActiveMs / 1000), "eleven active minutes pass after the level-up", 8000);
+        const measured = await app.evaluate(`window.__TAURI__.core.invoke("set_experience", { character: ${js(CHARACTER)}, level: ${mapLevel}, percent: 30 }).then((s) => s.run)`);
+        const needed = measured.xpNeededInLevel;
+        const deathLoss = Math.round(needed * measured.deathXpPenaltyPct / 100);
+        const perMs = Math.min((0.3 * needed + deathLoss) / readingActiveMs, 0.3 * needed / (readingActiveMs - deathActiveMs));
+        const hourly = Math.round(perMs * 3_600_000);
+        expectEqual("one reading after a level-up and a death measures the pace", measured.xpRateMeasured, true);
+        expectTrue(`measured pace counts from the level-up (saw ${measured.xpPerHour}, want ${hourly})`, Math.abs(measured.xpPerHour - hourly) <= 1);
+        expectEqual("projection starts at the reading", measured.projectedXpInLevel, Math.round(0.3 * needed));
+        await app.until(`document.getElementById("xp-rate").textContent === "Measured XP/h"`, "Journey labels the pace as measured");
+        const laterLog = logWriter();
+        laterLog.at(levelUpMs + readingActiveMs, "[WINDOW] Gained focus");
+        laterLog.at(levelUpMs + readingActiveMs + laterMs, `Generating level 78 area "MapBackwash" with seed 882233`);
+        laterLog.at(levelUpMs + readingActiveMs + laterMs, "[WINDOW] Lost focus");
+        fs.appendFileSync(fx.clientTxt, laterLog.text());
+        lastLogMs = levelUpMs + readingActiveMs + laterMs;
+        await app.until(inLevelSecs((readingActiveMs + laterMs) / 1000), "five more active minutes pass", 8000);
+        const later = await app.evaluate(runState);
+        const projected = Math.round(0.3 * needed + laterMs * later.xpPerHour / 3_600_000);
+        expectTrue(`projection moves at the measured pace (saw ${later.projectedXpInLevel}, want ${projected})`, later.xpRateMeasured && Math.abs(later.projectedXpInLevel - projected) <= 1);
+        expectEqual("time to level uses the measured pace", later.ttlSecs, Math.floor((needed - later.projectedXpInLevel) * 3600 / later.xpPerHour));
+        const bandEnd = 100 * later.projectedXpInLevel / needed;
+        const bandWidth = 100 * Math.min(deathLoss, later.projectedXpInLevel) / needed;
+        const band = await mapOverlay.until(`(() => {
+          const node = document.querySelector('#hud .pw-xprisk-band');
+          const track = document.querySelector('#hud .pw-xprisk-track').getBoundingClientRect();
+          const r = node?.getBoundingClientRect();
+          return node && Math.abs(parseFloat(node.style.left) + parseFloat(node.style.width) - ${bandEnd}) < 0.01
+            && { left: parseFloat(node.style.left), width: parseFloat(node.style.width), right: 100 * (r.right - track.left) / track.width };
+        })()`, `XP band ends at the projected ${bandEnd.toFixed(2)}%`);
+        expectTrue(`XP band is the death loss wide and drawn there (saw ${JSON.stringify(band)}, want width ${bandWidth}, end ${bandEnd})`, Math.abs(band.width - bandWidth) < 0.01 && Math.abs(band.right - bandEnd) < 0.2);
+        await app.evaluate(click('#xp-form [type="button"]'));
+        const focusLog = logWriter();
+        focusLog.at(lastLogMs, "[WINDOW] Gained focus");
+        fs.appendFileSync(fx.clientTxt, focusLog.text());
+        await app.until(`${runState}.then((run) => run.gameFocused)`, "the game has focus again");
+        await autoHide(true);
         expectEqual("map death overlay problems", mapOverlay.problems, []);
       } finally {
         mapOverlay.detach();
@@ -3136,9 +3219,10 @@ async function appLane(ctx, lane) {
       await app.evaluate(`(() => { const btn = document.getElementById("jx-timeline-btn"); if (btn && btn.getAttribute("aria-pressed") !== "true") btn.click(); return true; })()`);
       await app.until(`!document.getElementById("jx-atlas").hidden`, "Journey Timeline shows Atlas panel for auto-tracking check", 8000);
       const atlasLog = logWriter();
-      atlasLog.at(baseMs + 115_000, `: You have received 2 Atlas Skill Points.`);
-      atlasLog.at(baseMs + 116_000, `: You have received 2 Breach Atlas Skill Points.`);
-      atlasLog.at(baseMs + 117_000, `: You have received 1 Boss Atlas Skill Point.`);
+      atlasLog.at(lastLogMs + 1000, `: You have received 2 Atlas Skill Points.`);
+      atlasLog.at(lastLogMs + 2000, `: You have received 2 Breach Atlas Skill Points.`);
+      atlasLog.at(lastLogMs + 3000, `: You have received 1 Boss Atlas Skill Point.`);
+      lastLogMs += 3000;
       fs.appendFileSync(fx.clientTxt, atlasLog.text());
       const atlasGame = await app.evaluate(`window.__TAURI__.core.invoke("get_game_data")`);
       const atlasCap = atlasGame.atlas.reduce((sum, tree) => sum + (tree.notables ?? 0), 0);
@@ -3254,7 +3338,7 @@ async function appLane(ctx, lane) {
 
       await view("journey");
       const toSelect = logWriter();
-      areaLines(toSelect, Date.now(), "CharacterSelect", 1);
+      areaLines(toSelect, Math.max(Date.now(), lastLogMs + 1000), "CharacterSelect", 1);
       fs.appendFileSync(fx.clientTxt, toSelect.text());
       await app.until(`${text("#char-btn-name")} === ${js(CHARACTER)} && !document.getElementById("char-state").hidden && ${text("#char-state")} === "Assumed"`, "CharacterSelect keeps last played character assumed in rail", 8000);
       expectEqual("CharacterSelect keeps gate hidden while assumed", await app.evaluate(`document.getElementById("jx-char-gate").hidden`), true);

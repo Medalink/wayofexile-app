@@ -1566,11 +1566,21 @@ fn experience(
     };
     let amount = |r: &ExperienceReading| limit * r.percent / 100.0;
     let estimate = rate_from_records(game, &machine.records);
+    let level_up = level
+        .filter(|_| machine.level_start_certain && manual.is_none() && limit > 0.0)
+        .map(|level| ExperienceReading {
+            level,
+            percent: 0.0,
+            ts_ms: machine.level_changed_at.unwrap_or_default(),
+            active_ms: 0,
+            level_deaths: 0,
+        });
     let measured = last.and_then(|end| {
         let start = readings
             .iter()
             .rev()
             .filter(valid)
+            .chain(level_up.as_ref())
             .find(|r| end.active_ms.saturating_sub(r.active_ms) >= 10 * 60_000)?;
         let duration = end.active_ms.saturating_sub(start.active_ms);
         let mut gain = amount(end) - amount(start);
@@ -1583,6 +1593,8 @@ fn experience(
             let since = end.active_ms - death.level_active_ms;
             if since > 0 {
                 after_floor = after_floor.min(remaining / since as f64);
+            } else if remaining <= 0.0 {
+                after_floor = 0.0;
             }
             let lost = loss(death);
             gain += lost;

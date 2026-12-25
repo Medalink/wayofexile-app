@@ -713,6 +713,7 @@ body { margin: 0; background: var(--sd-canvas); overflow: hidden; }
   --ov-accent: #00d4ff;
   position: relative;
   aspect-ratio: 16 / 9;
+  container-type: inline-size;
   overflow: clip;
   background-color: var(--sd-canvas);
   background-image:
@@ -759,7 +760,7 @@ body { margin: 0; background: var(--sd-canvas); overflow: hidden; }
 html[data-surface="overlay"], html[data-surface="overlay"] body { background: transparent !important; overflow: hidden; margin: 0; min-block-size: 0; }
 .pw-overlay-window { block-size: 100vh; }
 .pw-overlay-window[hidden] { display: none; }
-.pw-hud { --alpha: 0; --ov-scale: 1; --ov-bg: #0c0f15; --ov-fg: #f3f5f8; --ov-accent: #00d4ff; position: fixed; inset: 0; pointer-events: none; }
+.pw-hud { --alpha: 0; --ov-scale: 1; --ov-bg: #0c0f15; --ov-fg: #f3f5f8; --ov-accent: #00d4ff; position: fixed; inset: 0; pointer-events: none; container-type: inline-size; }
 .pw-overlay-window .pw-widget { pointer-events: none; }
 .pw-overlay-window[data-edit="true"] .pw-hud {
   pointer-events: auto;
@@ -789,10 +790,10 @@ html[data-surface="overlay"], html[data-surface="overlay"] body { background: tr
   pointer-events: none;
 }
 .pw-ov-toast[hidden] { display: none; }
-.pw-widget[data-widget="gems"], .pw-widget[data-widget="gear"], .pw-widget[data-widget="xp"] { min-inline-size: 0; max-inline-size: none; }
+.pw-widget[data-widget="gems"], .pw-widget[data-widget="gear"] { min-inline-size: 0; max-inline-size: none; }
 .pw-widget[data-widget="gems"] { translate: 0 -100%; }
 .pw-widget[data-widget="gear"] { translate: -100% -100%; justify-items: end; }
-.pw-widget[data-widget="xp"] { translate: -50% -100%; inline-size: calc(320px * var(--ov-scale, 1)); }
+.pw-widget[data-widget="xp"] { translate: clamp(var(--x, 0) * -1cqw, -50%, (100 - var(--x, 0)) * 1cqw - 100%) -100%; min-inline-size: calc(320px * var(--ov-scale, 1)); max-inline-size: none; white-space: nowrap; }
 .pw-widget[data-widget="xprisk"], .pw-xprisk-value, .pw-xprisk-band { transition-property: none; }
 .pw-widget[data-widget="xprisk"] {
   translate: -50% -100%;
@@ -1655,7 +1656,7 @@ button.gr-skill:focus-visible { outline: 2px solid var(--sd-accent); outline-off
 .pw-xp-track { display: grid; gap: calc(3px * var(--ov-scale, 1)); }
 .pw-xp-bar { position: relative; block-size: calc(12px * var(--ov-scale, 1)); background: url("art/hud/exp-bar.webp") center / 100% 100% no-repeat; }
 .pw-xp-bar i { position: absolute; inset: 22% 1.5%; inline-size: calc(var(--p, 0) * 97%); background: url("art/hud/exp-bar-fill.webp") left center / auto 100% repeat-x; }
-.pw-xp-meta { margin: 0; font-size: max(12px, calc(13px * var(--ov-scale, 1))); color: #d9cba6; }
+.pw-xp-meta { margin: 0; font-size: max(12px, calc(13px * var(--ov-scale, 1))); font-variant-numeric: tabular-nums; color: #d9cba6; }
 .pw-xp-meta b { color: #f1dfae; }
 .pw-xp-penalty { color: var(--sd-danger); }
 .pw-xp-lost, .pw-widget[data-widget="xp"] .pw-meta { font-size: max(12px, calc(13px * var(--ov-scale, 1))); }

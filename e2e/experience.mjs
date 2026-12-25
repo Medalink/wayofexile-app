@@ -7,7 +7,7 @@ import { IpcClient, formatLine, makeWorkspaceDirs } from "./session-owner-sim.mj
 const name = "Mooncrest";
 const start = Date.UTC(2025, 2, 3, 10);
 
-async function play(root, cli, label, test, known = true) {
+async function play(root, cli, label, test, known = true, opening = "level_up") {
   const dir = makeWorkspaceDirs(path.join(root, label));
   const progress = path.join(dir.out, "progress.json");
   fs.writeFileSync(progress, JSON.stringify({ pickedCharacters: [name] }));
@@ -17,6 +17,7 @@ async function play(root, cli, label, test, known = true) {
   const level = (minute, value) => line(minute, "level_up", { name, className: "Witch", level: value });
   const focus = (minute, focused) => line(minute, "focus", { focused });
   const die = minute => line(minute, "death", { name });
+  const whois = minute => line(minute, "whois", { name, className: "Witch", level: 80, league: "Standard", areaId: "MapRustbowl" });
   const ipc = new IpcClient(cli, dir.out);
   const append = async (...events) => {
     fs.appendFileSync(dir.clientTxt, events.join(""));
@@ -26,7 +27,7 @@ async function play(root, cli, label, test, known = true) {
     (await ipc.call("set_experience", { character, level, percent })).run;
   const readings = () => JSON.parse(fs.readFileSync(progress)).experience?.[name] ?? [];
   try {
-    const initial = await append(line(-61, "session_start"), area(-60), known ? level(-60, 79) : "", area(-30), level(0, 80));
+    const initial = await append(line(-61, "session_start"), area(-60), known ? level(-60, 79) : "", area(-30), opening === "whois" ? whois(0) : level(0, 80));
     await test({ initial, append, area, level, focus, die, set, readings, progress, ipc });
   } finally {
     await ipc.close();
@@ -39,25 +40,24 @@ const close = (value, target) => assert(Math.abs(value - target) < 0.01, `expect
 
 export async function experienceCurves({ root, cli }) {
   const failed = [];
-  const verify = async (label, test, known) => {
+  const verify = async (label, test, known, opening) => {
     try {
-      await play(root, cli, label, test, known);
+      await play(root, cli, label, test, known, opening);
     } catch (error) {
       failed.push(label + ": " + error.message);
     }
   };
   for (const [first, second, seconds] of [[30, 35, 10], [41.3, 42, 3], [30, 30, 10], [30, 29, 10], [50, 5, 60], [30, 32, 300], [30, 35, 599]]) {
     await verify("correction-" + first + "-" + second + "-" + seconds, async ({ initial, append, area, set, readings }) => {
-      await append(area(10));
       await set(first);
-      await append(area(10 + seconds / 60));
+      await append(area(seconds / 60));
       const corrected = await set(second);
       close(pct(corrected), second);
       assert.equal(corrected.xpRateMeasured, false);
       assert.equal(corrected.xpPerHour, initial.xpPerHour);
       assert.equal(readings().length, first === 50 || second === 35 && seconds === 10 ? 1 : 2);
       if (first === 50) {
-        await append(area(30), area(41));
+        await append(area(20), area(31));
         close(pace(await set(35)), 60);
       }
     });
@@ -155,12 +155,20 @@ export async function experienceCurves({ root, cli }) {
     await append(area(20));
     await set(30);
     const result = await append(area(-40), die(-35));
-    close(pct(result), 20 + pace(initial) / 12);
+    assert.equal(result.xpRateMeasured, true);
+    close(pct(result), 20 + 30 * 5 / 20);
   });
   await verify("same active time", async ({ append, area, die, set }) => {
     await append(area(20), die(20));
     close(pct(await set(30)), 30);
     close(pct(await append(die(20))), 20);
+  });
+  await verify("one zero reading at the moment of a death", async ({ initial, append, area, die, set }) => {
+    await append(area(20), die(20));
+    const result = await set(0);
+    assert.equal(result.xpRateMeasured, false);
+    assert.equal(result.xpPerHour, initial.xpPerHour);
+    close(pct(result), 0);
   });
   await verify("death between lower values", async ({ append, die, area, set, readings }) => {
     await set(30);
@@ -170,6 +178,53 @@ export async function experienceCurves({ root, cli }) {
     assert.equal(result.xpRateMeasured, true);
     close(pace(result), 30);
   });
+  for (const [death, reading] of [[8, 14], [3, 18]]) {
+    await verify("one reading after a death at minute " + death, async ({ append, area, die, set }) => {
+      await append(die(death), area(12));
+      const result = await set(reading);
+      assert.equal(result.xpRateMeasured, true);
+      close(pace(result), 120);
+      close(pct(result), reading);
+      assert.equal(result.ttlSecs, Math.floor(3600 * (result.xpNeededInLevel - result.projectedXpInLevel) / result.xpPerHour));
+      close(pct(await append(area(20))), reading + 16);
+    });
+  }
+  await verify("one reading before ten minutes", async ({ initial, append, area, set, readings }) => {
+    await append(area(6));
+    const early = await set(6);
+    assert.equal(early.xpRateMeasured, false);
+    assert.equal(early.xpPerHour, initial.xpPerHour);
+    await append(area(12));
+    const later = await set(12);
+    assert.equal(readings().length, 2);
+    assert.equal(later.xpRateMeasured, true);
+    close(pace(later), 60);
+  });
+  await verify("one reading on the next level", async ({ append, area, level, set }) => {
+    await append(area(6));
+    await set(10);
+    await append(level(13, 81), area(25));
+    const result = await set(12, 81);
+    assert.equal(result.xpRateMeasured, true);
+    close(pace(result), 60);
+  });
+  await verify("one reading with a manual level", async ({ initial, ipc, append, area, set }) => {
+    await ipc.call("set_manual_level", { level: 80 });
+    await append(area(12));
+    const result = await set(12);
+    assert.equal(result.xpRateMeasured, false);
+    assert.equal(result.xpPerHour, initial.xpPerHour);
+  });
+  await verify("level running before the log", async ({ append, area, set }) => {
+    await append(area(12));
+    const first = await set(12);
+    assert.equal(first.xpRateMeasured, false);
+    assert.equal(first.xpPerHour, null);
+    await append(area(24));
+    const second = await set(24);
+    assert.equal(second.xpRateMeasured, true);
+    close(pace(second), 60);
+  }, true, "whois");
   await verify("pace unknown", async ({ append, area, set }) => {
     await set(30);
     const result = await append(area(20), area(40));
@@ -278,8 +333,8 @@ export async function experienceCurves({ root, cli }) {
           if (t <= end && count && t % 10 === 0) run = await set(actual(t));
           if (t === end) now = pct(run) - actual(t);
         }
-        const speed = count < 2 ? pace(initial) : count === 2 ? 60 : after * 60;
-        assert.equal(run.xpRateMeasured, count >= 2);
+        const speed = count === 0 ? pace(initial) : count < 3 ? 60 : after * 60;
+        assert.equal(run.xpRateMeasured, count >= 1);
         close(pace(run), speed);
         close(now, count ? 0 : pace(initial) / 6 - 10);
         const projected = actual(end) + now + speed / 2 - (scenario === "deaths" ? end < 15 ? 20 : 10 : 0);
