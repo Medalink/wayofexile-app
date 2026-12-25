@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
+import { activeTimeout } from "./cdp.mjs";
 
 const SOURCE = path.join(import.meta.dirname, "fake-game.cs");
 const CSC = path.join(process.env.WINDIR ?? "C:\\Windows", "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe");
@@ -75,12 +76,12 @@ function startFakeGame(exe, desktop) {
   const next = (ms = 15_000) => (lines.length
     ? Promise.resolve(lines.shift())
     : new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
+      const timer = activeTimeout(() => {
         waiting = null;
         reject(new Error(`the fake game did not answer${stderr ? `: ${stderr.trim()}` : ""}`));
       }, ms);
       waiting = (line) => {
-        clearTimeout(timer);
+        timer.clear();
         resolve(line);
       };
     }));

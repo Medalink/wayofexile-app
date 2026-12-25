@@ -2,7 +2,7 @@ import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import zlib from "node:zlib";
-import { js, launchApp } from "./cdp.mjs";
+import { activeNow, activeTimeout, js, launchApp } from "./cdp.mjs";
 import { MINUTE, logWriter, areaLines, writeFixture } from "./fixture.mjs";
 
 const LONG_NAME = "ValeriaStormbreakerRune";
@@ -240,8 +240,8 @@ const launchWithViewport = (options) => launchApp(options, async (app) => {
   };
   const send = (method, params = {}) => new Promise((resolve, reject) => {
     const id = ++nextId;
-    const timer = setTimeout(() => reject(new Error(`${method} timed out`)), 10_000).unref();
-    waiting.set(id, (msg) => { clearTimeout(timer); resolve(msg); });
+    const timer = activeTimeout(() => reject(new Error(`${method} timed out`)), 10_000).unref();
+    waiting.set(id, (msg) => { timer.clear(); resolve(msg); });
     socket.send(JSON.stringify({ id, method, params }));
   });
   for (const domain of ["Runtime", "Log", "Page"]) await send(`${domain}.enable`);
@@ -253,9 +253,9 @@ const launchWithViewport = (options) => launchApp(options, async (app) => {
     return result.result.value;
   };
   const until = async (expression, what, ms = 8000) => {
-    const end = Date.now() + ms;
+    const end = activeNow() + ms;
     let last;
-    while (Date.now() < end) {
+    while (activeNow() < end) {
       try {
         last = await evaluate(expression);
         if (last) return last;
@@ -491,8 +491,8 @@ export async function appShellChecks({ root, appExe, shots, check, expectEqual, 
     });
 
     await check("shell 2b [uploads 4]: confirmed character syncs once, uploads final timers on focus loss, and does not re-upload on focus gain", async () => {
-      const waitSyncDeadline = Date.now() + 8000;
-      while (syncSrv.payloads.length < 1 && Date.now() < waitSyncDeadline) {
+      const waitSyncDeadline = activeNow() + 8000;
+      while (syncSrv.payloads.length < 1 && activeNow() < waitSyncDeadline) {
         await sleep(200);
       }
       if (syncSrv.payloads.length === 0) {
@@ -511,8 +511,8 @@ export async function appShellChecks({ root, appExe, shots, check, expectEqual, 
       focusLoss.at(ts, "[WINDOW] Lost focus");
       fs.appendFileSync(fx.clientTxt, focusLoss.text());
       await app.until(`window.__TAURI__.core.invoke("app_state").then((s) => !s.run.gameFocused)`, "game focus loss ingested", 8000);
-      const deadline = Date.now() + 36_000;
-      while (syncSrv.payloads.length < afterConfirmCount + 1 && Date.now() < deadline) {
+      const deadline = activeNow() + 36_000;
+      while (syncSrv.payloads.length < afterConfirmCount + 1 && activeNow() < deadline) {
         await sleep(500);
       }
       expectEqual("focus loss uploaded final timers once", syncSrv.payloads.length, afterConfirmCount + 1);
@@ -528,8 +528,8 @@ export async function appShellChecks({ root, appExe, shots, check, expectEqual, 
       focusGain.at(Date.now(), "[WINDOW] Gained focus");
       fs.appendFileSync(fx.clientTxt, focusGain.text());
       await app.until(`window.__TAURI__.core.invoke("app_state").then((s) => s.run.gameFocused)`, "game focus gain ingested", 8000);
-      const gainWaitDeadline = Date.now() + 32_000;
-      while (Date.now() < gainWaitDeadline) {
+      const gainWaitDeadline = activeNow() + 32_000;
+      while (activeNow() < gainWaitDeadline) {
         if (syncSrv.payloads.length > afterConfirmCount + 1) break;
         await sleep(500);
       }
@@ -822,8 +822,8 @@ export async function appShellChecks({ root, appExe, shots, check, expectEqual, 
       await app.until(`window.__TAURI__.core.invoke("app_state").then((s) => s.run.areaId === "HideoutTiny")`, "watcher saw HideoutTiny", 8000);
       const afterHideout = await app.evaluate(`window.__TAURI__.core.invoke("app_state").then((s) => ({ hasGrade: Boolean(s.lastGradedItem), char: s.activeCharacter, build: s.activeBuild?.id }))`);
 
-      const deadline = Date.now() + 10_000;
-      while (ninjaSrv.requests.filter((r) => r === "GET /poe2/pob/raw/overview/code").length <= fetchCountBefore && Date.now() < deadline) {
+      const deadline = activeNow() + 10_000;
+      while (ninjaSrv.requests.filter((r) => r === "GET /poe2/pob/raw/overview/code").length <= fetchCountBefore && activeNow() < deadline) {
         await sleep(200);
       }
       const afterCount = ninjaSrv.requests.filter((r) => r === "GET /poe2/pob/raw/overview/code").length;

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import http from "node:http";
-import { launch, js, STARTUP_MS, waitFile } from "./cdp.mjs";
+import { activeNow, launch, js, STARTUP_MS, waitFile } from "./cdp.mjs";
 import { mockSyncServer } from "./app-shell.mjs";
 import { areaLines, buildPlannerJson, logWriter } from "./fixture.mjs";
 import { proofBuilds, TEST_RING } from "./pob-advisor.mjs";
@@ -763,8 +763,8 @@ Implicits: 0
         assert.deepEqual((await gradeRing()).pobImpact, normalRing);
         const first = workerIn(dir);
         await watchEngine();
-        const used = performance.now();
-        while (performance.now() - used < secs * 1500) {
+        const used = activeNow();
+        while (activeNow() - used < secs * 1500) {
           await new Promise((resolve) => setTimeout(resolve, 2000));
           assert.deepEqual(await invoke(app, "pob_compare_item", { raw: TEST_RING }), normalRing);
         }
@@ -818,9 +818,9 @@ Implicits: 0
         await waitFile(() => scratchOf(dir).length, "a retry starts a PoB2 worker", 10000);
         const second = await invoke(app, "pob_advice", { character, retry: true });
         assert(second.generation > first.generation && second.status === "loading", "the second retry replaces the first while its build loads");
-        const deadline = performance.now() + 60000;
+        const deadline = activeNow() + 60000;
         let retried = second;
-        while (retried.status === "loading" && performance.now() < deadline) {
+        while (retried.status === "loading" && activeNow() < deadline) {
           await new Promise((resolve) => setTimeout(resolve, 250));
           retried = await page();
         }
@@ -893,12 +893,12 @@ Implicits: 0
           await closeLeavesNoWorker(dir);
         });
       const finishedPage = async (generation) => {
-        const deadline = performance.now() + 90000;
+        const deadline = activeNow() + 90000;
         for (;;) {
           const current = await page();
           if (current.generation === generation && current.status !== "loading" && current.priceStatus !== "loading")
             return current;
-          assert(performance.now() < deadline, "calculation " + generation + " did not finish");
+          assert(activeNow() < deadline, "calculation " + generation + " did not finish");
           await new Promise((resolve) => setTimeout(resolve, 250));
         }
       };

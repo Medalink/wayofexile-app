@@ -34,16 +34,60 @@ const UNSAFE_IN_CODE = { "<": "\\u003C", ">": "\\u003E", "/": "\\u002F" };
 
 export const SLOW_WAIT_MS = 300;
 
+const ACTIVE_TICK_MS = 250;
+const SUSPEND_GAP_MS = 2500;
+const activeClock = { lastTick: performance.now(), suspendedMs: 0 };
+
+export function activeNow() {
+  const now = performance.now();
+  const gap = now - activeClock.lastTick;
+  if (gap > SUSPEND_GAP_MS) activeClock.suspendedMs += gap - ACTIVE_TICK_MS;
+  activeClock.lastTick = now;
+  return now - activeClock.suspendedMs;
+}
+
+export function activeTimeout(fn, ms) {
+  const deadline = activeNow() + ms;
+  let timer;
+  let cleared = false;
+  let unrefd = false;
+  const check = () => {
+    if (cleared) return;
+    const remaining = deadline - activeNow();
+    if (remaining > 0) {
+      timer = setTimeout(check, Math.max(1, Math.ceil(remaining)));
+      if (unrefd) timer.unref();
+      return;
+    }
+    cleared = true;
+    fn();
+  };
+  timer = setTimeout(check, ms);
+  return {
+    clear() {
+      cleared = true;
+      clearTimeout(timer);
+    },
+    unref() {
+      unrefd = true;
+      timer.unref();
+      return this;
+    },
+  };
+}
+
+setInterval(activeNow, ACTIVE_TICK_MS).unref();
+
 export function noteSlowWait(started, what) {
-  const took = performance.now() - started;
+  const took = activeNow() - started;
   if (took >= SLOW_WAIT_MS) process.stdout.write(`     wait ${String(Math.round(took)).padStart(5)}ms  ${what.split("\n")[0]}\n`);
 }
 
 export async function waitFile(predicate, what, ms = 5000) {
-  const started = performance.now();
+  const started = activeNow();
   const end = started + ms;
   let last = "";
-  while (performance.now() < end) {
+  while (activeNow() < end) {
     try {
       const value = predicate();
       if (value) {
@@ -70,13 +114,17 @@ const ownEnvironment = (home, port) => {
   return { ...inherited, WAYOFEXILE_HOME: home, WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-port=${port} --lang=en-US --force-prefers-reduced-motion` };
 };
 
-const targetsAt = (port) => fetch(`http://127.0.0.1:${port}/json`, { signal: AbortSignal.timeout(ANSWER_MS) }).then((answer) => answer.json());
+const targetsAt = (port) => {
+  const controller = new AbortController();
+  const timer = activeTimeout(() => controller.abort(new DOMException("The operation was aborted due to timeout", "TimeoutError")), ANSWER_MS).unref();
+  return fetch(`http://127.0.0.1:${port}/json`, { signal: controller.signal }).then((answer) => answer.json()).finally(() => timer.clear());
+};
 
 async function findPage(port, wanted, giveUpAfter) {
-  const giveUp = performance.now() + giveUpAfter;
+  const giveUp = activeNow() + giveUpAfter;
   for (;;) {
     const page = await targetsAt(port).then((targets) => targets.find((target) => target.type === "page" && wanted.test(target.url)) ?? null, () => null);
-    if (page || performance.now() >= giveUp) return page;
+    if (page || activeNow() >= giveUp) return page;
     await pause(25);
   }
 }
@@ -92,13 +140,13 @@ async function connect(port, wanted, giveUpAfter, fail) {
 async function session(page, fail) {
   const socket = new WebSocket(page.webSocketDebuggerUrl);
   await new Promise((resolve, reject) => {
-    const late = setTimeout(() => reject(fail(`the DevTools socket did not open within ${ANSWER_MS / 1000} s`)), ANSWER_MS);
+    const late = activeTimeout(() => reject(fail(`the DevTools socket did not open within ${ANSWER_MS / 1000} s`)), ANSWER_MS);
     socket.onopen = () => {
-      clearTimeout(late);
+      late.clear();
       resolve();
     };
     socket.onerror = () => {
-      clearTimeout(late);
+      late.clear();
       reject(fail("the DevTools socket did not open"));
     };
   });
@@ -128,9 +176,9 @@ async function session(page, fail) {
   const send = (method, params = {}) =>
     new Promise((resolve, reject) => {
       const id = ++next;
-      const timer = setTimeout(() => reject(new Error(`${method} got no answer in 10 s`)), 10000).unref();
+      const timer = activeTimeout(() => reject(new Error(`${method} got no answer in 10 s`)), 10000).unref();
       waiting.set(id, (msg) => {
-        clearTimeout(timer);
+        timer.clear();
         resolve(msg);
       });
       socket.send(JSON.stringify({ id, method, params }));
@@ -145,7 +193,7 @@ async function session(page, fail) {
   };
 
   const until = async (expression, what, ms = 5000) => {
-    const started = performance.now();
+    const started = activeNow();
     const end = started + ms;
     let seen;
     for (;;) {
@@ -158,11 +206,11 @@ async function session(page, fail) {
       } catch (error) {
         seen = error.message;
       }
-      if (performance.now() > end) {
+      if (activeNow() > end) {
         const text = await evaluate(`document.body.innerText.replace(/\\s+/g, " ").slice(0, 300)`).catch(() => "");
         throw new Error(`${what}\n  not true after ${ms} ms\n  last value ${JSON.stringify(seen)?.slice(0, 200)}\n  page text  ${JSON.stringify(text)}`);
       }
-      await pause(performance.now() - started < 100 ? 5 : 20);
+      await pause(activeNow() - started < 100 ? 5 : 20);
     }
   };
 
@@ -269,8 +317,8 @@ async function openApp({ exe, home, env = {} }) {
     try {
       fs.rmSync(launcherLog, { force: true });
     } catch {}
-    const giveUp = performance.now() + CLOSE_MS;
-    while (pid && running(pid) && performance.now() < giveUp) await pause(100);
+    const giveUp = activeNow() + CLOSE_MS;
+    while (pid && running(pid) && activeNow() < giveUp) await pause(100);
     return pid && running(pid) ? [`app pid ${pid} still running ${CLOSE_MS / 1000} s after its launcher was ended`] : [];
   };
 

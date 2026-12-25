@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
 import path from "node:path";
+import { activeTimeout } from "./cdp.mjs";
 import { CHARACTER, CLASS, logWriter } from "./fixture.mjs";
 import { commandDrift, driftProblems } from "../tools/dev/commands-check.mjs";
 
@@ -17,8 +18,15 @@ const freePort = () =>
     });
   });
 
-const within = (promise, what) =>
-  Promise.race([promise, new Promise((_, reject) => setTimeout(() => reject(new Error(`${what} did not happen within ${SMOKE_MS / 1000} s`)), SMOKE_MS).unref())]);
+const within = (promise, what) => {
+  let timer;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timer = activeTimeout(() => reject(new Error(`${what} did not happen within ${SMOKE_MS / 1000} s`)), SMOKE_MS).unref();
+    }),
+  ]).finally(() => timer.clear());
+};
 
 function startServer(cli, port) {
   const child = spawn(process.execPath, [SERVE, "--port", String(port), "--cli", cli], { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
@@ -84,7 +92,9 @@ export async function devhostSmoke({ cli }) {
     const refused = await ipc("update_install");
     if (refused.ok || !/desktop app only/.test(refused.error)) throw new Error(`a desktop-only command should say so: ${JSON.stringify(refused)}`);
 
-    const events = await fetch(`${base}/events`, { signal: AbortSignal.timeout(SMOKE_MS) });
+    const eventsAbort = new AbortController();
+    const eventsTimer = activeTimeout(() => eventsAbort.abort(new DOMException("The operation was aborted due to timeout", "TimeoutError")), SMOKE_MS).unref();
+    const events = await fetch(`${base}/events`, { signal: eventsAbort.signal }).finally(() => eventsTimer.clear());
     const log = logWriter();
     log.at(Date.now(), `: ${CHARACTER} (${CLASS}) is now level 12`);
     fs.appendFileSync(state.value.health.clientLogPath, log.text());
