@@ -1864,9 +1864,9 @@ async function appLane(ctx, lane) {
 
     if (builds) {
       await check("app: page links and snapshot history survive restarts, a damaged history file loses only itself, and older data folders load and get their first entry", async () => {
-        const relaunch = async (what) => {
+        const relaunch = async (what, startView = "journey") => {
           app = await launch({ exe: ctx.appExe, home, env: { WAYOFEXILE_UPDATE_BASE: feed.base, ...buildSrv.env } });
-          await app.until(`document.body.dataset.view === "journey"`, what, STARTUP_MS);
+          await app.until(`document.body.dataset.view === ${js(startView)} && document.getElementById("m-patch").textContent !== "-"`, what, STARTUP_MS);
           await app.evaluate(`window.__TAURI__.core.invoke("clear_active_character")`);
           await view("gear");
         };
@@ -1876,7 +1876,7 @@ async function appLane(ctx, lane) {
           app = null;
           await waitFile(() => !processAlive(pid), `${what}: the app process is gone`, 2000);
         };
-        await relaunch("the app starts to save a page link before a restart");
+        await relaunch("the app starts to save a page link before a restart", "advisor");
         await app.evaluate(`window.__TAURI__.core.invoke("select_character", { name: ${js(CHARACTER)} })`);
         await app.evaluate(`window.__TAURI__.core.invoke("link_poeninja_character", { url: "https://pobb.in/demo-pob" })`);
         await app.until(`${text("#gr-summary")}.includes("Blood Mage") && ${text("#gr-page-open")} === "Open on pobb.in"`, "the named character loads from a pobb.in link before a restart", 10_000);
@@ -1944,7 +1944,7 @@ async function appLane(ctx, lane) {
         const oldDates = { _default: 1_700_000_000_000, [CHARACTER]: Date.now() + 365 * 24 * 3600 * 1000 };
         for (const [key, ts] of Object.entries(oldDates)) beforeHistory.linkedCharacters[key].fetchedTsMs = ts;
         fs.writeFileSync(path.join(home, "progress.json"), JSON.stringify(beforeHistory, null, 2));
-        await relaunch("the app starts with a data folder from before snapshot history");
+        await relaunch("the app starts with a data folder from before snapshot history", "advisor");
         for (const [key, ts] of Object.entries(oldDates)) {
           const seeded = await app.evaluate(historyOf(key));
           expectEqual(`${key}: the loaded snapshot becomes the first history entry, dated when it was loaded`, seeded.map((entry) => [entry.character, entry.loadedTsMs, entry.level]), [[key, ts, beforeHistory.linkedCharacters[key].level]]);
@@ -1958,7 +1958,7 @@ async function appLane(ctx, lane) {
         await app.evaluate(`window.__TAURI__.core.invoke("link_poeninja_character", { url: ${js(bloodMageCode(43))} })`);
         expectEqual("the same code again is judged against the snapshot in use and adds nothing", (await app.evaluate(historyOf(CHARACTER))).length, 2);
         await closeApp("history seeding");
-        await relaunch("the app starts again after seeding");
+        await relaunch("the app starts again after seeding", "advisor");
         expectEqual("seeding happens once", (await app.evaluate(historyOf("_default"))).length, 1);
         noProblems("page link and history restarts");
         await closeApp("after seeding");
