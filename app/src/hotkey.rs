@@ -10,7 +10,7 @@ use wayofexile_core::model::OverlayHotkeys;
 
 use crate::home;
 #[cfg(windows)]
-use crate::{clipboard, state};
+use crate::{clipboard, state, xp_reader};
 
 #[cfg(windows)]
 const ID_TOGGLE_OVERLAY: i32 = 1;
@@ -18,6 +18,8 @@ const ID_TOGGLE_OVERLAY: i32 = 1;
 const ID_TOGGLE_EDIT: i32 = 2;
 #[cfg(windows)]
 const ID_COPY_VENDOR: i32 = 3;
+#[cfg(windows)]
+const ID_READ_XP: i32 = 4;
 
 const MOD_ALT_BIT: u32 = 0x0001;
 const MOD_CTRL_BIT: u32 = 0x0002;
@@ -77,6 +79,7 @@ struct DesiredChords {
     toggle_overlay: Option<Chord>,
     toggle_edit: Option<Chord>,
     copy_vendor: Option<Chord>,
+    read_xp: Option<Chord>,
 }
 
 static LAST_ERRORS: Mutex<BTreeMap<String, String>> = Mutex::new(BTreeMap::new());
@@ -145,7 +148,8 @@ pub fn normalize_hotkeys(hotkeys: &OverlayHotkeys) -> Result<OverlayHotkeys, Str
     let toggle_overlay = parse_optional(hotkeys.toggle_overlay.as_deref())?;
     let toggle_edit = parse_optional(hotkeys.toggle_edit.as_deref())?;
     let copy_vendor = parse_optional(hotkeys.copy_vendor.as_deref())?;
-    let labels: Vec<&str> = [&toggle_overlay, &toggle_edit, &copy_vendor]
+    let read_xp = parse_optional(hotkeys.read_xp.as_deref())?;
+    let labels: Vec<&str> = [&toggle_overlay, &toggle_edit, &copy_vendor, &read_xp]
         .into_iter()
         .flatten()
         .map(|chord| chord.label.as_str())
@@ -161,6 +165,7 @@ pub fn normalize_hotkeys(hotkeys: &OverlayHotkeys) -> Result<OverlayHotkeys, Str
         toggle_overlay: toggle_overlay.map(|c| c.label),
         toggle_edit: toggle_edit.map(|c| c.label),
         copy_vendor: copy_vendor.map(|c| c.label),
+        read_xp: read_xp.map(|c| c.label),
     })
 }
 
@@ -177,34 +182,21 @@ fn set_errors(next: BTreeMap<String, String>) {
 
 pub fn sync(app: &AppHandle, hotkeys: &OverlayHotkeys) -> BTreeMap<String, String> {
     let mut errs = BTreeMap::new();
-    let desired = DesiredChords {
-        toggle_overlay: match parse_optional(hotkeys.toggle_overlay.as_deref()) {
-            Ok(val) => val,
-            Err(err) => {
-                errs.insert("toggleOverlay".to_owned(), err);
-                None
-            }
-        },
-        toggle_edit: match parse_optional(hotkeys.toggle_edit.as_deref()) {
-            Ok(val) => val,
-            Err(err) => {
-                errs.insert("toggleEdit".to_owned(), err);
-                None
-            }
-        },
-        copy_vendor: match parse_optional(hotkeys.copy_vendor.as_deref()) {
-            Ok(val) => val,
-            Err(err) => {
-                errs.insert("copyVendor".to_owned(), err);
-                None
-            }
-        },
+    let mut chord = |key: &str, raw: Option<&String>| match parse_optional(raw.map(String::as_str))
+    {
+        Ok(val) => val,
+        Err(err) => {
+            errs.insert(key.to_owned(), err);
+            None
+        }
     };
-    if home::is_isolated() {
-        set_errors(errs.clone());
-        return errs;
-    }
-    let os_errors = apply_os_hotkeys(app, desired);
+    let desired = DesiredChords {
+        toggle_overlay: chord("toggleOverlay", hotkeys.toggle_overlay.as_ref()),
+        toggle_edit: chord("toggleEdit", hotkeys.toggle_edit.as_ref()),
+        copy_vendor: chord("copyVendor", hotkeys.copy_vendor.as_ref()),
+        read_xp: chord("readXp", hotkeys.read_xp.as_ref()),
+    };
+    let os_errors = apply_os_hotkeys(app, desired, !home::is_isolated());
     for (key, value) in os_errors {
         errs.entry(key).or_insert(value);
     }
@@ -259,6 +251,10 @@ fn dispatch_hotkey(app: &AppHandle, id: i32) {
                 let _ = app.emit("wayofexile:hotkey-toast", message);
             }
         }
+        ID_READ_XP => {
+            let message = xp_reader::read_on_press(app);
+            let _ = app.emit("wayofexile:hotkey-toast", message);
+        }
         _ => {}
     }
 }
@@ -280,7 +276,8 @@ mod platform_hotkey {
     };
 
     use super::{
-        Chord, DesiredChords, ID_COPY_VENDOR, ID_TOGGLE_EDIT, ID_TOGGLE_OVERLAY, dispatch_hotkey,
+        Chord, DesiredChords, ID_COPY_VENDOR, ID_READ_XP, ID_TOGGLE_EDIT, ID_TOGGLE_OVERLAY,
+        dispatch_hotkey,
     };
 
     const ERROR_HOTKEY_ALREADY_REGISTERED: u32 = 1409;
@@ -289,10 +286,12 @@ mod platform_hotkey {
 
     struct SyncRequest {
         desired: DesiredChords,
+        register: bool,
         reply: mpsc::Sender<BTreeMap<String, String>>,
     }
 
     static THREAD_ID: Mutex<Option<u32>> = Mutex::new(None);
+    static ACTIVE: Mutex<Vec<i32>> = Mutex::new(Vec::new());
     static PENDING: Mutex<Option<SyncRequest>> = Mutex::new(None);
     static SYNC_LOCK: Mutex<()> = Mutex::new(());
 
@@ -306,6 +305,9 @@ mod platform_hotkey {
         }
         if desired.copy_vendor.is_some() {
             errs.insert("copyVendor".to_owned(), msg.to_owned());
+        }
+        if desired.read_xp.is_some() {
+            errs.insert("readXp".to_owned(), msg.to_owned());
         }
         errs
     }
@@ -336,7 +338,16 @@ mod platform_hotkey {
     }
 
     fn unregister_all() {
-        for id in [ID_TOGGLE_OVERLAY, ID_TOGGLE_EDIT, ID_COPY_VENDOR] {
+        ACTIVE
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clear();
+        for id in [
+            ID_TOGGLE_OVERLAY,
+            ID_TOGGLE_EDIT,
+            ID_COPY_VENDOR,
+            ID_READ_XP,
+        ] {
             // SAFETY: unregisters hotkeys owned by this thread; missing IDs are a harmless no-op.
             unsafe {
                 UnregisterHotKey(std::ptr::null_mut(), id);
@@ -344,21 +355,32 @@ mod platform_hotkey {
         }
     }
 
-    fn apply_on_thread(desired: &DesiredChords) -> BTreeMap<String, String> {
+    fn apply_on_thread(desired: &DesiredChords, register: bool) -> BTreeMap<String, String> {
         unregister_all();
         let mut errs = BTreeMap::new();
+        let mut active = Vec::new();
         let slots = [
             (ID_TOGGLE_OVERLAY, "toggleOverlay", &desired.toggle_overlay),
             (ID_TOGGLE_EDIT, "toggleEdit", &desired.toggle_edit),
             (ID_COPY_VENDOR, "copyVendor", &desired.copy_vendor),
+            (ID_READ_XP, "readXp", &desired.read_xp),
         ];
         for (id, key, chord) in slots {
-            if let Some(chord) = chord
-                && let Err(err) = register_one(id, chord)
-            {
-                errs.insert(key.to_owned(), err);
+            let Some(chord) = chord else {
+                continue;
+            };
+            match if register {
+                register_one(id, chord)
+            } else {
+                Ok(())
+            } {
+                Ok(()) => active.push(id),
+                Err(err) => {
+                    errs.insert(key.to_owned(), err);
+                }
             }
         }
+        *ACTIVE.lock().unwrap_or_else(PoisonError::into_inner) = active;
         errs
     }
 
@@ -394,12 +416,19 @@ mod platform_hotkey {
                                 .unwrap_or_else(PoisonError::into_inner)
                                 .take();
                             if let Some(req) = req {
-                                let errs = apply_on_thread(&req.desired);
+                                let errs = apply_on_thread(&req.desired, req.register);
                                 let _ = req.reply.send(errs);
                             }
                         }
                         WM_HOTKEY => {
                             let id = msg.wParam as i32;
+                            if !ACTIVE
+                                .lock()
+                                .unwrap_or_else(PoisonError::into_inner)
+                                .contains(&id)
+                            {
+                                continue;
+                            }
                             let app_for_dispatch = handle.clone();
                             let _ = std::thread::Builder::new()
                                 .name("wayofexile-hotkey-run".to_owned())
@@ -418,11 +447,16 @@ mod platform_hotkey {
         Some(tid)
     }
 
-    pub fn apply(app: &AppHandle, desired: DesiredChords) -> BTreeMap<String, String> {
+    pub fn apply(
+        app: &AppHandle,
+        desired: DesiredChords,
+        register: bool,
+    ) -> BTreeMap<String, String> {
         let _sync_guard = SYNC_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         let any = desired.toggle_overlay.is_some()
             || desired.toggle_edit.is_some()
-            || desired.copy_vendor.is_some();
+            || desired.copy_vendor.is_some()
+            || desired.read_xp.is_some();
         let tid = if any {
             ensure_thread(app)
         } else {
@@ -437,8 +471,11 @@ mod platform_hotkey {
         };
         let (tx, rx) = mpsc::channel();
         let fallback_desired = desired.clone();
-        *PENDING.lock().unwrap_or_else(PoisonError::into_inner) =
-            Some(SyncRequest { desired, reply: tx });
+        *PENDING.lock().unwrap_or_else(PoisonError::into_inner) = Some(SyncRequest {
+            desired,
+            register,
+            reply: tx,
+        });
         // SAFETY: posts our private WM_SYNC message to the hotkey thread's active message queue.
         let posted = unsafe { PostThreadMessageW(tid, WM_SYNC, 0, 0) };
         if posted == 0 {
@@ -478,8 +515,12 @@ mod platform_hotkey {
 }
 
 #[cfg(windows)]
-fn apply_os_hotkeys(app: &AppHandle, desired: DesiredChords) -> BTreeMap<String, String> {
-    platform_hotkey::apply(app, desired)
+fn apply_os_hotkeys(
+    app: &AppHandle,
+    desired: DesiredChords,
+    register: bool,
+) -> BTreeMap<String, String> {
+    platform_hotkey::apply(app, desired, register)
 }
 
 #[cfg(windows)]
@@ -488,7 +529,11 @@ fn stop_os_thread() {
 }
 
 #[cfg(not(windows))]
-fn apply_os_hotkeys(_app: &AppHandle, _desired: DesiredChords) -> BTreeMap<String, String> {
+fn apply_os_hotkeys(
+    _app: &AppHandle,
+    _desired: DesiredChords,
+    _register: bool,
+) -> BTreeMap<String, String> {
     BTreeMap::new()
 }
 

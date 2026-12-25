@@ -1008,6 +1008,7 @@ span.pw-socket-art { inline-size: 80%; block-size: 80%; border-radius: 50%; back
 .pw-hk-key { font-family: var(--sd-font-mono); min-inline-size: 11rem; justify-content: center; }
 .pw-hk-err { grid-column: 1 / -1; margin: 0; font-size: var(--text-2xs); color: var(--sd-danger); }
 .pw-hk-err[hidden] { display: none; }
+.pw-hk-note { grid-column: 1 / -1; margin: 0; font-size: 16px; color: var(--sd-fg-muted); }
 .pw-sync-msg { margin: 0; font-size: var(--text-sm); color: var(--sd-fg-muted); }
 .pw-sync-msg[data-tone="danger"] { color: var(--sd-danger); }
 .pw-sync-msg[data-tone="pending"] { color: var(--sd-pending); }

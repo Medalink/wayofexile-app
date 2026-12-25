@@ -962,6 +962,7 @@ impl Workspace {
             watching: settings.watch && client_log_found,
             last_read_ts_ms: state.last_line_ts,
             hotkey_errors: std::collections::BTreeMap::new(),
+            xp_bar_reads: 0,
         }
     }
 

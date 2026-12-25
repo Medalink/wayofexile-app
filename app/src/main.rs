@@ -21,6 +21,9 @@ mod updater;
 mod upload;
 mod watch;
 mod window_state;
+#[cfg(windows)]
+mod xp_bar;
+mod xp_reader;
 
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use wayofexile_core::Workspace;

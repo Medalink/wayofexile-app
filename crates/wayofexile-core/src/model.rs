@@ -146,6 +146,8 @@ pub struct HealthInfo {
     pub last_read_ts_ms: i64,
     #[serde(default)]
     pub hotkey_errors: BTreeMap<String, String>,
+    #[serde(default)]
+    pub xp_bar_reads: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -555,7 +557,7 @@ pub struct RunState {
     pub experience_reading: Option<ExperienceReading>,
     pub experience_age_secs: Option<u64>,
     #[serde(skip)]
-    pub(crate) xp_level_deaths: u32,
+    pub xp_level_deaths: u32,
     #[serde(skip)]
     pub death_in_current_area: bool,
     pub has_real_events: bool,
@@ -1125,6 +1127,7 @@ pub struct OverlayHotkeys {
     pub toggle_overlay: Option<String>,
     pub toggle_edit: Option<String>,
     pub copy_vendor: Option<String>,
+    pub read_xp: Option<String>,
 }
 
 pub const OVERLAY_LAYOUT: u8 = 4;
@@ -1266,12 +1269,31 @@ impl OverlayConfig {
     }
 }
 
+const XP_BAR_JSON: &str = include_str!("../../../app/ui/xp-bar.json");
+
+fn xprisk_default_y() -> f64 {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Bar {
+        design_height: f64,
+        center_from_bottom: f64,
+        height: f64,
+    }
+    static Y: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *Y.get_or_init(|| {
+        serde_json::from_str::<Bar>(XP_BAR_JSON).map_or(100.0, |bar| {
+            let top = 1.0 - (bar.center_from_bottom - bar.height / 2.0) / bar.design_height;
+            (top * 100.0 * 100.0).round() / 100.0
+        })
+    })
+}
+
 impl Default for OverlayConfig {
     fn default() -> Self {
         let placements = [
             ("where", 1.0, 9.0, None),
             ("xp", 50.0, 94.5, None),
-            ("xprisk", 50.0, 99.55, None),
+            ("xprisk", 50.0, xprisk_default_y(), None),
             ("donow", 1.0, 12.0, None),
             ("gems", 0.5, 74.0, None),
             ("gear", 99.5, 72.0, None),

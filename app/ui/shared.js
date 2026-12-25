@@ -1,3 +1,5 @@
+import XP_BAR from "./xp-bar.json" with { type: "json" };
+
 export const causeChoices = [
   ["physical", "Physical"],
   ["fire", "Fire"],
@@ -622,12 +624,12 @@ const trialContent = () => [row("Shows open Trials of Ascendancy in town until y
 const round2 = (value) => Math.round(value * 100) / 100;
 
 export const XPRISK_BAR = {
-  widthRatio: 1910 / 1440,
-  heightRatio: 7 / 1440,
-  centerFromBottomRatio: 10 / 1440,
-  centerOffsetRatio: -1.11 / 1440,
+  widthRatio: XP_BAR.width / XP_BAR.designHeight,
+  heightRatio: XP_BAR.height / XP_BAR.designHeight,
+  centerFromBottomRatio: XP_BAR.centerFromBottom / XP_BAR.designHeight,
+  centerOffsetRatio: XP_BAR.centerOffset / XP_BAR.designHeight,
 };
-export const XPRISK_DEFAULT_Y = round2(((1440 - (10 - 7 / 2)) / 1440) * 100);
+export const XPRISK_DEFAULT_Y = round2((1 - XPRISK_BAR.centerFromBottomRatio + XPRISK_BAR.heightRatio / 2) * 100);
 export const XPRISK_WIDTH_MIN = 15;
 export const XPRISK_WIDTH_MAX = 100;
 

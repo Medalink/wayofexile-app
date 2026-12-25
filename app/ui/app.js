@@ -1484,6 +1484,7 @@ const HOTKEY_SPECS = [
   { id: "toggleOverlay", label: "Toggle overlay", fallback: "Ctrl+Shift+O" },
   { id: "toggleEdit", label: "Toggle edit mode", fallback: "Ctrl+Shift+E" },
   { id: "copyVendor", label: "Copy vendor regex", fallback: "Ctrl+Shift+V" },
+  { id: "readXp", label: "Read XP bar", fallback: "Ctrl+Shift+X", note: "Each press reads one thin strip of the screen around the XP bar. The picture is never saved or sent." },
 ];
 let capturingHotkey = null;
 
@@ -1597,7 +1598,8 @@ function buildOverlayView() {
       },
     }, spec.fallback);
     const err = h("p", { class: "pw-hk-err", id: `ov-hk-${spec.id}-err`, hidden: true });
-    return h("div", { class: "pw-hk-row" }, h("label", { class: "sd-check" }, toggle, spec.label), keyBtn, err);
+    const note = spec.note ? h("p", { class: "pw-hk-note", id: `ov-hk-${spec.id}-note` }, spec.note) : null;
+    return h("div", { class: "pw-hk-row" }, h("label", { class: "sd-check" }, toggle, spec.label), keyBtn, note, err);
   }));
 
   $("ov-visible").addEventListener("change", async (event) => {

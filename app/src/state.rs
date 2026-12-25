@@ -6,7 +6,7 @@ use tauri::{AppHandle, Emitter, Manager};
 use wayofexile_core::Workspace;
 use wayofexile_core::model::{AppSnapshot, OverlayConfig, ScreenSize};
 
-use crate::{clipboard, hotkey, overlay, updater, upload, watch};
+use crate::{clipboard, hotkey, overlay, updater, upload, watch, xp_reader};
 
 static TOWN_STATE: AtomicU8 = AtomicU8::new(0);
 static OVERLAY_SHOWN: AtomicU8 = AtomicU8::new(0);
@@ -107,6 +107,7 @@ pub fn snapshot(app: &AppHandle) -> Result<AppSnapshot, String> {
     snapshot.updater = updater::status(app);
     snapshot.health.watching = snapshot.health.watching && watch::is_active();
     snapshot.health.hotkey_errors = hotkey::errors();
+    snapshot.health.xp_bar_reads = xp_reader::reads();
     let _ = TOWN_STATE.compare_exchange(
         0,
         if snapshot.run.in_town { 2 } else { 1 },

@@ -1508,6 +1508,8 @@ fn rate_from_records(game: &GameData, records: &[LevelRecord]) -> u64 {
     (total_xp as f64 * 3_600_000.0 / total_ms as f64).round() as u64
 }
 
+const LOG_SECOND_MS: i64 = 1_000;
+
 impl DeathRecord {
     fn effective_level(&self, current_epoch: u32, manual: Option<u8>) -> Option<u8> {
         manual
@@ -1516,7 +1518,11 @@ impl DeathRecord {
     }
 
     fn after_reading(&self, reading: &ExperienceReading) -> bool {
-        (self.level_active_ms, self.level_death) > (reading.active_ms, reading.level_deaths)
+        if (self.level_active_ms - reading.active_ms).abs() < LOG_SECOND_MS {
+            self.level_death > reading.level_deaths
+        } else {
+            self.level_active_ms > reading.active_ms
+        }
     }
 }
 

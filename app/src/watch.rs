@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use tauri::{AppHandle, Manager};
+use wayofexile_core::model::AppSnapshot;
 use wayofexile_core::{Workspace, client_log_path};
 
 use crate::{build_import, pob_engine, state};
@@ -31,14 +32,64 @@ enum Source {
     Builds,
 }
 
+struct Context {
+    character: Option<String>,
+    build: Option<String>,
+}
+
+impl Context {
+    fn now(workspace: &Workspace) -> Self {
+        Self {
+            character: workspace.active_character_key().ok(),
+            build: workspace.active_build().ok().flatten().map(|b| b.id),
+        }
+    }
+}
+
+fn publish_changes(app: &AppHandle, before: &Context) -> Result<AppSnapshot, String> {
+    let after = Context::now(&app.state::<Workspace>());
+    let context_changed = before.character != after.character || before.build != after.build;
+    if context_changed {
+        pob_engine::invalidate_state(app);
+    }
+    let published = state::publish(app);
+    if context_changed {
+        pob_engine::trigger_background_calc(app);
+    }
+    if let Ok(snapshot) = &published
+        && let Some(level) = snapshot.run.level
+        && snapshot.run.character_confidence
+            == wayofexile_core::model::CharacterConfidence::Confirmed
+        && snapshot.linked_poeninja_url.is_some()
+    {
+        let in_safe = snapshot.run.in_town
+            || snapshot
+                .run
+                .area_id
+                .as_deref()
+                .is_some_and(|id| id.contains("Hideout"));
+        let in_map = snapshot.run.map_runs.iter().any(|run| run.active) && !in_safe;
+        build_import::maybe_refresh_linked_on_level_up(app, level, in_safe, in_map);
+    }
+    published
+}
+
+pub fn ingest_and_publish(app: &AppHandle, force: bool) -> Result<Option<AppSnapshot>, String> {
+    let workspace = app.state::<Workspace>();
+    let before = Context::now(&workspace);
+    let report = workspace.ingest_now().map_err(state::text)?;
+    if force || report.reset || report.lines_read > 0 {
+        publish_changes(app, &before).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
 fn sync(app: &AppHandle, mark: &mut Option<LogMark>, force: bool) {
     let workspace = app.state::<Workspace>();
     let Ok(settings) = workspace.load_settings() else {
         return;
     };
-    let mut changed = force;
-    let before_char = workspace.active_character_key().ok();
-    let before_build = workspace.active_build().ok().flatten().map(|b| b.id);
     if settings.watch
         && let Some(path) = client_log_path(&settings)
         && let Ok(meta) = fs::metadata(&path)
@@ -47,44 +98,18 @@ fn sync(app: &AppHandle, mark: &mut Option<LogMark>, force: bool) {
         let modified = meta.modified().ok();
         if mark.as_ref().is_none_or(|known| {
             known.path != path || known.len != len || known.modified != modified
-        }) && let Ok(report) = workspace.ingest_now()
+        }) && ingest_and_publish(app, force).is_ok()
         {
             *mark = Some(LogMark {
                 path,
                 len,
                 modified,
             });
-            if report.reset || report.lines_read > 0 {
-                changed = true;
-            }
+            return;
         }
     }
-    if changed {
-        let after_char = workspace.active_character_key().ok();
-        let after_build = workspace.active_build().ok().flatten().map(|b| b.id);
-        let context_changed = before_char != after_char || before_build != after_build;
-        if context_changed {
-            pob_engine::invalidate_state(app);
-        }
-        let published = state::publish(app);
-        if context_changed {
-            pob_engine::trigger_background_calc(app);
-        }
-        if let Ok(snapshot) = published
-            && let Some(level) = snapshot.run.level
-            && snapshot.run.character_confidence
-                == wayofexile_core::model::CharacterConfidence::Confirmed
-            && snapshot.linked_poeninja_url.is_some()
-        {
-            let in_safe = snapshot.run.in_town
-                || snapshot
-                    .run
-                    .area_id
-                    .as_deref()
-                    .is_some_and(|id| id.contains("Hideout"));
-            let in_map = snapshot.run.map_runs.iter().any(|run| run.active) && !in_safe;
-            build_import::maybe_refresh_linked_on_level_up(app, level, in_safe, in_map);
-        }
+    if force {
+        let _ = publish_changes(app, &Context::now(&workspace));
     }
 }
 

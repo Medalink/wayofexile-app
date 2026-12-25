@@ -7,12 +7,13 @@ import { IpcClient, formatLine, makeWorkspaceDirs } from "./session-owner-sim.mj
 const name = "Mooncrest";
 const start = Date.UTC(2025, 2, 3, 10);
 
-async function play(root, cli, label, test, known = true, opening = "level_up") {
+async function play(root, cli, label, test, known = true, opening = "level_up", base = start) {
   const dir = makeWorkspaceDirs(path.join(root, label));
   const progress = path.join(dir.out, "progress.json");
   fs.writeFileSync(progress, JSON.stringify({ pickedCharacters: [name] }));
   let seq = 0;
-  const line = (minute, kind, data = {}) => formatLine(start + minute * MINUTE, ++seq, kind, data);
+  const line = (minute, kind, data = {}) => formatLine(base + minute * MINUTE, ++seq, kind, data);
+  const minuteAt = (ms) => (ms - base) / MINUTE;
   const area = minute => line(minute, "area", { areaId: "MapRustbowl", level: 76, seed: seq });
   const level = (minute, value) => line(minute, "level_up", { name, className: "Witch", level: value });
   const focus = (minute, focused) => line(minute, "focus", { focused });
@@ -28,7 +29,7 @@ async function play(root, cli, label, test, known = true, opening = "level_up") 
   const readings = () => JSON.parse(fs.readFileSync(progress)).experience?.[name] ?? [];
   try {
     const initial = await append(line(-61, "session_start"), area(-60), known ? level(-60, 79) : "", area(-30), opening === "whois" ? whois(0) : level(0, 80));
-    await test({ initial, append, area, level, focus, die, set, readings, progress, ipc });
+    await test({ initial, append, area, level, focus, die, set, readings, progress, ipc, minuteAt });
   } finally {
     await ipc.close();
   }
@@ -40,13 +41,46 @@ const close = (value, target) => assert(Math.abs(value - target) < 0.01, `expect
 
 export async function experienceCurves({ root, cli }) {
   const failed = [];
-  const verify = async (label, test, known, opening) => {
+  const verify = async (label, test, known, opening, base) => {
     try {
-      await play(root, cli, label, test, known, opening);
+      await play(root, cli, label, test, known, opening, base);
     } catch (error) {
       failed.push(label + ": " + error.message);
     }
   };
+  const SECOND = 1000;
+  const CROSSED = "the log second ended before the check finished";
+  const startOfSecond = async () => {
+    while (Date.now() % SECOND > 200 || Date.now() % SECOND < 50) await new Promise((resolve) => setTimeout(resolve, 5));
+    return Math.floor(Date.now() / SECOND) * SECOND;
+  };
+  for (const deathFirst of [false, true]) {
+    const label = `death in the reading's log second, ${deathFirst ? "death first" : "reading first"}`;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        await play(root, cli, `${label} ${attempt}`, async ({ append, area, die, set, minuteAt }) => {
+          const second = await startOfSecond();
+          await append(area(minuteAt(second)));
+          let run;
+          if (deathFirst) {
+            await append(die(minuteAt(second)));
+            run = await set(30);
+          } else {
+            await set(30);
+            run = await append(die(minuteAt(second)));
+          }
+          if (Math.floor(Date.now() / SECOND) * SECOND !== second) throw new Error(CROSSED);
+          assert(Math.abs(pct(run) - (deathFirst ? 30 : 20)) < 0.5, `expected ${deathFirst ? 30 : 20}%, got ${pct(run)}`);
+        }, true, "level_up", Math.floor(Date.now() / SECOND) * SECOND - 30 * MINUTE);
+        break;
+      } catch (error) {
+        if (error.message !== CROSSED || attempt === 2) {
+          failed.push(label + ": " + error.message);
+          break;
+        }
+      }
+    }
+  }
   for (const [first, second, seconds] of [[30, 35, 10], [41.3, 42, 3], [30, 30, 10], [30, 29, 10], [50, 5, 60], [30, 32, 300], [30, 35, 599]]) {
     await verify("correction-" + first + "-" + second + "-" + seconds, async ({ initial, append, area, set, readings }) => {
       await set(first);

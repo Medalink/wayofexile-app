@@ -14,6 +14,7 @@ import { devhostSmoke } from "./devhost.mjs";
 import { adviceProof } from "./advice-proof.mjs";
 import { advisorLane } from "./advisor-page.mjs";
 import { pobAdvisorChecks } from "./pob-advisor.mjs";
+import { readXpBarChecks } from "./read-xp.mjs";
 import { CHARACTER, CLASS, BUILD_NAME, POB_NAME, CHAT_MARKERS, SERVER_IP, NOTICE, AREAS, SCENES, MINUTE, stamp, logWriter, areaLines, clientLog, appendedLog, buildPlannerJson, pobXml, writeFixture, cleanEnv } from "./fixture.mjs";
 
 const REPO = path.resolve(import.meta.dirname, "..");
@@ -44,6 +45,10 @@ const results = [];
 let windowLeak = false;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const XP_BAR = JSON.parse(fs.readFileSync(path.join(import.meta.dirname, "..", "app", "ui", "xp-bar.json"), "utf8"));
+const XP_BAR_WIDTH = XP_BAR.width / XP_BAR.designHeight;
+const XP_BAR_OFFSET = XP_BAR.centerOffset / XP_BAR.designHeight;
+const XP_BAR_DEFAULT_Y = Math.round((1 - (XP_BAR.centerFromBottom - XP_BAR.height / 2) / XP_BAR.designHeight) * 10000) / 100;
 const WIDGETS_IN_SCREEN_CENTRE = `[...document.querySelectorAll("#hud .pw-widget")].filter((node) => {
   if (node.hidden) return false;
   const box = node.getBoundingClientRect();
@@ -1748,6 +1753,7 @@ async function appLane(ctx, lane) {
       opacity: 0,
       fontScale: 100,
       layout: 4,
+      hotkeys: { toggleOverlay: null, toggleEdit: null, copyVendor: null },
       widgets: {
         xprisk: { enabled: true, x: 49.71, y: 99.4, width: 55.23 },
         where: { enabled: false, x: 2.5, y: 9 },
@@ -1875,7 +1881,7 @@ async function appLane(ctx, lane) {
           expectTrue(`after restart xprisk renders at manual x (${pos.x} vs ${savedManual.x})`, Math.abs(pos.x - savedManual.x) < 0.05);
           await app.evaluate(click("#ov-xprisk-fit"));
           await waitFile(() => overlayFile().widgets?.xprisk?.autoFit === true && overlayFile().widgets?.xprisk?.width == null, "Fit to game bar restores automatic fit after restart");
-          await ov2.until(`(() => { const n = document.querySelector('#hud [data-widget="xprisk"]'); const expW = Math.min(100, (window.innerHeight * (1910 / 1440) / window.innerWidth) * 100); const halfW = expW / 2; const expX = Math.min(100 - halfW, Math.max(halfW, 50 + (window.innerHeight * (-1.11 / 1440) / window.innerWidth) * 100)); return Math.abs(Number(n.style.getPropertyValue('--x')) - expX) < 0.05 && Number(n.style.getPropertyValue('--y')) > 99; })()`, "overlay returns xprisk to automatic position");
+          await ov2.until(`(() => { const n = document.querySelector('#hud [data-widget="xprisk"]'); const expW = Math.min(100, (window.innerHeight * ${XP_BAR_WIDTH} / window.innerWidth) * 100); const halfW = expW / 2; const expX = Math.min(100 - halfW, Math.max(halfW, 50 + (window.innerHeight * ${XP_BAR_OFFSET} / window.innerWidth) * 100)); return Math.abs(Number(n.style.getPropertyValue('--x')) - expX) < 0.05 && Number(n.style.getPropertyValue('--y')) > 99; })()`, "overlay returns xprisk to automatic position");
         } finally {
           ov2.detach();
         }
@@ -1904,7 +1910,7 @@ async function appLane(ctx, lane) {
             ini: "[DISPLAY]\nfullscreen=false\nborderless_windowed_fullscreen=true\nresolution_width=1920\nresolution_height=1080\n",
             wantAuto: true,
             wantX: 50,
-            wantY: 99.55,
+            wantY: XP_BAR_DEFAULT_Y,
             wantWidth: undefined,
           },
           {
@@ -1912,7 +1918,7 @@ async function appLane(ctx, lane) {
             ini: null,
             wantAuto: true,
             wantX: 50,
-            wantY: 99.55,
+            wantY: XP_BAR_DEFAULT_Y,
             wantWidth: undefined,
           },
         ];
@@ -2158,7 +2164,7 @@ async function appLane(ctx, lane) {
         await app.evaluate(click("#ov-xprisk-fit"));
         await waitFile(() => overlayFile().widgets?.xprisk?.autoFit === true && overlayFile().widgets?.xprisk?.width == null, "Fit to game bar switches windowed legacy xprisk to automatic");
       }
-      const expFitW = Math.round(Math.min(100, ((screen.height * (1910 / 1440)) / screen.width) * 100) * 100) / 100;
+      const expFitW = Math.round(Math.min(100, ((screen.height * XP_BAR_WIDTH) / screen.width) * 100) * 100) / 100;
       await app.until(`document.getElementById("ov-xprisk-width-out").textContent === "${expFitW}% (auto)"`, `settings readout shows overlayScreen width ${expFitW}% (auto)`, 5000);
       const stageRiskW = await app.evaluate(`Number(document.querySelector('#pw-stage [data-widget="xprisk"]').style.getPropertyValue('--w'))`);
       expectTrue(`preview xprisk width matches overlayScreen (${stageRiskW} vs ${expFitW})`, Math.abs(stageRiskW - expFitW) <= 0.05);
@@ -2374,10 +2380,10 @@ async function appLane(ctx, lane) {
             [1280, 720, 1.5],
           ];
           for (const [vw, vh, scale = 1] of sizes) {
-            const expW = Math.min(vw, vh * (1910 / 1440));
-            const expH = vh * (7 / 1440);
-            const expCenterY = vh - vh * (10 / 1440);
-            const expCenterX = Math.min(vw - expW / 2, Math.max(expW / 2, vw / 2 + vh * (-1.11 / 1440)));
+            const expW = Math.min(vw, vh * XP_BAR_WIDTH);
+            const expH = vh * (XP_BAR.height / XP_BAR.designHeight);
+            const expCenterY = vh - vh * (XP_BAR.centerFromBottom / XP_BAR.designHeight);
+            const expCenterX = Math.min(vw - expW / 2, Math.max(expW / 2, vw / 2 + vh * XP_BAR_OFFSET));
             const expLeft = expCenterX - expW / 2;
             const expRight = expCenterX + expW / 2;
             const expTop = expCenterY - expH / 2;
@@ -2460,6 +2466,15 @@ async function appLane(ctx, lane) {
       noProblems("overlay");
       noWindowOnDesktopInUse("overlay");
     });
+
+    if (!builds) {
+      const appendLog = (body) => {
+        const log = logWriter();
+        log.at(Date.now() + 500, body);
+        fs.appendFileSync(fx.clientTxt, log.text());
+      };
+      await readXpBarChecks({ app, appExe: ctx.appExe, home, appendLog, check, expectEqual, expectTrue, waitFile });
+    }
 
     await check("app: leveling up shows the route from the last allocated passive to the next build passive in an overlay card", async () => {
       await setOverlayVisible(true);
@@ -2704,6 +2719,8 @@ async function appLane(ctx, lane) {
       await app.until(`${text("#gp-friends-list")}.includes("FriendExile") && ${text("#gp-friends-list")}.includes("182K") && ${text("#gp-friends-list")}.includes("Rustbowl")`, "Friend card shows live level, area, XP/h, DPS, and EHP", 10_000);
       expectTrue("Friend card shows live EHP", (await app.evaluate(text("#gp-friends-list"))).includes("31.2K EHP"));
 
+      const awayFromGearSlots = { x: 2, y: 2 };
+      await app.send("Input.dispatchMouseEvent", { type: "mouseMoved", ...awayFromGearSlots });
       await app.evaluate(`([...document.querySelectorAll('#gp-friends-list .gp-friend-card button')].find((b) => b.textContent.trim() === "Inspect")).click()`);
       await app.until(`!document.getElementById("gp-inspector").hidden && ${text("#gp-insp-name")} === "FriendExile" && Boolean(document.querySelector('#gp-insp-items .eq-slot[data-slot="Helmet"]'))`, "Friend Inspector opens with PoE2 paper doll", 8000);
       expectTrue("Friend Inspector renders skills DPS", (await app.evaluate(text("#gp-insp-skills"))).includes("Spark") && (await app.evaluate(text("#gp-insp-skills"))).includes("182K"));

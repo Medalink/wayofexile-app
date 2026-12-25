@@ -2,7 +2,7 @@
 
 Desktop companion, configurable overlay, and CLI for Path of Exile 2 (`wayofexile.com`).
 
-Way of Exile reads only the files Path of Exile 2 writes for players: `logs/Client.txt`, `BuildPlanner/*.build`, local `Path of Building (PoE2)/Builds/*.xml` files, `poe2_production_Config.ini`, and native `Ctrl+C` item text on the clipboard. It never reads game memory, never injects into the game process, never automates inputs, and never reads game bundle files at runtime.
+Way of Exile reads only the files Path of Exile 2 writes for players: `logs/Client.txt`, `BuildPlanner/*.build`, local `Path of Building (PoE2)/Builds/*.xml` files, `poe2_production_Config.ini`, native `Ctrl+C` item text on the clipboard, and one strip of screen around the XP bar per press of the Read XP bar hotkey (kept in memory, never saved or sent). It never reads game memory, never injects into the game process, never automates inputs, and never reads game bundle files at runtime.
 
 Not affiliated with or endorsed by Grinding Gear Games.
 

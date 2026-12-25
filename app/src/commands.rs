@@ -430,21 +430,8 @@ pub fn set_settings(
 }
 
 #[tauri::command(async)]
-pub fn ingest_now(app: AppHandle, state: State<'_, Workspace>) -> Result<AppSnapshot, String> {
-    let before_char = state.active_character_key().ok();
-    let before_build = state.active_build().ok().flatten().map(|b| b.id);
-    state.ingest_now().map_err(text)?;
-    let after_char = state.active_character_key().ok();
-    let after_build = state.active_build().ok().flatten().map(|b| b.id);
-    let context_changed = before_char != after_char || before_build != after_build;
-    if context_changed {
-        pob_engine::invalidate_state(&app);
-    }
-    let snapshot = publish(&app)?;
-    if context_changed {
-        pob_engine::trigger_background_calc(&app);
-    }
-    Ok(snapshot)
+pub fn ingest_now(app: AppHandle) -> Result<AppSnapshot, String> {
+    watch::ingest_and_publish(&app, true)?.map_or_else(|| publish(&app), Ok)
 }
 
 #[tauri::command(async)]
