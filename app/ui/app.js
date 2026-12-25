@@ -3,7 +3,7 @@ import { experienceField } from "./experience.js";
 import { init, openDialog, closeDialog, place, toast } from "./signal/signal.js";
 import {
   experienceAge, causeChoices, isOlderState, WIDGETS, PRESETS, GEM_ROW_LIMIT, XPRISK_DEFAULT_Y, XPRISK_WIDTH_MIN, XPRISK_WIDTH_MAX, isXpriskAuto, fitXprisk, clampXpriskWidth, gemCount, h, icon, choiceItem, errorText, tauriInvoke, tauriListen, num, finite, compact, fmtDateTime, duration, pageButton,
-  indexGame, partForRun, stepLists, primaryVendorRegex, filterAdvice, pobImpactSummary, pobImpactDeltas, applyPreset, applyOverlayStyle, withWidget, ignoresClicks, bundledArtUrl, createWidgetNode, fillWidget, placeWidgetNode, attachDrag,
+  indexGame, partForRun, stepLists, primaryVendorRegex, filterAdvice, pobImpactSummary, pobImpactDeltas, applyPreset, applyOverlayStyle, withWidget, ignoresClicks, bundledArtUrl, createWidgetNode, fillWidget, placeWidgetNode, attachDrag, createOverlayConfigStore,
 } from "./shared.js";
 import { initTitlebar } from "./titlebar.js";
 import { initTelemetry } from "./telemetry.js";
@@ -55,7 +55,7 @@ const setText = (node, text) => {
 
 let game = null;
 let snap = null;
-let overlayCfg = null;
+const overlayStore = createOverlayConfigStore({ onChange: () => renderOverlay(), invoke: call });
 let updater = null;
 let uploadView = null;
 let gamePending = false;
@@ -1451,31 +1451,15 @@ function renderChrome() {
 }
 
 function overlayState() {
-  return overlayCfg ?? snap?.overlay ?? null;
+  return overlayStore.get() ?? snap?.overlay ?? null;
 }
 
-function applyOverlayCfg(next, { allowEqual = false } = {}) {
-  if (!next) return false;
-  if (overlayCfg) {
-    const heldRev = finite(overlayCfg.revision) ? overlayCfg.revision : 0;
-    const nextRev = finite(next.revision) ? next.revision : 0;
-    if (allowEqual ? nextRev < heldRev : nextRev <= heldRev) return false;
-  }
-  overlayCfg = next;
-  return true;
+function applyOverlayCfg(next, opts) {
+  return overlayStore.apply(next, opts);
 }
 
-async function saveOverlay(next) {
-  const prev = overlayState();
-  overlayCfg = next;
-  renderOverlay();
-  const saved = await call("set_overlay_config", { config: next, base: prev });
-  if (saved) {
-    applyOverlayCfg(saved, { allowEqual: true });
-  } else if (overlayCfg === next) {
-    overlayCfg = prev;
-  }
-  renderOverlay();
+function saveOverlay(next) {
+  return overlayStore.save(overlayState(), next);
 }
 
 let stageDrag = null;
@@ -1603,15 +1587,11 @@ function buildOverlayView() {
     return h("div", { class: "pw-hk-row" }, h("label", { class: "sd-check" }, toggle, spec.label), keyBtn, note, err);
   }));
 
-  $("ov-visible").addEventListener("change", async (event) => {
-    const cfg = await call("set_overlay_visible", { visible: event.target.checked });
-    applyOverlayCfg(cfg, { allowEqual: true });
-    renderOverlay();
+  $("ov-visible").addEventListener("change", (event) => {
+    overlayStore.patch(overlayState(), "set_overlay_visible", { visible: event.target.checked });
   });
-  $("ov-edit").addEventListener("change", async (event) => {
-    const cfg = await call("set_overlay_edit_mode", { editMode: event.target.checked });
-    applyOverlayCfg(cfg, { allowEqual: true });
-    renderOverlay();
+  $("ov-edit").addEventListener("change", (event) => {
+    overlayStore.patch(overlayState(), "set_overlay_edit_mode", { editMode: event.target.checked });
   });
   $("ov-death-card").addEventListener("change", (event) => saveOverlay({ ...overlayState(), showDeathCard: event.target.checked }));
   $("ov-autohide").addEventListener("change", (event) => saveOverlay({ ...overlayState(), autoHideUnfocused: event.target.checked }));
@@ -4353,10 +4333,7 @@ function bindChrome() {
     if (button.disabled) return;
     button.disabled = true;
     try {
-      const visible = !Boolean(overlayState()?.visible);
-      const cfg = await call("set_overlay_visible", { visible });
-      applyOverlayCfg(cfg, { allowEqual: true });
-      renderOverlay();
+      await overlayStore.patch(overlayState(), "set_overlay_visible", { visible: !Boolean(overlayState()?.visible) });
     } finally {
       button.disabled = false;
     }

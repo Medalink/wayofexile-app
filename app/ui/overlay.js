@@ -1,5 +1,5 @@
 import { experienceDrag } from "./experience.js";
-import { isOlderState, WIDGETS, MOMENT_WIDGETS, h, finite, ignoresClicks, tips, errorText, stepLists, pobImpactSummary, tauriInvoke, tauriListen, indexGame, withWidget, createWidgetNode, fillWidget, placeWidgetNode, attachDrag, applyOverlayStyle } from "./shared.js";
+import { isOlderState, WIDGETS, MOMENT_WIDGETS, h, ignoresClicks, tips, errorText, stepLists, pobImpactSummary, tauriInvoke, tauriListen, indexGame, withWidget, createWidgetNode, fillWidget, placeWidgetNode, attachDrag, applyOverlayStyle, createOverlayConfigStore } from "./shared.js";
 import { loadTreeModel, treeSpriteUrl } from "./tree-loader.js";
 import { classIndexFor, ascendancyIdFor, attributeChoices, choiceName, nodeView } from "./tree-model.js";
 import { nextPassiveRoute, passiveChain, planLevels } from "./tree-route.js";
@@ -24,6 +24,13 @@ const TIP_GAP = 8;
 let game = null;
 let snap = null;
 let cfg = null;
+const cfgStore = createOverlayConfigStore({
+  onChange: () => {
+    cfg = cfgStore.get();
+    render();
+  },
+  onError: report,
+});
 let toastTimer = 0;
 let toastKind = null;
 const nodes = new Map();
@@ -397,29 +404,14 @@ function watchLevel(state) {
   if (effectiveVisible()) markFresh(state, previous.level);
 }
 
-function applyCfg(next, { allowEqual = false } = {}) {
-  if (!next) return false;
-  if (cfg) {
-    const heldRev = finite(cfg.revision) ? cfg.revision : 0;
-    const nextRev = finite(next.revision) ? next.revision : 0;
-    if (allowEqual ? nextRev < heldRev : nextRev <= heldRev) return false;
-  }
-  cfg = next;
-  return true;
+function applyCfg(next, opts) {
+  const changed = cfgStore.apply(next, opts);
+  if (changed) cfg = cfgStore.get();
+  return changed;
 }
 
-async function save(next) {
-  const base = cfg;
-  cfg = next;
-  render();
-  try {
-    const saved = await tauriInvoke("set_overlay_config", { config: next, base });
-    applyCfg(saved, { allowEqual: true });
-  } catch (err) {
-    if (cfg === next) cfg = base;
-    report("set_overlay_config", err);
-  }
-  render();
+function save(next) {
+  return cfgStore.save(cfg, next);
 }
 
 function renderMoment(node, id, state) {
@@ -483,13 +475,8 @@ function render() {
   trackCursor(cursor);
 }
 
-document.getElementById("lock-btn").addEventListener("click", async () => {
-  try {
-    const saved = await tauriInvoke("set_overlay_edit_mode", { editMode: false });
-    if (applyCfg(saved, { allowEqual: true })) render();
-  } catch (err) {
-    report("set_overlay_edit_mode", err);
-  }
+document.getElementById("lock-btn").addEventListener("click", () => {
+  cfgStore.patch(cfg, "set_overlay_edit_mode", { editMode: false });
 });
 
 async function boot() {

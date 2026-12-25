@@ -912,3 +912,69 @@ export function attachDrag(container, { canDrag, reference, snapOn, onCommit, on
 export function isOlderState(current, next) {
   return current != null && next.sequence < current.sequence;
 }
+
+export function createOverlayConfigStore({ onChange = () => {}, invoke = tauriInvoke, onError } = {}) {
+  let current = null;
+  let inFlight = 0;
+  let latest = null;
+  let rollback = null;
+
+  const isFresh = (next, { allowEqual = false } = {}) => {
+    const ref = latest ?? current;
+    if (!ref) return true;
+    const heldRev = finite(ref.revision) ? ref.revision : 0;
+    const nextRev = finite(next.revision) ? next.revision : 0;
+    return allowEqual ? nextRev >= heldRev : nextRev > heldRev;
+  };
+
+  const record = (next, opts) => {
+    if (!next || !isFresh(next, opts)) return false;
+    latest = next;
+    return true;
+  };
+
+  const endSave = (saved) => {
+    if (saved) record(saved, { allowEqual: true });
+    if (inFlight > 0) inFlight -= 1;
+    if (inFlight > 0) return false;
+    current = latest ?? rollback;
+    latest = null;
+    rollback = null;
+    return true;
+  };
+
+  const run = async (prev, next, cmd, args) => {
+    if (inFlight === 0) rollback = prev;
+    inFlight += 1;
+    if (next) current = next;
+    let saved = null;
+    try {
+      onChange();
+      try {
+        saved = await invoke(cmd, args);
+      } catch (err) {
+        if (onError) onError(cmd, err);
+        else throw err;
+      }
+    } finally {
+      if (endSave(saved)) onChange();
+    }
+    return saved;
+  };
+
+  return {
+    get: () => current,
+    apply(next, opts = {}) {
+      if (!next) return false;
+      if (inFlight > 0) {
+        record(next, opts);
+        return false;
+      }
+      if (!isFresh(next, opts)) return false;
+      current = next;
+      return true;
+    },
+    save: (prev, next) => run(prev, next, "set_overlay_config", { config: next, base: prev }),
+    patch: (prev, cmd, fields) => run(prev, prev ? { ...prev, ...fields } : null, cmd, fields),
+  };
+}
