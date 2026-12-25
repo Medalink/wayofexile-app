@@ -99,15 +99,99 @@ public static class FakeGame
         return new[] { under[0] + (over[0] - under[0]) * alpha, under[1] + (over[1] - under[1]) * alpha, under[2] + (over[2] - under[2]) * alpha };
     }
 
-    static double[] Lerp(double[][] stops, double d)
+    static readonly double[][] FrameRows = {
+        new double[] { 51, 48, 46 },
+        new double[] { 55, 52, 51 },
+        new double[] { 61, 58, 55 },
+        new double[] { 49, 47, 44 },
+        new double[] { 27, 26, 24 },
+        new double[] { 25, 24, 22 },
+        new double[] { 41, 39, 36 },
+        new double[] { 56, 54, 51 },
+        new double[] { 61, 59, 56 },
+        new double[] { 77, 75, 73 },
+        new double[] { 67, 65, 65 },
+        new double[] { 57, 56, 55 },
+        new double[] { 45, 44, 43 },
+        new double[] { 58, 56, 57 },
+        new double[] { 100, 97, 97 },
+        new double[] { 69, 67, 64 },
+        new double[] { 48, 48, 45 },
+        new double[] { 49, 46, 45 },
+        new double[] { 40, 38, 36 },
+        new double[] { 37, 36, 34 },
+        new double[] { 61, 59, 57 },
+        new double[] { 108, 102, 97 },
+        new double[] { 103, 102, 95 }
+    };
+    static readonly double[][] GoldRows = {
+        new double[] { 87, 77, 62 },
+        new double[] { 189, 171, 150 },
+        new double[] { 198, 178, 149 },
+        new double[] { 196, 168, 121 },
+        new double[] { 180, 135, 81 },
+        new double[] { 135, 92, 70 },
+        new double[] { 111, 104, 101 }
+    };
+    static readonly double[][] MarkRows = {
+        new double[] { 47, 47, 47, 47, 47, 47, 47, 47, 47, 47, 47, 47, 47 },
+        new double[] { 52, 52, 52, 52, 52, 52, 52, 51, 51, 51, 51, 51, 51 },
+        new double[] { 58, 58, 58, 57, 56, 47, 50, 56, 56, 56, 56, 57, 57 },
+        new double[] { 47, 47, 47, 49, 40, 27, 25, 40, 47, 47, 47, 46, 46 },
+        new double[] { 27, 27, 28, 38, 41, 23, 20, 23, 30, 27, 27, 26, 26 },
+        new double[] { 24, 24, 26, 39, 43, 22, 20, 22, 29, 25, 24, 24, 24 },
+        new double[] { 38, 39, 40, 47, 53, 25, 22, 29, 41, 38, 38, 38, 38 },
+        new double[] { 53, 53, 53, 54, 56, 29, 22, 37, 54, 53, 53, 53, 54 },
+        new double[] { 59, 59, 58, 56, 58, 60, 23, 41, 58, 59, 59, 59, 59 },
+        new double[] { 76, 75, 73, 60, 70, 63, 43, 37, 65, 74, 75, 75, 75 },
+        new double[] { 66, 66, 64, 83, 71, 63, 52, 56, 54, 65, 65, 65, 65 },
+        new double[] { 55, 55, 55, 68, 67, 56, 51, 44, 55, 54, 54, 54, 54 },
+        new double[] { 44, 44, 45, 54, 67, 59, 47, 41, 46, 45, 45, 45, 44 },
+        new double[] { 51, 54, 55, 70, 71, 65, 40, 63, 54, 55, 52, 52, 55 },
+        new double[] { 72, 66, 71, 82, 69, 77, 47, 58, 65, 79, 74, 73, 73 },
+        new double[] { 70, 89, 66, 89, 96, 69, 55, 59, 72, 75, 79, 82, 67 },
+        new double[] { 59, 84, 76, 92, 88, 79, 42, 69, 77, 77, 61, 94, 86 },
+        new double[] { 48, 69, 107, 75, 74, 84, 45, 37, 80, 77, 50, 51, 51 },
+        new double[] { 39, 42, 58, 116, 97, 106, 71, 79, 70, 45, 40, 39, 39 },
+        new double[] { 35, 36, 40, 88, 114, 100, 85, 63, 43, 37, 36, 36, 35 },
+        new double[] { 58, 58, 58, 60, 98, 105, 70, 60, 59, 59, 59, 59, 59 },
+        new double[] { 103, 103, 103, 100, 92, 105, 83, 98, 102, 103, 103, 103, 102 },
+        new double[] { 99, 100, 100, 99, 97, 89, 91, 97, 98, 97, 97, 98, 98 }
+    };
+
+    static readonly double[] GoldMarkAlpha = { 0, 0, 0, 0.3, 0.9, 1, 1, 1, 0.4, 0, 0, 0, 0 };
+    const int GoldFirstRow = 9, GoldMarkLastRow = 13, MarkReach = 6;
+    const double MarkShift = 1.05, BarCentre = 11, MarkerHeight = 7;
+
+    static double[] DesignCell(int row, int offset, bool gold)
     {
-        int i = Math.Max(0, Math.Min(stops.Length - 2, (int)Math.Floor(d)));
-        return Mix(stops[i], stops[i + 1], Math.Max(0, Math.Min(1, d - i)));
+        double[] frame = FrameRows[row - 1];
+        bool goldRow = gold && row >= GoldFirstRow && row < GoldFirstRow + GoldRows.Length;
+        double[] fill = goldRow ? GoldRows[row - GoldFirstRow] : frame;
+        if (Math.Abs(offset) > MarkReach) return fill;
+        double shade = MarkRows[row - 1][offset + MarkReach] / ((frame[0] + frame[1] + frame[2]) / 3);
+        double[] mark = { frame[0] * shade, frame[1] * shade, frame[2] * shade };
+        return goldRow && row <= GoldMarkLastRow ? Mix(fill, mark, GoldMarkAlpha[offset + MarkReach]) : mark;
     }
 
-    static readonly double[][] GoldRows = { new double[] { 214, 194, 170 }, new double[] { 219, 197, 165 }, new double[] { 219, 186, 134 }, new double[] { 203, 151, 90 }, new double[] { 166, 103, 65 } };
-    static readonly double[][] FrameRows = { new double[] { 52, 51, 50 }, new double[] { 55, 54, 53 }, new double[] { 46, 45, 44 }, new double[] { 25, 24, 23 }, new double[] { 24, 23, 22 }, new double[] { 40, 39, 38 }, new double[] { 54, 53, 52 }, new double[] { 54, 53, 52 } };
-    static readonly double[][] EmptyRows = { new double[] { 74, 72, 72 }, new double[] { 64, 62, 62 }, new double[] { 54, 54, 54 }, new double[] { 43, 43, 42 }, new double[] { 50, 49, 50 } };
+    static double[] BarPixel(double left, double right, double low, double high, bool gold)
+    {
+        double[] sum = { 0, 0, 0 };
+        double total = 0;
+        for (int row = Math.Max(1, (int)Math.Floor(low) + 1); row <= Math.Min(FrameRows.Length, (int)Math.Ceiling(high)); row++)
+        {
+            double rowShare = Math.Min(high, row) - Math.Max(low, row - 1);
+            for (int offset = (int)Math.Floor(left + 0.5); offset <= (int)Math.Ceiling(right - 0.5); offset++)
+            {
+                double share = rowShare * (Math.Min(right, offset + 0.5) - Math.Max(left, offset - 0.5));
+                if (share <= 0) continue;
+                double[] cell = DesignCell(row, offset, gold);
+                for (int k = 0; k < 3; k++) sum[k] += cell[k] * share;
+                total += share;
+            }
+        }
+        return total > 0 ? new[] { sum[0] / total, sum[1] / total, sum[2] / total } : FrameRows[FrameRows.Length - 1];
+    }
 
     static void Paint(int w, int h, string percentText, string band, string scene, string tone)
     {
@@ -122,10 +206,12 @@ public static class FakeGame
         double bandFrom = -1, bandTo = -1;
         if (band == "before") { bandFrom = percent - 12; bandTo = percent - 4; }
         else if (band == "across") { bandFrom = percent - 5; bandTo = percent + 3; }
-        else if (band == "end" || band == "dragged-lower") { bandFrom = percent - 10; bandTo = percent; }
+        else if (band == "end" || band == "dragged-lower" || band == "raised") { bandFrom = percent - 10; bandTo = percent; }
         else if (band == "after") { bandFrom = percent + 0.3; bandTo = percent + 8; }
         bandFrom = zero + bar * Math.Max(0, bandFrom) / 100;
         bandTo = zero + bar * Math.Min(100, bandTo) / 100;
+        double moved = band == "dragged-lower" ? -2 : band == "raised" ? 3 : 0;
+        double trackLow = (BarCentre - MarkerHeight / 2 + moved) * s, trackHigh = trackLow + MarkerHeight * s;
         double[] pink = { 255, 51, 102 }, border = { 255, 92, 133 }, dash = { 255, 224, 224 }, tick = { 241, 223, 174 };
         double[] tagBack = { 12, 15, 21 }, tagText = { 255, 215, 215 };
         for (int y = 0; y < h; y++)
@@ -141,36 +227,19 @@ public static class FakeGame
                 }
                 continue;
             }
-            double lower = band == "dragged-lower" ? 2 * s : 0;
-            double track = Math.Max(0, Math.Min(up + 0.5, 13.5 * s - lower) - Math.Max(up - 0.5, 6.5 * s - lower));
+            double track = Math.Max(0, Math.Min(up + 0.5, trackHigh) - Math.Max(up - 0.5, trackLow));
             for (int x = 0; x < w; x++)
             {
                 double cx = x + 0.5;
                 double[] c = scene == "bright" ? new double[] { 196, 186, 160 } : new double[] { 22 + 10 * Math.Sin(x * 0.01), 20, 18 };
                 if (scene == "black") c = new double[] { 0, 0, 0 };
-                bool barArea = scene != "loading" && scene != "black" && cx > zero - 20 * s && cx < zero + bar + 20 * s && up < 22 * s;
+                bool barArea = scene != "loading" && scene != "black" && cx > zero - 20 * s && cx < zero + bar + 20 * s && up < FrameRows.Length * s;
                 if (barArea)
                 {
-                    c = new double[] { 38, 36, 34 };
-                    bool inBar = cx > zero && cx < zero + bar;
-                    if (up < 7 * s) c = FrameRows[Math.Min(FrameRows.Length - 1, (int)(up / s))];
-                    if (up >= 14 * s) c = new double[] { 55, 54, 53 };
-                    if (inBar && up >= 8 * s && up < 13 * s)
-                    {
-                        double row = (up / s) - 8.5;
-                        bool gold = cx > zero + inset && cx < zero + bar - inset && cx < end;
-                        c = Lerp(gold ? GoldRows : EmptyRows, row);
-                    }
-                    for (int i = 1; i < 20; i++)
-                    {
-                        double centre = zero + i * pitch;
-                        if (Math.Abs(cx - centre) <= 2 * s && up >= 7.5 * s && up < 20.5 * s)
-                            c = up >= 13 * s ? new double[] { 110, 105, 98 } : new double[] { 72, 68, 62 };
-                        if (Math.Abs(cx - centre) <= 1 * s && up >= 2 * s && up < 7 * s)
-                            c = (up >= 3 * s && up < 5 * s) ? new double[] { 21, 20, 19 } : new double[] { 23, 22, 21 };
-                        if (cx >= centre - 2 * s && cx < centre - 1 * s && up >= 3 * s && up < 5 * s)
-                            c = new double[] { 39, 38, 36 };
-                    }
+                    int nearest = Math.Max(1, Math.Min(19, (int)Math.Round((cx - zero - MarkShift * s) / pitch)));
+                    double centre = zero + nearest * pitch + MarkShift * s;
+                    bool gold = cx > zero + inset && cx < zero + bar - inset && cx < end;
+                    c = BarPixel((x - centre) / s, (x + 1 - centre) / s, (up - 0.5) / s, (up + 0.5) / s, gold);
                     if (bandTo > bandFrom && cx >= bandFrom && cx < bandTo && track > 0)
                     {
                         double alpha = (((int)((cx + y) / 6)) % 2 == 0) ? 0.45 : 0.25;
@@ -181,11 +250,11 @@ public static class FakeGame
                     for (int i = 1; i < 20; i++)
                         if (Math.Abs(cx - (zero + i * pitch)) < 0.5 && track > 0) c = Mix(c, tick, 0.35 * track);
                 }
-                bool tagArea = scene != "loading" && scene != "black" && Math.Abs(cx - (zero + bar / 2)) < 123 * s && up >= 16.5 * s && up < 34.75 * s;
+                bool tagArea = scene != "loading" && scene != "black" && Math.Abs(cx - (zero + bar / 2)) < 123 * s && up >= trackHigh + 3 * s && up < trackHigh + 21.25 * s;
                 if (tagArea)
                 {
                     c = Mix(c, tagBack, 0.72);
-                    if (up >= 20 * s && up < 31 * s && Math.Abs(cx - (zero + bar / 2)) < 115 * s && (x * 7 + y * 3) % 11 < 3) c = tagText;
+                    if (up >= trackHigh + 6.5 * s && up < trackHigh + 17.5 * s && Math.Abs(cx - (zero + bar / 2)) < 115 * s && (x * 7 + y * 3) % 11 < 3) c = tagText;
                 }
                 if (scene == "panel" && cx > zero + bar * 0.3 && cx < zero + bar * 0.7 && up < 60 * s) c = new double[] { 30, 25, 20 };
                 if (tone == "dim") c = new[] { c[0] * 0.5, c[1] * 0.5, c[2] * 0.5 };

@@ -7,9 +7,9 @@ import readline from "node:readline";
 const SOURCE = path.join(import.meta.dirname, "fake-game.cs");
 const CSC = path.join(process.env.WINDIR ?? "C:\\Windows", "Microsoft.NET", "Framework64", "v4.0.30319", "csc.exe");
 const READ_XP_ID = 4;
-const GOLD_ROW_BGRA = Buffer.from(Array.from({ length: 16 }, () => [134, 186, 219, 255]).flat());
-const GOLD_ROW_RGB = Buffer.from(Array.from({ length: 16 }, () => [219, 186, 134]).flat());
-const GOLD_ROW_BGR = Buffer.from(Array.from({ length: 16 }, () => [134, 186, 219]).flat());
+const GOLD_ROW_BGRA = Buffer.from(Array.from({ length: 16 }, () => [149, 178, 198, 255]).flat());
+const GOLD_ROW_RGB = Buffer.from(Array.from({ length: 16 }, () => [198, 178, 149]).flat());
+const GOLD_ROW_BGR = Buffer.from(Array.from({ length: 16 }, () => [149, 178, 198]).flat());
 
 const READS = [
   { size: [2560, 1440], percent: 53.8, band: "none", scene: "dark" },
@@ -26,6 +26,7 @@ const READS = [
   { size: [2048, 1152], percent: 53.8, band: "end", scene: "dark" },
   { size: [1680, 1050], percent: 53.8, band: "end", scene: "dark" },
   { size: [2560, 1440], percent: 53.8, band: "dragged-lower", scene: "dark" },
+  { size: [3440, 1440], percent: 53.8, band: "raised", scene: "dark" },
 ];
 
 const REFUSALS = [

@@ -182,10 +182,20 @@ export const WIDGETS = [
 
 export const MOMENT_WIDGETS = new Set(["passive", "bonus", "trial"]);
 
+const round2 = (value) => Math.round(value * 100) / 100;
+
+export const XPRISK_BAR = {
+  widthRatio: XP_BAR.width / XP_BAR.designHeight,
+  heightRatio: XP_BAR.height / XP_BAR.designHeight,
+  centerFromBottomRatio: XP_BAR.centerFromBottom / XP_BAR.designHeight,
+  centerOffsetRatio: XP_BAR.centerOffset / XP_BAR.designHeight,
+};
+export const XPRISK_DEFAULT_Y = round2((1 - XPRISK_BAR.centerFromBottomRatio + XPRISK_BAR.heightRatio / 2) * 100);
+
 const DEFAULT_POSITIONS = {
   where: { x: 1, y: 9 },
   xp: { x: 50, y: 94.5 },
-  xprisk: { x: 50, y: 99.55, autoFit: true },
+  xprisk: { x: 50, y: XPRISK_DEFAULT_Y, autoFit: true },
   donow: { x: 1, y: 12 },
   gems: { x: 0.5, y: 74 },
   gear: { x: 99.5, y: 72 },
@@ -199,7 +209,7 @@ const DEFAULT_POSITIONS = {
 const TOP_STRIP_POSITIONS = {
   where: { x: 30, y: 1 },
   xp: { x: 50, y: 8 },
-  xprisk: { x: 50, y: 99.55, autoFit: true },
+  xprisk: { x: 50, y: XPRISK_DEFAULT_Y, autoFit: true },
   donow: { x: 1, y: 12 },
   gems: { x: 0.5, y: 74 },
   gear: { x: 99.5, y: 72 },
@@ -621,15 +631,6 @@ const passiveContent = () => [row("Shows your next passive when you level up")];
 const bonusContent = () => [row("Shows the campaign bonus when you enter its zone")];
 const trialContent = () => [row("Shows open Trials of Ascendancy in town until you ascend")];
 
-const round2 = (value) => Math.round(value * 100) / 100;
-
-export const XPRISK_BAR = {
-  widthRatio: XP_BAR.width / XP_BAR.designHeight,
-  heightRatio: XP_BAR.height / XP_BAR.designHeight,
-  centerFromBottomRatio: XP_BAR.centerFromBottom / XP_BAR.designHeight,
-  centerOffsetRatio: XP_BAR.centerOffset / XP_BAR.designHeight,
-};
-export const XPRISK_DEFAULT_Y = round2((1 - XPRISK_BAR.centerFromBottomRatio + XPRISK_BAR.heightRatio / 2) * 100);
 export const XPRISK_WIDTH_MIN = 15;
 export const XPRISK_WIDTH_MAX = 100;
 

@@ -2,12 +2,12 @@
   "designHeight": 1440,
   "width": 1910,
   "centerOffset": -1.11,
-  "centerFromBottom": 10,
+  "centerFromBottom": 11,
   "height": 7,
   "segments": 20,
-  "fillRows": [9.5, 11.5],
-  "dividerRows": [2.2, 2.8],
-  "upperDividerRows": [5.2, 5.8],
+  "fillRows": [10.5, 12.5],
+  "dividerRows": [3.2, 3.8],
+  "upperDividerRows": [6.2, 6.8],
   "dividerHalfWidth": 3.5,
   "fillInset": 7
 }
