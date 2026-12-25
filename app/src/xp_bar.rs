@@ -26,6 +26,12 @@ const TINTED_EMPTY_RED_RANGE_UNREFERENCED: (f64, f64) = (1.1, 3.3);
 const EMPTY_GREEN_LEAN: f64 = 0.06;
 const START_LEVEL_RANGE: (f64, f64) = (0.88, 1.14);
 const BLACK_LEVEL: u8 = 6;
+const LEAD_SKIP: f64 = 3.0;
+const LEAD_GREEN_OVER_START: f64 = 1.4;
+const LEAD_GREEN_OVER_BLUE: f64 = 0.9;
+const LEAD_CAP_OVER_START: f64 = 1.5;
+const LEAD_CAP_PALE: f64 = 0.75;
+const START_COLUMNS: usize = 8;
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -503,6 +509,16 @@ pub fn read(strip: &Strip<'_>, client_w: i32, client_h: i32) -> Outcome {
     refusal
 }
 
+fn looks_like_lead_gold(rgb: [f64; 3], start_green: f64) -> bool {
+    let gold = warm(rgb)
+        && rgb[1] >= LEAD_GREEN_OVER_BLUE * rgb[2]
+        && rgb[1] >= LEAD_GREEN_OVER_START * start_green;
+    let low = rgb.iter().copied().fold(f64::MAX, f64::min);
+    let high = rgb.iter().copied().fold(0.0, f64::max);
+    let end_cap = low >= LEAD_CAP_OVER_START * start_green && low >= LEAD_CAP_PALE * high;
+    gold || end_cap
+}
+
 fn start_looks_uncovered(columns: &[Column], frame: &Frame) -> bool {
     let empty_red = |segment: f64| {
         median_of(columns, 0, |c| {
@@ -534,9 +550,12 @@ fn read_fill(
                 .all(|i| (centre - (frame.zero + f64::from(i) * frame.pitch)).abs() > skip)
         })
         .collect();
+    let lead_from = frame.zero + LEAD_SKIP * frame.scale.max(1.0);
+    let lead: Vec<i32> = (((lead_from - 0.5).ceil() as i32)..first).collect();
     let rows = rows_between(client_h, frame.scale, geo.fill_rows);
     let shown = |i: u32| i == 0 || i >= geo.segments || seen.contains(&i);
     let mut start_shown = shown(1) && shown(2);
+    let mut lead_filled = false;
     let mut reads = Vec::with_capacity(rows.len());
     for &y in &rows {
         let columns: Option<Vec<Column>> = xs
@@ -547,6 +566,17 @@ fn read_fill(
             return Outcome::Unsure;
         };
         start_shown &= start_looks_uncovered(&columns, frame);
+        let mut start: Vec<f64> = columns
+            .iter()
+            .take(START_COLUMNS)
+            .map(|c| c.rgb[1])
+            .collect();
+        if let Some(start_green) = median(&mut start) {
+            lead_filled |= lead
+                .iter()
+                .filter_map(|&x| strip.rgb(x, y))
+                .any(|rgb| looks_like_lead_gold(rgb, start_green));
+        }
         reads.push(read_row(&columns));
     }
     let whole_comb = seen.len() + MAX_HIDDEN_DIVIDERS >= geo.segments as usize - 1;
@@ -555,7 +585,10 @@ fn read_fill(
             Outcome::Full
         }
         Some(RowRead::Empty)
-            if whole_comb && start_shown && reads.iter().all(|r| *r == RowRead::Empty) =>
+            if whole_comb
+                && start_shown
+                && !lead_filled
+                && reads.iter().all(|r| *r == RowRead::Empty) =>
         {
             Outcome::Percent(0.0)
         }

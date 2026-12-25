@@ -34,6 +34,7 @@ const REFUSALS = [
   { size: [2560, 1440], percent: 40, band: "none", scene: "loading", toast: /^XP bar not found\. Nothing changed\.$/ },
   { size: [2560, 1440], percent: 40, band: "none", scene: "panel", toast: /^(XP bar not found|Could not read the XP bar clearly)\. Nothing changed\.$/ },
   { size: [2560, 1440], percent: 40, band: "none", scene: "black", toast: /^The game picture is black\. .*Nothing changed\.$/ },
+  { size: [1600, 900], percent: 0.5, band: "none", scene: "dark", toast: /^Could not read the XP bar clearly\. Nothing changed\.$/ },
 ];
 
 const FAKE_GAME_EXE_NOT_SEEN_AS_OWNER_GAMING = "PathOfExile-e2e.exe";
