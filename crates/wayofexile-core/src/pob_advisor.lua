@@ -2190,8 +2190,10 @@ local function build_anoint_candidates(b)
 		end
 		return a.nodeId < c.nodeId
 	end)
+	local baseRaw = item:BuildRaw()
 	return {
-		baseRaw = item:BuildRaw(),
+		baseRaw = baseRaw,
+		itemKey = __woex_hash(baseRaw),
 		currentAnoint = currentAnoint,
 		list = list,
 	}
@@ -2222,6 +2224,7 @@ local function build_rune_candidates(b)
 				if okRunes and type(validRunes) == "table" then
 					local charLevel = tonumber(b.characterLevel) or 1
 					local baseRaw = item.raw or item:BuildRaw()
+					local itemKey = __woex_hash(baseRaw)
 					local seenCurrent, linesByRune = {}, {}
 					for _, rune in ipairs(validRunes) do
 						if rune.name then linesByRune[rune.name] = rune.lines end
@@ -2244,6 +2247,7 @@ local function build_rune_candidates(b)
 											sockIdx = sockIdx,
 											current = current,
 											baseRaw = baseRaw,
+											itemKey = itemKey,
 											runeName = rune.name,
 											runeReq = runeReq,
 											runeLines = filter_bonded_lines(b, item, rune.lines or {}),
@@ -2859,7 +2863,7 @@ local function advise_section_inner(b, section, cursor, reqToken, budgetMs)
 							local anoint = {
 								id = "anoint:" .. tostring(entry.nodeId),
 								kind = "anoints",
-								itemKey = cache.baseRaw,
+								itemKey = cache.itemKey,
 								title = entry.name,
 								detail = table.concat(entry.recipe, " + "),
 								addNodes = { entry.nodeId },
@@ -2961,7 +2965,7 @@ local function advise_section_inner(b, section, cursor, reqToken, budgetMs)
 						table.insert(rows, {
 							id = "rune:" .. entry.slotName .. ":" .. tostring(entry.sockIdx) .. ":" .. entry.runeName,
 							kind = "runes",
-							itemKey = entry.baseRaw,
+							itemKey = entry.itemKey,
 							title = entry.runeName,
 							detail = (entry.weaponSet and "Weapon set " .. entry.weaponSet .. " · " or "") .. entry.slotName .. " #" .. tostring(entry.sockIdx) .. (#entry.runeLines > 0 and (" · " .. table.concat(entry.runeLines, ", ")) or ""),
 							addNodes = {},
@@ -3164,21 +3168,21 @@ _G.__woex_advisor = {
 function __woex_advise(reqJson)
 	local req, _, decErr = dkjson.decode(reqJson)
 	if not req or decErr then
-		return dkjson.encode({ ok = false, error = "invalid advise request JSON: " .. tostring(decErr) })
+		return { ok = false, error = "invalid advise request JSON: " .. tostring(decErr) }
 	end
 	if not advisor_state.loadedOk or advisor_state.buildToken == "" then
-		return dkjson.encode({ ok = false, error = "no PoB2 build is loaded" })
+		return { ok = false, error = "no PoB2 build is loaded" }
 	end
 	local b = launch and launch.main and launch.main.modes and launch.main.modes["BUILD"]
 	if not b or not b.calcsTab or not b.spec then
-		return dkjson.encode({ ok = false, error = "no PoB2 build is loaded" })
+		return { ok = false, error = "no PoB2 build is loaded" }
 	end
 	local section = tostring(req.section or "")
 	local cursor = math.max(0, math.floor(tonumber(req.cursor) or 0))
 	local reqToken = req.buildToken
 	local ok, result = pcall(advise_section, b, section, cursor, reqToken, req.interactive and INTERACTIVE_MS or BATCH_MS)
 	if not ok then
-		return dkjson.encode({ ok = false, error = tostring(result) })
+		return { ok = false, error = tostring(result) }
 	end
-	return dkjson.encode({ ok = true, advice = result })
+	return { ok = true, advice = result }
 end

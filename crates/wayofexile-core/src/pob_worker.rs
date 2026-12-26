@@ -86,7 +86,11 @@ mod platform {
     const LOAD_WITH_ALTERED_SEARCH_PATH: u32 = 0x0000_0008;
     const LUA_GLOBALSINDEX: c_int = -10002;
     const LUA_TBOOLEAN: c_int = 1;
+    const LUA_TNUMBER: c_int = 3;
     const LUA_TSTRING: c_int = 4;
+    const LUA_TTABLE: c_int = 5;
+    const LUA_TNIL: c_int = 0;
+    const MAX_JSON_DEPTH: usize = 32;
     const MAX_INFLATE_BYTES: usize = 16 * 1024 * 1024;
 
     #[link(name = "kernel32")]
@@ -107,7 +111,11 @@ mod platform {
     type LuaSetTop = unsafe extern "C" fn(*mut c_void, c_int);
     type LuaType = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
     type LuaToLString = unsafe extern "C" fn(*mut c_void, c_int, *mut usize) -> *const c_char;
+    type LuaToNumber = unsafe extern "C" fn(*mut c_void, c_int) -> f64;
     type LuaToBoolean = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
+    type LuaObjLen = unsafe extern "C" fn(*mut c_void, c_int) -> usize;
+    type LuaNext = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
+    type LuaCheckStack = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
     type LuaPushLString = unsafe extern "C" fn(*mut c_void, *const c_char, usize);
     type LuaPushNumber = unsafe extern "C" fn(*mut c_void, f64);
     type LuaPushBoolean = unsafe extern "C" fn(*mut c_void, c_int);
@@ -115,7 +123,9 @@ mod platform {
     type LuaPushCClosure = unsafe extern "C" fn(*mut c_void, LuaCFunction, c_int);
     type LuaSetField = unsafe extern "C" fn(*mut c_void, c_int, *const c_char);
     type LuaGetField = unsafe extern "C" fn(*mut c_void, c_int, *const c_char);
+    type LuaGetMetatable = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
     type LuaCreateTable = unsafe extern "C" fn(*mut c_void, c_int, c_int);
+    type LuaRawGetI = unsafe extern "C" fn(*mut c_void, c_int, c_int);
     type LuaRawSetI = unsafe extern "C" fn(*mut c_void, c_int, c_int);
 
     struct LuaApi {
@@ -128,7 +138,11 @@ mod platform {
         settop: LuaSetTop,
         lua_type: LuaType,
         tolstring: LuaToLString,
+        tonumber: LuaToNumber,
         toboolean: LuaToBoolean,
+        objlen: LuaObjLen,
+        next: LuaNext,
+        checkstack: LuaCheckStack,
         pushlstring: LuaPushLString,
         pushnumber: LuaPushNumber,
         pushboolean: LuaPushBoolean,
@@ -136,7 +150,9 @@ mod platform {
         pushcclosure: LuaPushCClosure,
         setfield: LuaSetField,
         getfield: LuaGetField,
+        getmetatable: LuaGetMetatable,
         createtable: LuaCreateTable,
+        rawgeti: LuaRawGetI,
         rawseti: LuaRawSetI,
     }
 
@@ -205,7 +221,11 @@ mod platform {
                     settop: lib.load_symbol(c"lua_settop")?,
                     lua_type: lib.load_symbol(c"lua_type")?,
                     tolstring: lib.load_symbol(c"lua_tolstring")?,
+                    tonumber: lib.load_symbol(c"lua_tonumber")?,
                     toboolean: lib.load_symbol(c"lua_toboolean")?,
+                    objlen: lib.load_symbol(c"lua_objlen")?,
+                    next: lib.load_symbol(c"lua_next")?,
+                    checkstack: lib.load_symbol(c"lua_checkstack")?,
                     pushlstring: lib.load_symbol(c"lua_pushlstring")?,
                     pushnumber: lib.load_symbol(c"lua_pushnumber")?,
                     pushboolean: lib.load_symbol(c"lua_pushboolean")?,
@@ -213,7 +233,9 @@ mod platform {
                     pushcclosure: lib.load_symbol(c"lua_pushcclosure")?,
                     setfield: lib.load_symbol(c"lua_setfield")?,
                     getfield: lib.load_symbol(c"lua_getfield")?,
+                    getmetatable: lib.load_symbol(c"lua_getmetatable")?,
                     createtable: lib.load_symbol(c"lua_createtable")?,
+                    rawgeti: lib.load_symbol(c"lua_rawgeti")?,
                     rawseti: lib.load_symbol(c"lua_rawseti")?,
                 })
             }
@@ -362,6 +384,353 @@ mod platform {
         } else {
             (PathBuf::from("."), spec.to_owned())
         }
+    }
+
+    unsafe extern "C" fn lua_hash(state: *mut c_void) -> c_int {
+        let Some(count) = with_ctx(|ctx| {
+            // SAFETY: `ctx.api` points to the live `LuaApi` owned by `PobEngine` while callbacks run.
+            let api = unsafe { &*ctx.api };
+            // SAFETY: `state` is the active Lua state invoking this callback.
+            let bytes = unsafe { read_arg_bytes(api, state, 1) }.unwrap_or(&[]);
+            let digest = crate::upload::payload_hash(&String::from_utf8_lossy(bytes));
+            // SAFETY: `state` is valid and `digest` is readable.
+            unsafe { push_bytes(api, state, digest.as_bytes()) };
+            1
+        }) else {
+            return 0;
+        };
+        count
+    }
+
+    fn write_json_string(bytes: &[u8], out: &mut Vec<u8>) {
+        if !bytes.is_ascii() && std::str::from_utf8(bytes).is_err() {
+            let owned = String::from_utf8_lossy(bytes);
+            write_json_string(owned.as_bytes(), out);
+            return;
+        }
+        out.push(b'"');
+        let mut start = 0_usize;
+        for (idx, &b) in bytes.iter().enumerate() {
+            let esc: Option<&[u8]> = match b {
+                b'"' => Some(b"\\\""),
+                b'\\' => Some(b"\\\\"),
+                0x08 => Some(b"\\b"),
+                0x0c => Some(b"\\f"),
+                b'\n' => Some(b"\\n"),
+                b'\r' => Some(b"\\r"),
+                b'\t' => Some(b"\\t"),
+                0..=0x1f => None,
+                _ => continue,
+            };
+            if start < idx {
+                out.extend_from_slice(&bytes[start..idx]);
+            }
+            if let Some(seq) = esc {
+                out.extend_from_slice(seq);
+            } else {
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                out.extend_from_slice(&[
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    HEX[usize::from(b >> 4)],
+                    HEX[usize::from(b & 0x0f)],
+                ]);
+            }
+            start = idx + 1;
+        }
+        if start < bytes.len() {
+            out.extend_from_slice(&bytes[start..]);
+        }
+        out.push(b'"');
+    }
+
+    fn write_json_i64(value: i64, out: &mut Vec<u8>) {
+        if value == 0 {
+            out.push(b'0');
+            return;
+        }
+        let mut buf = [0_u8; 24];
+        let mut pos = buf.len();
+        let neg = value < 0;
+        let mut mag = value.unsigned_abs();
+        while mag > 0 {
+            pos -= 1;
+            buf[pos] = b'0' + (mag % 10) as u8;
+            mag /= 10;
+        }
+        if neg {
+            pos -= 1;
+            buf[pos] = b'-';
+        }
+        out.extend_from_slice(&buf[pos..]);
+    }
+
+    fn write_json_number(val: f64, out: &mut Vec<u8>) {
+        if !val.is_finite() {
+            out.extend_from_slice(b"null");
+            return;
+        }
+        if val.to_bits() == 0 || val.to_bits() == (-0.0_f64).to_bits() {
+            out.push(b'0');
+            return;
+        }
+        if val.fract() == 0.0 && (-9_007_199_254_740_992.0..=9_007_199_254_740_992.0).contains(&val)
+        {
+            write_json_i64(val as i64, out);
+            return;
+        }
+        let _ = write!(out, "{val}");
+    }
+
+    unsafe fn is_empty_json_object(api: &LuaApi, state: *mut c_void, abs: c_int) -> bool {
+        // SAFETY: `state` is valid and `abs` points to a table on stack.
+        if unsafe { (api.getmetatable)(state, abs) } == 0 {
+            return false;
+        }
+        // SAFETY: metatable is at stack top; restores stack back to `abs` before returning.
+        unsafe {
+            (api.getfield)(state, -1, c"__jsontype".as_ptr());
+            let is_obj = (api.lua_type)(state, -1) == LUA_TSTRING
+                && read_arg_bytes(api, state, -1) == Some(b"object");
+            (api.settop)(state, abs);
+            is_obj
+        }
+    }
+
+    unsafe fn encode_lua_value_top(
+        api: &LuaApi,
+        state: *mut c_void,
+        out: &mut Vec<u8>,
+        depth: usize,
+        extra_rejected: Option<&[serde_json::Value]>,
+    ) -> Result<()> {
+        // SAFETY: `state` is live and inspects the value at stack top (`abs`).
+        let (abs, ty) = unsafe {
+            let abs = (api.gettop)(state);
+            (abs, (api.lua_type)(state, abs))
+        };
+        match ty {
+            LUA_TNIL => {
+                out.extend_from_slice(b"null");
+                Ok(())
+            }
+            LUA_TBOOLEAN => {
+                // SAFETY: `abs` is a boolean on stack.
+                let flag = unsafe { (api.toboolean)(state, abs) } != 0;
+                out.extend_from_slice(if flag { b"true" } else { b"false" });
+                Ok(())
+            }
+            LUA_TNUMBER => {
+                // SAFETY: `abs` is a number on stack.
+                write_json_number(unsafe { (api.tonumber)(state, abs) }, out);
+                Ok(())
+            }
+            LUA_TSTRING => {
+                // SAFETY: `abs` is a string on stack and remains on stack while read.
+                let bytes = unsafe { read_arg_bytes(api, state, abs) }.unwrap_or(&[]);
+                write_json_string(bytes, out);
+                Ok(())
+            }
+            LUA_TTABLE => {
+                // SAFETY: caller holds a live table at `abs`; helper restores stack to `abs`.
+                unsafe { encode_lua_table(api, state, abs, out, depth, extra_rejected) }
+            }
+            other => Err(Error::message(format!(
+                "unsupported Lua type {other} in JSON reply"
+            ))),
+        }
+    }
+
+    unsafe fn encode_lua_array_body(
+        api: &LuaApi,
+        state: *mut c_void,
+        abs: c_int,
+        obj_len: usize,
+        out: &mut Vec<u8>,
+        depth: usize,
+        extra: &[serde_json::Value],
+    ) -> Result<()> {
+        out.push(b'[');
+        let mut wrote = false;
+        for idx in 1..=obj_len {
+            if wrote {
+                out.push(b',');
+            }
+            wrote = true;
+            let lua_idx = i32::try_from(idx)
+                .map_err(|_| Error::message("Lua array exceeded i32 index limit"))?;
+            // SAFETY: `abs` is a live table; `settop` restores stack to `abs` after each element.
+            let res = unsafe {
+                (api.rawgeti)(state, abs, lua_idx);
+                let res = encode_lua_value_top(api, state, out, depth + 1, None);
+                (api.settop)(state, abs);
+                res
+            };
+            res?;
+        }
+        for val in extra {
+            if wrote {
+                out.push(b',');
+            }
+            wrote = true;
+            let encoded = serde_json::to_vec(val)
+                .map_err(|err| Error::json("encoding rejected focus value", err))?;
+            out.extend_from_slice(&encoded);
+        }
+        out.push(b']');
+        Ok(())
+    }
+
+    unsafe fn encode_lua_table(
+        api: &LuaApi,
+        state: *mut c_void,
+        abs: c_int,
+        out: &mut Vec<u8>,
+        depth: usize,
+        extra_rejected: Option<&[serde_json::Value]>,
+    ) -> Result<()> {
+        if depth > MAX_JSON_DEPTH {
+            return Err(Error::message("JSON nesting limit exceeded"));
+        }
+        // SAFETY: reserves space for `lua_next`, key/value slots, and metatable inspection.
+        if unsafe { (api.checkstack)(state, 8) } == 0 {
+            return Err(Error::message("Lua stack overflow while encoding JSON"));
+        }
+        // SAFETY: `abs` is a live table; push initial nil key and advance once to detect emptiness.
+        let (obj_len, has_first) = unsafe {
+            let obj_len = (api.objlen)(state, abs);
+            (api.pushnil)(state);
+            (obj_len, (api.next)(state, abs) != 0)
+        };
+        if !has_first {
+            // SAFETY: `abs` is an empty table; stack is already back at `abs`.
+            if unsafe { is_empty_json_object(api, state, abs) } {
+                out.extend_from_slice(b"{}");
+            } else {
+                out.extend_from_slice(b"[]");
+            }
+            return Ok(());
+        }
+        if obj_len > 0 {
+            let max_key = obj_len as f64;
+            let mut count = 0_usize;
+            let mut pure_array = true;
+            loop {
+                // SAFETY: key is at `abs + 1` and value is at `abs + 2`; never calls `tolstring` on key.
+                let more = unsafe {
+                    let kty = (api.lua_type)(state, abs + 1);
+                    if kty != LUA_TNUMBER {
+                        pure_array = false;
+                    } else {
+                        let k = (api.tonumber)(state, abs + 1);
+                        if !k.is_finite() || k.fract() != 0.0 || k < 1.0 || k > max_key {
+                            pure_array = false;
+                        } else {
+                            count += 1;
+                        }
+                    }
+                    (api.settop)(state, abs + 1);
+                    if !pure_array {
+                        (api.settop)(state, abs);
+                        false
+                    } else {
+                        (api.next)(state, abs) != 0
+                    }
+                };
+                if !more {
+                    break;
+                }
+            }
+            if pure_array && count == obj_len {
+                // SAFETY: `abs` is a dense array `1..=obj_len` and stack is at `abs`.
+                return unsafe { encode_lua_array_body(api, state, abs, obj_len, out, depth, &[]) };
+            }
+            // SAFETY: restart iteration from `nil` for the mixed-table object path.
+            unsafe {
+                (api.settop)(state, abs);
+                (api.pushnil)(state);
+                if (api.next)(state, abs) == 0 {
+                    out.extend_from_slice(b"{}");
+                    return Ok(());
+                }
+            }
+        }
+        out.push(b'{');
+        let mut wrote = false;
+        let mut wrote_rejected = false;
+        loop {
+            if wrote {
+                out.push(b',');
+            }
+            wrote = true;
+            // SAFETY: key sits at `abs + 1`, value sits at `abs + 2`; restores stack to `abs + 1` or `abs` on error.
+            let step = unsafe {
+                let kty = (api.lua_type)(state, abs + 1);
+                let is_rejected = match kty {
+                    LUA_TSTRING => {
+                        let key = read_arg_bytes(api, state, abs + 1).unwrap_or(&[]);
+                        write_json_string(key, out);
+                        extra_rejected.is_some() && key == b"rejectedFocusSkills"
+                    }
+                    LUA_TNUMBER => {
+                        out.push(b'"');
+                        write_json_number((api.tonumber)(state, abs + 1), out);
+                        out.push(b'"');
+                        false
+                    }
+                    other => {
+                        (api.settop)(state, abs);
+                        return Err(Error::message(format!(
+                            "unsupported Lua object key type {other}"
+                        )));
+                    }
+                };
+                out.push(b':');
+                let val_res = if is_rejected {
+                    wrote_rejected = true;
+                    let extra = extra_rejected.unwrap_or(&[]);
+                    if (api.lua_type)(state, abs + 2) == LUA_TTABLE {
+                        let len = (api.objlen)(state, abs + 2);
+                        encode_lua_array_body(api, state, abs + 2, len, out, depth + 1, extra)
+                    } else {
+                        encode_lua_value_top(api, state, out, depth + 1, None)
+                    }
+                } else {
+                    encode_lua_value_top(api, state, out, depth + 1, None)
+                };
+                if let Err(err) = val_res {
+                    (api.settop)(state, abs);
+                    return Err(err);
+                }
+                (api.settop)(state, abs + 1);
+                (api.next)(state, abs) != 0
+            };
+            if !step {
+                break;
+            }
+        }
+        if !wrote_rejected
+            && let Some(extra) = extra_rejected
+            && !extra.is_empty()
+        {
+            if wrote {
+                out.push(b',');
+            }
+            out.extend_from_slice(b"\"rejectedFocusSkills\":[");
+            for (idx, val) in extra.iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                let encoded = serde_json::to_vec(val)
+                    .map_err(|err| Error::json("encoding rejected focus value", err))?;
+                out.extend_from_slice(&encoded);
+            }
+            out.push(b']');
+        }
+        out.push(b'}');
+        Ok(())
     }
 
     unsafe extern "C" fn lua_inflate(state: *mut c_void) -> c_int {
@@ -631,16 +1000,6 @@ mod platform {
 
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
-    struct AdviseReply {
-        ok: bool,
-        #[serde(default)]
-        advice: Option<AdviceResponse>,
-        #[serde(default)]
-        error: Option<String>,
-    }
-
-    #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
     struct CompareReply {
         ok: bool,
         #[serde(default)]
@@ -714,6 +1073,7 @@ mod platform {
             engine.register_global(c"__woex_scratch_dir", lua_scratch_dir);
             engine.register_global(c"__woex_make_dir", lua_make_dir);
             engine.register_global(c"__woex_list_dir", lua_list_dir);
+            engine.register_global(c"__woex_hash", lua_hash);
             engine.exec_chunk(HARNESS_LUA, c"=pob_harness.lua")?;
             engine.exec_chunk(ADVISOR_LUA, c"=pob_advisor.lua")?;
             let ping_json = engine.call_json_fn(c"__woex_ping", None)?;
@@ -862,13 +1222,14 @@ mod platform {
             Ok((summary, reply.advice_meta))
         }
 
-        pub fn advise(
+        pub fn advise_json(
             &self,
             section: AdviceSection,
             cursor: usize,
             build_token: Option<&str>,
             interactive: bool,
-        ) -> Result<AdviceResponse> {
+            out: &mut Vec<u8>,
+        ) -> Result<()> {
             if !self.loaded {
                 return Err(Error::message("no PoB2 build is loaded"));
             }
@@ -881,27 +1242,58 @@ mod platform {
             });
             let req_json = serde_json::to_string(&req)
                 .map_err(|err| Error::json("encoding advise request", err))?;
-            let resp_json = self.call_json_fn(c"__woex_advise", Some(&req_json))?;
-            let reply: AdviseReply = serde_json::from_str(&resp_json)
-                .map_err(|err| Error::json("parsing PoB2 advise reply", err))?;
-            if !reply.ok {
-                return Err(Error::message(
-                    reply
-                        .error
-                        .unwrap_or_else(|| "PoB2 advise failed".to_owned()),
-                ));
-            }
-            let mut advice = reply
-                .advice
-                .ok_or_else(|| Error::message("PoB2 advise reply missing advice payload"))?;
-            advice
-                .rejected_focus_skills
-                .extend_from_slice(&self.rejected_focus);
-            for row in &mut advice.rows {
-                if !row.item_key.is_empty() {
-                    row.item_key = crate::upload::payload_hash(&row.item_key);
+            // SAFETY: `self.state` is live; invokes `__woex_advise(req_json)` and cleans stack on every exit path.
+            unsafe {
+                (self.api.settop)(self.state, 0);
+                (self.api.getfield)(self.state, LUA_GLOBALSINDEX, c"__woex_advise".as_ptr());
+                push_bytes(&self.api, self.state, req_json.as_bytes());
+                if (self.api.pcall)(self.state, 1, 1, 0) != 0 {
+                    return Err(Error::message(self.pop_error_message()));
                 }
+                if (self.api.lua_type)(self.state, -1) != LUA_TTABLE {
+                    (self.api.settop)(self.state, 0);
+                    return Err(Error::message("__woex_advise did not return a table"));
+                }
+                (self.api.getfield)(self.state, -1, c"ok".as_ptr());
+                let ok = (self.api.toboolean)(self.state, -1) != 0;
+                (self.api.settop)(self.state, 1);
+                if !ok {
+                    (self.api.getfield)(self.state, 1, c"error".as_ptr());
+                    let msg = read_arg_bytes(&self.api, self.state, -1)
+                        .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+                        .unwrap_or_else(|| "PoB2 advise failed".to_owned());
+                    (self.api.settop)(self.state, 0);
+                    return Err(Error::message(msg));
+                }
+                (self.api.getfield)(self.state, 1, c"advice".as_ptr());
+                if (self.api.lua_type)(self.state, -1) != LUA_TTABLE {
+                    (self.api.settop)(self.state, 0);
+                    return Err(Error::message("PoB2 advise reply missing advice payload"));
+                }
+                let res = encode_lua_table(
+                    &self.api,
+                    self.state,
+                    2,
+                    out,
+                    0,
+                    Some(self.rejected_focus.as_slice()),
+                );
+                (self.api.settop)(self.state, 0);
+                res
             }
+        }
+
+        pub fn advise(
+            &self,
+            section: AdviceSection,
+            cursor: usize,
+            build_token: Option<&str>,
+            interactive: bool,
+        ) -> Result<AdviceResponse> {
+            let mut resp_json = Vec::with_capacity(64 * 1024);
+            self.advise_json(section, cursor, build_token, interactive, &mut resp_json)?;
+            let mut advice: AdviceResponse = serde_json::from_slice(&resp_json)
+                .map_err(|err| Error::json("parsing PoB2 advise reply", err))?;
             advice.baseline = sanitize_baseline(advice.baseline);
             Ok(advice)
         }
@@ -934,6 +1326,8 @@ mod platform {
         let mut engine = PobEngine::start(runtime_dir, scratch_dir)?;
         let stdin = io::stdin();
         let mut stdout = io::stdout();
+        let mut advice_buf = Vec::with_capacity(128 * 1024);
+        let mut prefix_buf = Vec::with_capacity(256);
         for line_res in stdin.lock().lines() {
             let line = line_res.map_err(|err| Error::io("reading worker stdin", err))?;
             let trimmed = line.trim();
@@ -1046,25 +1440,30 @@ mod platform {
                     build_token,
                     interactive,
                 } => {
-                    let resp =
-                        match engine.advise(section, cursor, build_token.as_deref(), interactive) {
-                            Ok(advice) => WorkerResponse {
-                                ok: true,
-                                error: None,
-                                runtime_version: Some(engine.runtime_version.clone()),
-                                calc: None,
-                                compare: None,
-                                advice_meta: None,
-                                advice: Some(advice),
-                                boot_ms: Some(engine.boot_ms),
-                                elapsed_ms: Some(
-                                    u64::try_from(started.elapsed().as_millis())
-                                        .unwrap_or(u64::MAX),
-                                ),
-                            },
-                            Err(err) => WorkerResponse::err(err.to_string()),
-                        };
-                    write_response(&mut stdout, &resp)?;
+                    advice_buf.clear();
+                    match engine.advise_json(
+                        section,
+                        cursor,
+                        build_token.as_deref(),
+                        interactive,
+                        &mut advice_buf,
+                    ) {
+                        Ok(()) => {
+                            let elapsed_ms =
+                                u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                            write_advise_response(
+                                &mut stdout,
+                                &engine.runtime_version,
+                                engine.boot_ms,
+                                elapsed_ms,
+                                &advice_buf,
+                                &mut prefix_buf,
+                            )?;
+                        }
+                        Err(err) => {
+                            write_response(&mut stdout, &WorkerResponse::err(err.to_string()))?;
+                        }
+                    }
                 }
                 WorkerRequest::Quit => {
                     write_response(
@@ -1086,6 +1485,30 @@ mod platform {
             }
         }
         Ok(())
+    }
+
+    fn write_advise_response(
+        stdout: &mut io::Stdout,
+        runtime_version: &str,
+        boot_ms: u64,
+        elapsed_ms: u64,
+        advice_json: &[u8],
+        prefix: &mut Vec<u8>,
+    ) -> Result<()> {
+        prefix.clear();
+        prefix.extend_from_slice(b"{\"ok\":true,\"runtimeVersion\":");
+        write_json_string(runtime_version.as_bytes(), prefix);
+        prefix.extend_from_slice(b",\"bootMs\":");
+        let _ = write!(prefix, "{boot_ms}");
+        prefix.extend_from_slice(b",\"elapsedMs\":");
+        let _ = write!(prefix, "{elapsed_ms}");
+        prefix.extend_from_slice(b",\"advice\":");
+        let mut out = stdout.lock();
+        out.write_all(prefix)
+            .and_then(|()| out.write_all(advice_json))
+            .and_then(|()| out.write_all(b"}\n"))
+            .and_then(|()| out.flush())
+            .map_err(|err| Error::io("writing worker stdout", err))
     }
 
     fn write_response(stdout: &mut io::Stdout, response: &WorkerResponse) -> Result<()> {

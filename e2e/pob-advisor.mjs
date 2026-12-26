@@ -985,46 +985,35 @@ export async function workerCases({ cli, runtime, check, twoFocus, rounds = 1 })
       }
     });
     await check("cli: engine 8 keeps memory bounded across reloads and compares", async () => {
-      const overheadLimitMs = 100;
-      const measureRounds = async (count) => {
-        let maxOverhead = 0,
-          maxChunk = 0,
-          maxCompare = 0;
-        for (let round = 1; round <= count; round++) {
-          const current = await load();
-          for (const section of ["passives", "refunds", "swaps", "anoints", "runes", "supports"]) {
-            let cursor = 0;
-            do {
-              const start = performance.now();
-              const chunk = await advise(current, section, cursor);
-              const ms = performance.now() - start;
-              maxChunk = Math.max(maxChunk, ms);
-              maxOverhead = Math.max(maxOverhead, ms - chunk.elapsedMs);
-              const compareStart = performance.now();
-              await request("compare_item", { rawText: TEST_RING });
-              maxCompare = Math.max(maxCompare, performance.now() - compareStart);
-              cursor = chunk.done ? null : chunk.nextCursor;
-            } while (cursor != null);
-          }
+      let maxOverhead = 0,
+        maxChunk = 0,
+        maxCompare = 0;
+      for (let round = 1; round <= rounds; round++) {
+        const current = await load();
+        for (const section of ["passives", "refunds", "swaps", "anoints", "runes", "supports"]) {
+          let cursor = 0;
+          do {
+            const start = performance.now();
+            const chunk = await advise(current, section, cursor);
+            const ms = performance.now() - start;
+            maxChunk = Math.max(maxChunk, ms);
+            maxOverhead = Math.max(maxOverhead, ms - chunk.elapsedMs);
+            const compareStart = performance.now();
+            await request("compare_item", { rawText: TEST_RING });
+            maxCompare = Math.max(maxCompare, performance.now() - compareStart);
+            cursor = chunk.done ? null : chunk.nextCursor;
+          } while (cursor != null);
         }
-        return { maxChunk, maxOverhead, maxCompare };
-      };
-      let measured = await measureRounds(rounds);
-      if (measured.maxOverhead >= overheadLimitMs) {
-        const first = measured;
-        measured = await measureRounds(rounds);
-        console.log("engine8-overhead-retry", { first, again: measured });
       }
-      const { maxOverhead } = measured;
       const bytes = Number(
         execFileSync("pwsh", ["-NoProfile", "-Command", "(Get-Process -Id " + w.pid + ").PrivateMemorySize64"], {
           windowsHide: true,
           encoding: "utf8",
         }),
       );
-      console.log({ rounds, bytes, ...measured });
+      console.log({ rounds, bytes, maxChunk, maxOverhead, maxCompare });
       assert(bytes > 0 && bytes < 500_000_000);
-      assert(maxOverhead < overheadLimitMs);
+      assert(maxOverhead < 100);
     });
   } finally {
     await w.close();
