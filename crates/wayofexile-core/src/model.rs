@@ -973,11 +973,101 @@ pub struct SnapshotHistoryItem {
     pub ascendancy: String,
     pub league: String,
     pub numbers: Option<SnapshotNumbers>,
+    pub page: Option<PageLink>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SnapshotChangeStatus {
+    First,
+    Unavailable,
+    Changed,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NameChanges {
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GearChange {
+    pub slot: String,
+    pub before: Option<String>,
+    pub after: Option<String>,
+    pub new_mods: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_quality: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_quality: Option<u8>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub swapped: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SkillStatChange {
+    pub skill: String,
+    pub before_levels: Vec<u8>,
+    pub after_levels: Vec<u8>,
+    pub before_qualities: Vec<u8>,
+    pub after_qualities: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SupportChange {
+    pub skill: String,
+    pub support: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SupportChanges {
+    pub added: Vec<SupportChange>,
+    pub removed: Vec<SupportChange>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotPassiveChanges {
+    pub added: u32,
+    pub removed: u32,
+    #[serde(default)]
+    pub attributes_changed: u32,
+    #[serde(default)]
+    pub weapon_set_changed: u32,
+    pub notables: NameChanges,
+    pub keystones: NameChanges,
+    pub ascendancy: NameChanges,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotChangeSet {
+    pub gear: Vec<GearChange>,
+    pub skills: NameChanges,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skill_changes: Vec<SkillStatChange>,
+    pub supports: SupportChanges,
+    pub passives: SnapshotPassiveChanges,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotChanges {
+    pub id: String,
+    pub status: SnapshotChangeStatus,
+    pub since_id: Option<String>,
+    pub changes: Option<SnapshotChangeSet>,
 }
 
 impl From<&SnapshotHistoryEntry> for SnapshotHistoryItem {
     fn from(entry: &SnapshotHistoryEntry) -> Self {
         Self {
+            page: entry.page_url.as_deref().and_then(crate::page_link::link),
             id: entry.id.clone(),
             character: entry.character.clone(),
             loaded_ts_ms: entry.loaded_ts_ms,

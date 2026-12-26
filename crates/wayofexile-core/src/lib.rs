@@ -14,6 +14,7 @@ pub mod pob_calc;
 pub mod pob_worker;
 pub mod reducer;
 pub mod session_owner;
+mod snapshot_changes;
 pub mod store;
 pub mod tail;
 pub mod upload;

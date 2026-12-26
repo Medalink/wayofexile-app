@@ -21,8 +21,9 @@ use crate::model::{
     FriendWebStats, GateHolder, GuildMemberSummary, GuildSummary, HealthInfo, ItemGrade,
     LinkedCharacter, LogEvent, LogEventKind, LootFilterRef, LootFilterReport, OverlayConfig,
     PageLink, PassiveChanges, PassiveDelta, PobCalcOptions, PobCalcSummary, ProgressState,
-    RunState, Settings, SettingsPatch, SnapshotHistoryItem, SnapshotOffer, SnapshotOrigin,
-    StepKind, UnmatchedLine, UpdaterStatus, VendorRegex, VettingEntry, VettingReport,
+    RunState, Settings, SettingsPatch, SnapshotChanges, SnapshotHistoryItem, SnapshotOffer,
+    SnapshotOrigin, StepKind, UnmatchedLine, UpdaterStatus, VendorRegex, VettingEntry,
+    VettingReport,
 };
 use crate::page_link;
 use crate::reducer;
@@ -2832,11 +2833,36 @@ impl Workspace {
     }
 
     pub fn snapshot_history(&self, character: Option<&str>) -> Result<Vec<SnapshotHistoryItem>> {
-        let char_key = match character.map(str::trim).filter(|name| !name.is_empty()) {
-            Some(name) => name.to_owned(),
-            None => self.current_char_key(&self.load_progress()?)?,
-        };
+        let char_key = self.history_char_key(character)?;
         Ok(history::items(&self.paths, &char_key))
+    }
+
+    fn history_char_key(&self, character: Option<&str>) -> Result<String> {
+        match character.map(str::trim).filter(|name| !name.is_empty()) {
+            Some(name) => Ok(name.to_owned()),
+            None => self.current_char_key(&self.load_progress()?),
+        }
+    }
+
+    pub fn snapshot_history_changes(
+        &self,
+        character: Option<&str>,
+        ids: &[String],
+    ) -> Result<Vec<SnapshotChanges>> {
+        let char_key = self.history_char_key(character)?;
+        Ok(history::changes(&self.paths, self.game, &char_key, ids))
+    }
+
+    pub fn history_page(
+        &self,
+        character: Option<&str>,
+        entry_id: &str,
+    ) -> Result<Option<PageLink>> {
+        let char_key = self.history_char_key(character)?;
+        Ok(history::by_id(&self.paths, &char_key, entry_id.trim())
+            .and_then(|entry| entry.page_url)
+            .as_deref()
+            .and_then(page_link::link))
     }
 
     pub fn attach_history_calc(

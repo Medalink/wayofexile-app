@@ -202,6 +202,8 @@ fn main() {
             commands::unlink_poeninja_character,
             commands::set_page_link,
             commands::snapshot_history,
+            commands::snapshot_history_changes,
+            commands::open_history_page,
             commands::open_character_page,
             commands::open_friend_page,
             commands::accept_snapshot_offer,

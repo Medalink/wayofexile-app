@@ -15,6 +15,7 @@ import { adviceProof } from "./advice-proof.mjs";
 import { advisorLane } from "./advisor-page.mjs";
 import { pobAdvisorChecks } from "./pob-advisor.mjs";
 import { readXpBarChecks } from "./read-xp.mjs";
+import { historyViewChecks } from "./history-view.mjs";
 import { CHARACTER, CLASS, BUILD_NAME, POB_NAME, CHAT_MARKERS, SERVER_IP, NOTICE, AREAS, SCENES, MINUTE, stamp, logWriter, areaLines, clientLog, appendedLog, buildPlannerJson, pobXml, writeFixture, cleanEnv } from "./fixture.mjs";
 
 const REPO = path.resolve(import.meta.dirname, "..");
@@ -5430,6 +5431,21 @@ async function pobAppLane(ctx) {
       expectEqual("after two failed starts the app start leaves the snapshot alone", [givenUp.error ?? null, givenUp.calculating], [null, false]);
       expectEqual("pob history check problems", app.problems, []);
       await stop("start after two failures");
+    });
+
+    await historyViewChecks({
+      ctx,
+      root,
+      fx,
+      env: { APPDATA: emptyAppData, LOCALAPPDATA: emptyLocalAppData, ...releaseSrv.env },
+      hostRuntime,
+      launchedPids,
+      check,
+      expectEqual,
+      expectTrue,
+      baseXml: syntheticPob2BuildXml,
+      encode: encodePobShareCode,
+      processAlive,
     });
   } finally {
     if (app) await app.close().catch(() => null);

@@ -8,8 +8,8 @@ use wayofexile_core::game_data::GameDataView;
 use wayofexile_core::grader;
 use wayofexile_core::model::{
     AppSnapshot, BuildSummary, DiscoveredPaths, ItemGrade, LootFilterReport, OverlayConfig,
-    PobCalcOptions, PobEngineStatus, PobItemImpact, SettingsPatch, SnapshotHistoryItem,
-    UpdaterStatus,
+    PobCalcOptions, PobEngineStatus, PobItemImpact, SettingsPatch, SnapshotChanges,
+    SnapshotHistoryItem, UpdaterStatus,
 };
 use wayofexile_core::upload::{UploadStatusView, WebsiteCharactersView, validate_server};
 use wayofexile_core::{GameData, Workspace};
@@ -857,6 +857,31 @@ pub fn snapshot_history(
     character: Option<String>,
 ) -> Result<Vec<SnapshotHistoryItem>, String> {
     state.snapshot_history(character.as_deref()).map_err(text)
+}
+
+#[tauri::command(async)]
+pub fn snapshot_history_changes(
+    state: State<'_, Workspace>,
+    character: Option<String>,
+    ids: Vec<String>,
+) -> Result<Vec<SnapshotChanges>, String> {
+    state
+        .snapshot_history_changes(character.as_deref(), &ids)
+        .map_err(text)
+}
+
+#[tauri::command(async)]
+pub fn open_history_page(
+    state: State<'_, Workspace>,
+    character: Option<String>,
+    entry_id: String,
+) -> Result<(), String> {
+    crate::page::open(
+        state
+            .history_page(character.as_deref(), &entry_id)
+            .map_err(text)?,
+        "No web page is saved for this snapshot.",
+    )
 }
 
 #[tauri::command(async)]

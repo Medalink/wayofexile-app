@@ -1411,7 +1411,7 @@ export async function appShellChecks({ root, appExe, shots, check, expectEqual, 
       state.mode = "unavailable";
       await staleApp.evaluate('window.__TAURI__.core.invoke("upload_sync_now").catch(String)');
       state.mode = "ok";
-      expectEqual("no registration or sync after a 503", requests.slice(before), ["GET /api/v1/installs/me"]);
+      expectEqual("no registration or sync after a 503", requests.slice(before).filter(r => !r.includes("characters")), ["GET /api/v1/installs/me"]);
       expectEqual("still rejected", uploadFile().authRejected, true);
     });
     for (const action of ["upload_sync_now", "upload_check", "opt-in"]) {

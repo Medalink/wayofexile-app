@@ -451,6 +451,25 @@ fn full_key(xml_key: &str, options: &PobCalcOptions) -> String {
     format!("{xml_key}|s={skill}|w={ws}|b={boss}")
 }
 
+fn attach_to_history(
+    app: &AppHandle,
+    char_key: &str,
+    xml: &str,
+    options: &PobCalcOptions,
+    summary: &PobCalcSummary,
+) {
+    let workspace = app.state::<Workspace>();
+    if workspace
+        .attach_history_calc(char_key, xml, options, summary)
+        .unwrap_or(false)
+    {
+        let _ = app.emit(
+            "wayofexile:snapshot-history",
+            serde_json::json!({ "character": char_key }),
+        );
+    }
+}
+
 fn emit_status(app: &AppHandle, status: &PobEngineStatus) {
     let _ = app.emit("wayofexile:pob-calc", status);
 }
@@ -628,7 +647,7 @@ pub fn restore_equipment(
     }
     let workspace = app.state::<Workspace>();
     if let Ok(char_key) = workspace.active_character_key() {
-        drop(workspace.attach_history_calc(&char_key, xml, &saved.options, &saved.summary));
+        attach_to_history(app, &char_key, xml, &saved.options, &saved.summary);
     }
     emit_status(app, &status_from_workspace(app));
     true
@@ -905,7 +924,7 @@ fn keep_in_history(
 ) {
     let workspace = app.state::<Workspace>();
     if used.is_default() {
-        drop(workspace.attach_history_calc(&active.char_key, &active.xml, used, summary));
+        attach_to_history(app, &active.char_key, &active.xml, used, summary);
     } else if workspace.history_needs_numbers(&active.char_key, &active.xml) {
         calculate_defaults_for_history(app, runtime_dir.to_path_buf(), active.clone());
     }
@@ -978,12 +997,13 @@ fn calculate_defaults_for_history(app: &AppHandle, runtime_dir: PathBuf, active:
             match outcome {
                 Ok(resp) if resp.ok => {
                     if let Some(summary) = resp.calc {
-                        drop(workspace.attach_history_calc(
+                        attach_to_history(
+                            &handle,
                             &active.char_key,
                             &active.xml,
                             &defaults,
                             &summary,
-                        ));
+                        );
                     }
                 }
                 _ => {

@@ -152,6 +152,10 @@ commands! {
     Plain "snapshot_history" (host, args) {
         val!(host.ws.snapshot_history(arg!(args, "character", Option<String>).as_deref()).map_err(text)?)
     }
+    Plain "snapshot_history_changes" (host, args) {
+        let ids = arg!(args, "ids", Vec<String>);
+        val!(host.ws.snapshot_history_changes(arg!(args, "character", Option<String>).as_deref(), &ids).map_err(text)?)
+    }
     Plain "read_local_art" (host, args) {
         let key = arg!(args, "key", String);
         val!(host.ws.read_local_art(&key).ok().flatten())
@@ -345,6 +349,7 @@ commands! {
     Desktop "refresh_friend" (_host, _args) { desktop_only("Refreshing a friend profile") }
     Desktop "open_character_page" (_host, _args) { desktop_only("Opening a web page") }
     Desktop "open_friend_page" (_host, _args) { desktop_only("Opening a web page") }
+    Desktop "open_history_page" (_host, _args) { desktop_only("Opening a web page") }
     Desktop "import_friend_source" (_host, _args) { desktop_only("Importing a friend build") }
     Desktop "sync_guilds" (_host, _args) { desktop_only("Syncing guilds") }
     Desktop "create_guild" (_host, _args) { desktop_only("Creating a guild") }

@@ -9,6 +9,7 @@ import { initTitlebar } from "./titlebar.js";
 import { initTelemetry } from "./telemetry.js";
 import { createAdvisor } from "./advisor.js";
 import { createGemJourney } from "./journey.js";
+import { createHistory } from "./history.js";
 import { createTreeController } from "./tree.js";
 import { loadTreeModel, treeSpriteUrl } from "./tree-loader.js";
 import { ascendancyIdFor } from "./tree-model.js";
@@ -119,6 +120,7 @@ const groupCtrl = createGroupController({
   treeCtrl,
   hideEqTooltip,
 });
+const historyCtrl = createHistory({ onError: (message) => toast(message, { tone: "danger" }) });
 let hoverTimer = 0;
 
 const OVERLAY_THEMES = [
@@ -3605,6 +3607,7 @@ function renderSnapshotOffer() {
 function renderGear() {
   renderPob();
   renderSnapshotOffer();
+  historyCtrl.update(snap);
   const url = snap.linkedPoeninjaUrl ?? "";
   const linked = snap.linkedCharacter ?? null;
   const calc = pobStatus?.calc ?? null;
@@ -4197,7 +4200,12 @@ function route() {
   });
   if (view !== "tree") treeCtrl.setInspectTarget(null);
   if (view === "tree") treeCtrl.activate();
-  if (view === "gear") refreshPobStatus();
+  if (view === "gear") {
+    refreshPobStatus();
+    historyCtrl.update(snap);
+  } else {
+    historyCtrl.leave();
+  }
   if (view === "group") groupCtrl.activate();
   if (view === "settings" && snap?.settings?.upload?.enabled) loadWebsiteCharacters();
   ensureActiveTabVisible();
@@ -5045,6 +5053,7 @@ async function boot() {
       syncGrade(null, payload.reason, payload.message ?? null);
     }
   });
+  await tauriListen("wayofexile:snapshot-history", () => historyCtrl.changed());
   await tauriListen("wayofexile:pob-calc", (next) => {
     if (next) {
       applyPobStatus(next);

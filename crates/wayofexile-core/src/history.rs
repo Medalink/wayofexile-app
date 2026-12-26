@@ -1,18 +1,21 @@
 use std::collections::HashMap;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
 use flate2::Compression;
+use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 
 use crate::builds;
 use crate::error::{Error, Result};
+use crate::game_data::GameData;
 use crate::model::{
-    LinkedCharacter, PobCalcOptions, PobCalcSummary, SnapshotHistoryCalc, SnapshotHistoryEntry,
-    SnapshotHistoryItem, SnapshotOrigin,
+    LinkedCharacter, PobCalcOptions, PobCalcSummary, SnapshotChangeStatus, SnapshotChanges,
+    SnapshotHistoryCalc, SnapshotHistoryEntry, SnapshotHistoryItem, SnapshotOrigin,
 };
+use crate::snapshot_changes;
 use crate::store::{self, Paths};
 use crate::upload::payload_hash;
 
@@ -25,6 +28,7 @@ const START_CALC_ATTEMPTS: u8 = 2;
 static READABLE: Mutex<Option<HashMap<PathBuf, bool>>> = Mutex::new(None);
 
 struct EntryName {
+    id: String,
     order: u64,
     hash: String,
     path: PathBuf,
@@ -45,8 +49,10 @@ fn names(dir: &Path) -> Vec<EntryName> {
         .filter_map(std::result::Result::ok)
         .filter_map(|entry| {
             let file = entry.file_name().into_string().ok()?;
-            let (order, hash) = file.strip_suffix(ENTRY_SUFFIX)?.split_once('-')?;
+            let id = file.strip_suffix(ENTRY_SUFFIX)?;
+            let (order, hash) = id.split_once('-')?;
             Some(EntryName {
+                id: id.to_owned(),
                 order: order.parse().ok()?,
                 hash: hash.to_owned(),
                 path: entry.path(),
@@ -127,6 +133,81 @@ fn write_xml(paths: &Paths, char_key: &str, id: &str, xml: &str) -> Result<()> {
         .and_then(|()| encoder.finish())
         .map_err(|err| Error::io(format!("compressing {}", path.display()), err))
         .and_then(|bytes| store::write_atomic(&path, &bytes))
+}
+
+fn read_xml(dir: &Path, name: &EntryName) -> Option<String> {
+    let file = fs::File::open(dir.join(format!("{}{XML_SUFFIX}", name.id))).ok()?;
+    let mut xml = String::new();
+    GzDecoder::new(file).read_to_string(&mut xml).ok()?;
+    Some(xml)
+}
+
+pub fn by_id(paths: &Paths, char_key: &str, id: &str) -> Option<SnapshotHistoryEntry> {
+    names(&dir(paths, char_key))
+        .iter()
+        .find(|name| name.id == id)
+        .and_then(|name| read(name, char_key))
+}
+
+pub fn changes(
+    paths: &Paths,
+    game: &GameData,
+    char_key: &str,
+    ids: &[String],
+) -> Vec<SnapshotChanges> {
+    let folder = dir(paths, char_key);
+    let shown: Vec<EntryName> = names(&folder)
+        .into_iter()
+        .filter(|name| readable(name, char_key))
+        .collect();
+    let parse = |name: &EntryName| {
+        read_xml(&folder, name).and_then(|xml| snapshot_changes::parse(game, &xml))
+    };
+    let mut wanted: Vec<usize> = ids
+        .iter()
+        .filter_map(|id| shown.iter().position(|name| name.id == *id))
+        .collect();
+    wanted.sort_unstable();
+    wanted.dedup();
+    let mut kept: Option<(usize, LinkedCharacter)> = None;
+    let mut out = Vec::with_capacity(wanted.len());
+    for at in wanted {
+        let unavailable = SnapshotChanges {
+            id: shown[at].id.clone(),
+            status: SnapshotChangeStatus::Unavailable,
+            since_id: None,
+            changes: None,
+        };
+        if at + 1 == shown.len() {
+            out.push(SnapshotChanges {
+                status: SnapshotChangeStatus::First,
+                ..unavailable
+            });
+            continue;
+        }
+        let after = match kept.take() {
+            Some((parsed_at, parsed)) if parsed_at == at => Some(parsed),
+            _ => parse(&shown[at]),
+        };
+        let Some(after) = after else {
+            out.push(unavailable);
+            continue;
+        };
+        let base = (at + 1..shown.len())
+            .find_map(|older| parse(&shown[older]).map(|before| (older, before)));
+        let Some((older, before)) = base else {
+            out.push(unavailable);
+            continue;
+        };
+        out.push(SnapshotChanges {
+            since_id: Some(shown[older].id.clone()),
+            status: SnapshotChangeStatus::Changed,
+            changes: Some(snapshot_changes::between(game, &before, &after)),
+            ..unavailable
+        });
+        kept = Some((older, before));
+    }
+    out
 }
 
 pub fn xml_hash(xml: &str) -> String {
